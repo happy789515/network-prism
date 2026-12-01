@@ -1,0 +1,6 @@
+{
+  "name": "network-prism-mcp",
+  "displayName": "Network Prism MCP Suite",
+  "version": "0.1.0",
+  "description": "Network Prism 개발 전용 MCP 번들: Context7 최신 문서 조회, Chrome DevTools 3D/WebGL 성능 디버깅, Windows 로컬 네트워크 진단 도구(network-prism-diag)를 제공합니다."
+}

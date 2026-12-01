@@ -1,0 +1,32 @@
+{
+  "mcpServers": {
+    "network-prism-context7": {
+      "command": "cmd",
+      "args": [
+        "/c",
+        "npx",
+        "-y",
+        "@upstash/context7-mcp@latest"
+      ]
+    },
+    "network-prism-chrome-devtools": {
+      "command": "cmd",
+      "args": [
+        "/c",
+        "npx",
+        "-y",
+        "chrome-devtools-mcp@latest",
+        "--no-usage-statistics",
+        "--no-performance-crux"
+      ]
+    },
+    "network-prism-diag": {
+      "command": "python",
+      "args": [
+        "-u",
+        "scripts/net_diag_mcp.py"
+      ],
+      "cwd": "."
+    }
+  }
+}
