@@ -1,0 +1,161 @@
+import {
+  Activity,
+  ArrowDownLeft,
+  ArrowUpRight,
+  Cpu,
+  Globe,
+  Pause,
+  Play,
+  ShieldCheck,
+  Sparkles,
+} from 'lucide-react';
+import { usePrismStore } from '../store/usePrismStore';
+import {
+  formatBytesPerSec,
+  formatPps,
+  getHealthBadgeInfo,
+} from './hudUtils';
+
+export function TopTelemetryBar(): JSX.Element {
+  const status = usePrismStore((s) => s.status);
+  const summary = usePrismStore((s) => s.summary);
+  const paused = usePrismStore((s) => s.paused);
+  const setPaused = usePrismStore((s) => s.setPaused);
+  const selectNode = usePrismStore((s) => s.selectNode);
+
+  const healthBadge = getHealthBadgeInfo(status.health, status.mode);
+
+  return (
+    <header className="pointer-events-auto w-full rounded-xl bg-slate-950/70 backdrop-blur-md border border-cyan-500/20 shadow-[0_0_25px_rgba(0,240,255,0.08)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+      {/* Brand + Health Pill */}
+      <div className="flex items-center gap-3 min-w-0">
+        <button
+          type="button"
+          onClick={() => selectNode({ kind: 'core', id: 'core' })}
+          title="중심 항성 (My PC) 인스펙터 열기"
+          className="group flex items-center gap-2.5 text-left focus:outline-none"
+        >
+          <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-cyan-400/40 bg-cyan-500/15 text-cyan-300 shadow-[0_0_16px_rgba(0,240,255,0.22)] transition group-hover:border-cyan-300/70 group-hover:bg-cyan-400/20">
+            <Sparkles className="h-4 w-4" />
+          </span>
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-sm font-bold tracking-[0.18em] text-cyan-100">
+                NETWORK PRISM
+              </span>
+              <span className="hidden xl:inline-block rounded border border-cyan-500/25 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-cyan-300">
+                COSMOS
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400 leading-tight">
+              3D 실시간 패킷 텔레메트리
+            </p>
+          </div>
+        </button>
+
+        <div className="h-6 w-px bg-cyan-500/20 hidden sm:block" />
+
+        <div
+          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${healthBadge.pillClass}`}
+          title={status.message ?? healthBadge.label}
+        >
+          <span className={`h-2 w-2 rounded-full ${healthBadge.dotClass}`} />
+          <span>{healthBadge.label}</span>
+          {status.isAdmin && (
+            <span className="ml-1 inline-flex items-center gap-0.5 text-[10px] text-emerald-300">
+              <ShieldCheck className="h-3 w-3" />
+              ADMIN
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Live Numeric Telemetry Counters */}
+      <div className="flex flex-wrap items-center gap-2 sm:gap-3 lg:gap-4">
+        <div className="flex items-center gap-2 rounded-lg border border-slate-800/80 bg-slate-900/55 px-2.5 py-1.5">
+          <Activity className="h-3.5 w-3.5 text-cyan-300 shrink-0" />
+          <div className="leading-tight">
+            <div className="text-[10px] uppercase tracking-wider text-slate-400">
+              패킷 속도
+            </div>
+            <div className="font-mono text-xs sm:text-sm font-semibold tabular-nums text-cyan-100 min-w-[68px]">
+              {formatPps(summary.packetsPerSec)} <span className="text-[10px] text-slate-400">PPS</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 rounded-lg border border-slate-800/80 bg-slate-900/55 px-2.5 py-1.5">
+          <ArrowDownLeft className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+          <div className="leading-tight">
+            <div className="text-[10px] uppercase tracking-wider text-slate-400">
+              Inbound
+            </div>
+            <div className="font-mono text-xs sm:text-sm font-semibold tabular-nums text-emerald-200 min-w-[78px]">
+              {formatBytesPerSec(summary.bytesInPerSec)}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 rounded-lg border border-slate-800/80 bg-slate-900/55 px-2.5 py-1.5">
+          <ArrowUpRight className="h-3.5 w-3.5 text-fuchsia-400 shrink-0" />
+          <div className="leading-tight">
+            <div className="text-[10px] uppercase tracking-wider text-slate-400">
+              Outbound
+            </div>
+            <div className="font-mono text-xs sm:text-sm font-semibold tabular-nums text-fuchsia-200 min-w-[78px]">
+              {formatBytesPerSec(summary.bytesOutPerSec)}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3 rounded-lg border border-slate-800/80 bg-slate-900/55 px-2.5 py-1.5">
+          <div className="flex items-center gap-1.5 leading-tight">
+            <Cpu className="h-3.5 w-3.5 text-blue-400 shrink-0" />
+            <div>
+              <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                프로세스
+              </div>
+              <div className="font-mono text-xs sm:text-sm font-semibold tabular-nums text-slate-100 min-w-[24px]">
+                {summary.activeProcesses}
+              </div>
+            </div>
+          </div>
+          <div className="h-5 w-px bg-slate-700/70" />
+          <div className="flex items-center gap-1.5 leading-tight">
+            <Globe className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+            <div>
+              <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                외계 별
+              </div>
+              <div className="font-mono text-xs sm:text-sm font-semibold tabular-nums text-slate-100 min-w-[28px]">
+                {summary.activeRemoteStars}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setPaused(!paused)}
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition focus:outline-none ${
+            paused
+              ? 'border-amber-400/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30 shadow-[0_0_15px_rgba(251,191,36,0.2)]'
+              : 'border-cyan-500/35 bg-cyan-500/15 text-cyan-100 hover:bg-cyan-500/25'
+          }`}
+        >
+          {paused ? (
+            <>
+              <Play className="h-3.5 w-3.5" />
+              <span>스트림 재개</span>
+            </>
+          ) : (
+            <>
+              <Pause className="h-3.5 w-3.5" />
+              <span>일시정지</span>
+            </>
+          )}
+        </button>
+      </div>
+    </header>
+  );
+}
