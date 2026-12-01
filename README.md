@@ -1,0 +1,141 @@
+# Network Prism
+
+> **Windows 로컬 네트워크 패킷 흐름을 3D 우주(Cosmos)로 시각화하는 실시간 텔레메트리 데스크톱 앱**
+
+[![Tauri v2](https://img.shields.io/badge/Tauri-v2-FFC131?logo=tauri&logoColor=white)](https://v2.tauri.app/)
+[![React 18](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![Three.js](https://img.shields.io/badge/Three.js-R3F-000000?logo=threedotjs&logoColor=white)](https://docs.pmnd.rs/react-three-fiber)
+[![Rust](https://img.shields.io/badge/Rust-2021-DEA584?logo=rust&logoColor=black)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows&logoColor=white)](#)
+
+---
+
+## Live Simulation Mode (GitHub에서 바로 보기)
+
+GitHub README 페이지에서는 보안 정책상 WebGL/JavaScript를 직접 실행할 수 없으므로, **미리보기 스크린샷**과 **GitHub Pages 인터랙티브 웹 데모**를 함께 제공합니다.
+
+- **인터랙티브 3D 웹 데모**: [https://happy789515.github.io/network-prism/](https://happy789515.github.io/network-prism/)
+  > [.github/workflows/deploy-pages.yml](.github/workflows/deploy-pages.yml) 워크플로우가 `main` 브랜치 푸시 시 시뮬레이션 모드 웹 앱을 GitHub Pages에 자동 배포합니다. (브라우저 환경에서는 `BrowserMockTrafficEngine`이 자동으로 동작하여 별도 백엔드 없이 3D 우주 씬과 5가지 프리셋을 체험할 수 있습니다.)
+
+![Network Prism Simulation Mode Preview](docs/simulation-preview.png)
+
+---
+
+## 3D 우주 공간 은유 (Spatial Metaphor)
+
+Network Prism은 **태양계 + 은하 하이브리드 모델**로 로컬 PC와 인터넷 간의 통신을 표현합니다.
+
+| 우주 요소 | 네트워크 매핑 | 시각적 특징 |
+| :--- | :--- | :--- |
+| **중심 항성 (`MY PC`)** | 로컬 Windows PC `(0, 0, 0)` | 트래픽 부하에 따라 발광하는 코어 항성 |
+| **내궤도 위성** | 로컬 실행 프로세스 (`PID` + 실행 파일명) | `chrome.exe`, `discord.exe`, `code.exe` 등 궤도 공전 노드 |
+| **외계 원격 항성** | 원격 서버 IP / rDNS 도메인 / `/16` 서브넷 | 서브넷 대역별 외곽 은하 클러스터 배치 |
+| **광자 파티클** | Inbound / Outbound 패킷 스트림 | 프로토콜별 프리즘 색상으로 위성↔항성 간 비행 |
+
+---
+
+## 프로토콜 프리즘 스펙트럼
+
+| 프로토콜 | 프리즘 색상 | HEX |
+| :--- | :--- | :--- |
+| **HTTPS** | Cyan Neon | `#00F0FF` |
+| **TCP** | Electric Blue | `#3B82F6` |
+| **UDP** | Magenta | `#D946EF` |
+| **DNS** | Solar Gold | `#FACC15` |
+| **ICMP** | Crimson Rose | `#FF4D6D` |
+
+---
+
+## 시뮬레이션 모드 프리셋
+
+관리자 권한이나 실제 네트워크 부하 없이도 3D 우주 시각화와 60fps 성능을 즉시 검증할 수 있습니다.
+
+| 프리셋 | 설명 |
+| :--- | :--- |
+| **Idle Orbit** | 백그라운드 DNS · Keep-Alive 위주의 저부하 대기 궤도 |
+| **Daily Browsing** | 브라우저 · 메신저 · 개발 도구가 균형 있게 통신하는 일상 트래픽 |
+| **Warp Download** | CDN · 업데이터에서 대규모 인바운드 광자가 쏟아지는 고속 수신 |
+| **Radar Sweep** | 다수의 외계 별과 DNS/ICMP/TCP 탐색 빔이 순차적으로 방사되는 스캔 |
+| **Supernova Stress** | 최대 광자 풀과 다수 프로세스 위성으로 60fps 렌더링 한계 검증 |
+
+---
+
+## 핵심 아키텍처 & 설계 원칙
+
+```mermaid
+flowchart LR
+    A["PacketSource<br/>(Raw Socket SIO_RCVALL / Mock)"] --> B["ProcessMapper<br/>(GetExtendedTcpTable + rDNS)"]
+    B --> C["TickAggregator<br/>(20~33ms Batch)"]
+    C --> D["Tauri IPC Channel<br/>(PacketTickBatch)"]
+    D --> E["Frontend RingBuffer & Zustand"]
+    E --> F["Three.js InstancedMesh / Shader<br/>(Zero-GC 60fps)"]
+```
+
+- **무설치 기본 실캡처 & 안전 폴백**: Npcap 같은 외부 드라이버 설치 없이 Windows 내장 Raw Socket(`SIO_RCVALL`) 및 `GetExtendedTcpTable`/`GetExtendedUdpTable`을 사용합니다. 관리자 권한이 없으면 크래시 대신 `elevation-required` 상태를 알리고 시뮬레이션 모드로 자동 폴백합니다.
+- **60fps 보호 (Zero-GC)**: 패킷 단위로 React 상태를 갱신하거나 `<mesh>`를 생성하지 않습니다. 백엔드가 20~33ms 단위로 배치(`PacketTickBatch`)를 전송하고, 프론트엔드는 고정 크기 `InstancedMesh` 풀과 `useFrame` 내 사전 할당 버퍼로만 렌더링합니다.
+- **프라이버시 보호 (Header-Only Inspection)**: 패킷 페이로드 본문(쿠키, 토큰, HTTP/TLS 데이터 등)은 파싱·저장·로깅하지 않으며 L3/L4 헤더 메타데이터만 인메모리에서 처리합니다.
+
+---
+
+## 기술 스택
+
+- **Desktop / Backend**: `Tauri v2`, `Rust` (Edition 2021), `tokio`, `serde`, `dashmap`, `parking_lot`, `windows` crate (`0.58`)
+- **Frontend / 3D**: `React 18`, `TypeScript` (`strict`), `Vite 6`, `Tailwind CSS`, `Three.js`, `@react-three/fiber`, `@react-three/drei`, `@react-three/postprocessing`, `zustand`
+- **Package Manager**: `pnpm`
+
+---
+
+## 로컬 실행 및 빌드
+
+### 사전 요구 사항
+- **Node.js** 20+ & **pnpm**
+- **Rust** toolchain (`rustup`, Windows MSVC 빌드 도구 — 데스크톱 앱 실행 시 필요)
+
+### 1. 의존성 설치
+```bash
+pnpm install
+```
+
+### 2. 브라우저 시뮬레이션 모드 실행 (Rust 빌드 불필요)
+```bash
+pnpm dev
+```
+> 실행 후 `http://localhost:1420` 에서 시뮬레이션 모드를 바로 확인할 수 있습니다.
+
+### 3. Windows 데스크톱 앱 실행 (Tauri + Rust)
+```bash
+pnpm tauri dev
+```
+> 실시간 패킷 캡처(`실시간 캡처(Windows)`)를 사용하려면 관리자 권한으로 실행하거나 앱 내 권한 재실행 버튼을 사용하세요.
+
+### 4. 프로덕션 빌드
+```bash
+# 프론트엔드(웹 시뮬레이션) 빌드
+pnpm build
+
+# Windows 데스크톱 설치 파일(.exe / NSIS / MSI) 빌드
+pnpm tauri build
+```
+
+---
+
+## 디렉터리 구조
+
+```text
+network-prism/
+├── .github/workflows/
+│   └── deploy-pages.yml      # GitHub Pages 시뮬레이션 모드 자동 배포
+├── docs/
+│   └── simulation-preview.png
+├── src-tauri/src/
+│   ├── capture/              # PacketSource 트레이트, Raw Socket / Mock 구현
+│   ├── mapper/               # Port <-> PID 매핑 및 비동기 rDNS 캐시
+│   ├── aggregator/           # 틱 배치 집계기 (백프레셔 제어)
+│   ├── commands/             # Tauri IPC 커맨드
+│   └── models/               # IPC DTO 정의
+└── src/
+    ├── scene/                # 3D 우주 배경, 항성, 프로세스 위성, 광자 풀
+    ├── hud/                  # SF 텔레메트리 HUD, 필터, 노드 인스펙터
+    ├── store/                # Zustand 스토어, BrowserMockTrafficEngine, RingBuffer
+    └── types/                # TypeScript DTO 인터페이스
+```
