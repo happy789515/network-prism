@@ -1,0 +1,400 @@
+use crate::capture::{CancelSignal, CaptureStartError, CaptureStartInfo, PacketSource};
+use crate::models::{now_epoch_ms, PacketDirection, ProtocolKind, RawPacketMeta, SimulationPreset};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+const LOCAL_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 42);
+
+#[derive(Clone, Copy)]
+struct MockProcess {
+    pid: u32,
+    name: &'static str,
+}
+
+const PROC_CHROME: MockProcess = MockProcess { pid: 14280, name: "chrome.exe" };
+const PROC_DISCORD: MockProcess = MockProcess { pid: 8924, name: "discord.exe" };
+const PROC_CODE: MockProcess = MockProcess { pid: 22104, name: "code.exe" };
+const PROC_STEAM: MockProcess = MockProcess { pid: 19440, name: "steam.exe" };
+const PROC_SVCHOST: MockProcess = MockProcess { pid: 1184, name: "svchost.exe" };
+
+#[derive(Clone, Copy)]
+struct MockRemoteEndpoint {
+    ip: Ipv4Addr,
+    hostname: &'static str,
+    protocol: ProtocolKind,
+    port: u16,
+}
+
+const BROWSE_ENDPOINTS: &[MockRemoteEndpoint] = &[
+    MockRemoteEndpoint { ip: Ipv4Addr::new(104, 16, 132, 229), hostname: "edge.cloudflare.net", protocol: ProtocolKind::Https, port: 443 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(104, 16, 249, 249), hostname: "cdn.cloudflare.net", protocol: ProtocolKind::Https, port: 443 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(142, 250, 196, 78), hostname: "nrt12s45-in-f14.1e100.net", protocol: ProtocolKind::Https, port: 443 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(142, 250, 207, 14), hostname: "yt-edge.1e100.net", protocol: ProtocolKind::Udp, port: 443 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(142, 250, 76, 110), hostname: "meet.1e100.net", protocol: ProtocolKind::Https, port: 443 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(20, 205, 243, 166), hostname: "api.github.com", protocol: ProtocolKind::Https, port: 443 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(20, 205, 112, 40), hostname: "vscode-sync.trafficmanager.net", protocol: ProtocolKind::Https, port: 443 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(140, 82, 121, 4), hostname: "lb-140-82-121-4.github.com", protocol: ProtocolKind::Tcp, port: 22 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(162, 159, 130, 234), hostname: "gateway.discord.gg", protocol: ProtocolKind::Https, port: 443 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(162, 159, 135, 232), hostname: "voice-us-west.discord.gg", protocol: ProtocolKind::Udp, port: 50002 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(52, 94, 236, 248), hostname: "s3.us-east-1.amazonaws.com", protocol: ProtocolKind::Https, port: 443 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(52, 94, 198, 12), hostname: "telemetry.amazonaws.com", protocol: ProtocolKind::Tcp, port: 8443 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(155, 133, 248, 39), hostname: "cm-sea.steampowered.com", protocol: ProtocolKind::Tcp, port: 27019 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(155, 133, 252, 54), hostname: "cdn.steamcontent.com", protocol: ProtocolKind::Https, port: 443 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(151, 101, 65, 140), hostname: "fastly-edge-01.fastly.net", protocol: ProtocolKind::Https, port: 443 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(151, 101, 129, 69), hostname: "pypi.fastly.net", protocol: ProtocolKind::Https, port: 443 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(1, 1, 1, 1), hostname: "one.one.one.one", protocol: ProtocolKind::Dns, port: 53 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(8, 8, 8, 8), hostname: "dns.google", protocol: ProtocolKind::Dns, port: 53 },
+];
+
+const CDN_ENDPOINTS: &[MockRemoteEndpoint] = &[
+    MockRemoteEndpoint { ip: Ipv4Addr::new(155, 133, 252, 54), hostname: "cdn.steamcontent.com", protocol: ProtocolKind::Https, port: 443 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(23, 215, 104, 12), hostname: "deploy.akamaitechnologies.com", protocol: ProtocolKind::Https, port: 443 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(104, 16, 249, 249), hostname: "cdn.cloudflare.net", protocol: ProtocolKind::Https, port: 443 },
+];
+
+const RADAR_SCANNERS: &[MockRemoteEndpoint] = &[
+    MockRemoteEndpoint { ip: Ipv4Addr::new(185, 220, 101, 47), hostname: "scanner-node-185.example.net", protocol: ProtocolKind::Icmp, port: 0 },
+    MockRemoteEndpoint { ip: Ipv4Addr::new(45, 155, 205, 91), hostname: "probe-45-155.example.net", protocol: ProtocolKind::Tcp, port: 22 },
+];
+
+pub fn lookup_mock_hostname(ip: Ipv4Addr) -> Option<String> {
+    for ep in BROWSE_ENDPOINTS
+        .iter()
+        .chain(CDN_ENDPOINTS.iter())
+        .chain(RADAR_SCANNERS.iter())
+    {
+        if ep.ip == ip {
+            return Some(ep.hostname.to_string());
+        }
+    }
+    None
+}
+
+pub struct MockTrafficSource {
+    preset: Arc<AtomicU8>,
+}
+
+impl MockTrafficSource {
+    pub fn new(initial_preset: SimulationPreset) -> Self {
+        Self {
+            preset: Arc::new(AtomicU8::new(initial_preset.to_u8())),
+        }
+    }
+
+    pub fn preset_handle(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.preset)
+    }
+
+    pub fn set_preset(&self, preset: SimulationPreset) {
+        self.preset.store(preset.to_u8(), Ordering::SeqCst);
+    }
+
+    pub fn current_preset(&self) -> SimulationPreset {
+        SimulationPreset::from_u8(self.preset.load(Ordering::Relaxed))
+    }
+
+    pub fn generate_tick_packets(
+        preset: SimulationPreset,
+        tick_index: u64,
+        rng: &mut impl Rng,
+        timestamp_ms: u64,
+        out: &mut Vec<RawPacketMeta>,
+    ) {
+        out.clear();
+        match preset {
+            SimulationPreset::IdleOrbit => {
+                // ~10 pkt/s => ~0-1 pkt per 25ms tick
+                if tick_index % 4 == 0 {
+                    let ep = if tick_index % 12 == 0 {
+                        &BROWSE_ENDPOINTS[16] // 1.1.1.1 DNS
+                    } else {
+                        &BROWSE_ENDPOINTS[8] // discord gateway
+                    };
+                    let proc = if ep.protocol == ProtocolKind::Dns {
+                        PROC_SVCHOST
+                    } else {
+                        PROC_DISCORD
+                    };
+                    let dir = if rng.gen_bool(0.55) {
+                        PacketDirection::Inbound
+                    } else {
+                        PacketDirection::Outbound
+                    };
+                    let bytes = rng.gen_range(52..=148);
+                    out.push(make_meta(proc, ep.ip, ep.protocol, ep.port, dir, bytes, timestamp_ms, rng));
+                }
+            }
+            SimulationPreset::DailyBrowsing => {
+                // ~4-6 packets per 25ms tick (~200 pkt/s)
+                let count = rng.gen_range(3..=7);
+                for _ in 0..count {
+                    let ep = &BROWSE_ENDPOINTS[rng.gen_range(0..BROWSE_ENDPOINTS.len())];
+                    let proc = match ep.ip.octets()[0] {
+                        20 | 140 => PROC_CODE,
+                        162 => PROC_DISCORD,
+                        155 => PROC_STEAM,
+                        1 | 8 => PROC_SVCHOST,
+                        _ => PROC_CHROME,
+                    };
+                    let dir = if ep.protocol == ProtocolKind::Dns {
+                        if rng.gen_bool(0.5) {
+                            PacketDirection::Outbound
+                        } else {
+                            PacketDirection::Inbound
+                        }
+                    } else if rng.gen_bool(0.62) {
+                        PacketDirection::Inbound
+                    } else {
+                        PacketDirection::Outbound
+                    };
+                    let bytes = match (ep.protocol, dir) {
+                        (ProtocolKind::Dns, _) => rng.gen_range(64..=192),
+                        (_, PacketDirection::Inbound) => rng.gen_range(240..=1460),
+                        (_, PacketDirection::Outbound) => rng.gen_range(64..=520),
+                    };
+                    out.push(make_meta(proc, ep.ip, ep.protocol, ep.port, dir, bytes, timestamp_ms, rng));
+                }
+            }
+            SimulationPreset::WarpDownload => {
+                // High-density MTU inbound streams + periodic small outbound ACKs
+                let count = rng.gen_range(32..=48);
+                for i in 0..count {
+                    let ep = &CDN_ENDPOINTS[i % CDN_ENDPOINTS.len()];
+                    let proc = if i % 4 == 0 { PROC_CHROME } else { PROC_STEAM };
+                    let is_ack = i % 6 == 0;
+                    let (dir, bytes) = if is_ack {
+                        (PacketDirection::Outbound, rng.gen_range(40..=64))
+                    } else {
+                        (PacketDirection::Inbound, rng.gen_range(1400..=1500))
+                    };
+                    out.push(make_meta(proc, ep.ip, ep.protocol, ep.port, dir, bytes, timestamp_ms, rng));
+                }
+            }
+            SimulationPreset::RadarSweep => {
+                // Radial bursts of SYN / ICMP / small UDP probes + mild background traffic
+                let sweep_count = if tick_index % 3 == 0 { 8 } else { 3 };
+                let procs = [PROC_SVCHOST, PROC_CHROME, PROC_CODE, PROC_DISCORD, PROC_STEAM];
+                for i in 0..sweep_count {
+                    let scanner = &RADAR_SCANNERS[i % RADAR_SCANNERS.len()];
+                    let proc = procs[(tick_index as usize + i) % procs.len()];
+                    let proto = match (tick_index as usize + i) % 3 {
+                        0 => ProtocolKind::Icmp,
+                        1 => ProtocolKind::Tcp,
+                        _ => ProtocolKind::Udp,
+                    };
+                    let remote_port = match proto {
+                        ProtocolKind::Icmp => 0,
+                        _ => 1024 + (((tick_index as u16).wrapping_mul(17) + (i as u16) * 131) % 30000),
+                    };
+                    out.push(make_meta(
+                        proc,
+                        scanner.ip,
+                        proto,
+                        remote_port,
+                        PacketDirection::Inbound,
+                        rng.gen_range(48..=96),
+                        timestamp_ms,
+                        rng,
+                    ));
+                }
+                // Occasional outbound RST/ICMP reply
+                if tick_index % 2 == 0 {
+                    out.push(make_meta(
+                        PROC_SVCHOST,
+                        RADAR_SCANNERS[0].ip,
+                        ProtocolKind::Tcp,
+                        443,
+                        PacketDirection::Outbound,
+                        54,
+                        timestamp_ms,
+                        rng,
+                    ));
+                }
+            }
+            SimulationPreset::SupernovaStress => {
+                // >10,000 pkt/s (~280 packets per 25ms tick) across 220+ /16-clustered IPs
+                const CLUSTERS: &[(u8, u8)] = &[
+                    (104, 16),
+                    (142, 250),
+                    (20, 205),
+                    (52, 94),
+                    (155, 133),
+                    (151, 101),
+                    (172, 64),
+                    (13, 107),
+                    (34, 117),
+                    (99, 84),
+                    (198, 41),
+                    (162, 159),
+                ];
+                let procs = [PROC_CHROME, PROC_STEAM, PROC_CODE, PROC_DISCORD, PROC_SVCHOST];
+                let protos = [
+                    ProtocolKind::Https,
+                    ProtocolKind::Tcp,
+                    ProtocolKind::Udp,
+                    ProtocolKind::Dns,
+                    ProtocolKind::Icmp,
+                ];
+                for i in 0..280usize {
+                    let star_idx = ((tick_index as usize).wrapping_mul(37) + i) % 240;
+                    let (a, b) = CLUSTERS[star_idx % CLUSTERS.len()];
+                    let c = ((star_idx / CLUSTERS.len()) % 20 + 1) as u8;
+                    let d = ((star_idx * 13) % 240 + 10) as u8;
+                    let remote_ip = Ipv4Addr::new(a, b, c, d);
+                    let proc = procs[star_idx % procs.len()];
+                    let proto = protos[i % protos.len()];
+                    let dir = if i % 3 == 0 {
+                        PacketDirection::Outbound
+                    } else {
+                        PacketDirection::Inbound
+                    };
+                    let remote_port = match proto {
+                        ProtocolKind::Https => 443,
+                        ProtocolKind::Dns => 53,
+                        ProtocolKind::Icmp => 0,
+                        ProtocolKind::Tcp => 8080,
+                        ProtocolKind::Udp => 3478,
+                    };
+                    let bytes = match proto {
+                        ProtocolKind::Dns | ProtocolKind::Icmp => rng.gen_range(56..=140),
+                        _ => rng.gen_range(128..=1480),
+                    };
+                    out.push(make_meta(proc, remote_ip, proto, remote_port, dir, bytes, timestamp_ms, rng));
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_meta(
+    proc: MockProcess,
+    remote_ip: Ipv4Addr,
+    protocol: ProtocolKind,
+    remote_port: u16,
+    direction: PacketDirection,
+    bytes: u32,
+    timestamp_ms: u64,
+    rng: &mut impl Rng,
+) -> RawPacketMeta {
+    let local_port = if protocol == ProtocolKind::Icmp {
+        0
+    } else {
+        49152 + (proc.pid as u16 % 1000) + rng.gen_range(0..16)
+    };
+    let (src_ip, dst_ip, src_port, dst_port) = match direction {
+        PacketDirection::Outbound => (LOCAL_IP, remote_ip, local_port, remote_port),
+        PacketDirection::Inbound => (remote_ip, LOCAL_IP, remote_port, local_port),
+    };
+    RawPacketMeta {
+        timestamp_ms,
+        protocol,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        bytes,
+        direction,
+        pid_hint: Some(proc.pid),
+        process_name_hint: Some(proc.name.to_string()),
+    }
+}
+
+impl PacketSource for MockTrafficSource {
+    fn name(&self) -> &'static str {
+        "mock-traffic-simulator"
+    }
+
+    fn start(
+        &self,
+        tx: mpsc::Sender<RawPacketMeta>,
+        cancel: CancelSignal,
+    ) -> Result<CaptureStartInfo, CaptureStartError> {
+        let preset_atomic = Arc::clone(&self.preset);
+        let mut cancel_rx = cancel.subscribe();
+
+        tokio::spawn(async move {
+            let mut rng = StdRng::from_entropy();
+            let mut interval = tokio::time::interval(Duration::from_millis(25));
+            let mut tick_index: u64 = 0;
+            let mut batch = Vec::with_capacity(300);
+
+            loop {
+                tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        let preset = SimulationPreset::from_u8(preset_atomic.load(Ordering::Relaxed));
+                        let ts = now_epoch_ms();
+                        Self::generate_tick_packets(preset, tick_index, &mut rng, ts, &mut batch);
+                        tick_index = tick_index.wrapping_add(1);
+
+                        for pkt in batch.drain(..) {
+                            if tx.try_send(pkt).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(CaptureStartInfo {
+            bound_interface_ip: Some(LOCAL_IP.to_string()),
+            detail: Some("MockTrafficSource active (25ms tick generator)".to_string()),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn all_five_presets_produce_expected_traffic_profiles() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut buf = Vec::new();
+
+        // IdleOrbit: emits on tick % 4 == 0
+        MockTrafficSource::generate_tick_packets(SimulationPreset::IdleOrbit, 0, &mut rng, 1000, &mut buf);
+        assert!(!buf.is_empty());
+        assert!(buf.iter().all(|p| p.bytes <= 200));
+
+        // DailyBrowsing: multiple realistic processes
+        MockTrafficSource::generate_tick_packets(SimulationPreset::DailyBrowsing, 1, &mut rng, 1000, &mut buf);
+        assert!((3..=7).contains(&buf.len()));
+
+        // WarpDownload: high density MTU inbound + small outbound ACKs
+        MockTrafficSource::generate_tick_packets(SimulationPreset::WarpDownload, 2, &mut rng, 1000, &mut buf);
+        assert!(buf.len() >= 32);
+        assert!(buf.iter().any(|p| p.direction == PacketDirection::Inbound && p.bytes >= 1400));
+        assert!(buf.iter().any(|p| p.direction == PacketDirection::Outbound && p.bytes <= 64));
+
+        // RadarSweep: scanner radial packets
+        MockTrafficSource::generate_tick_packets(SimulationPreset::RadarSweep, 3, &mut rng, 1000, &mut buf);
+        assert!(buf.len() >= 8);
+
+        // SupernovaStress: 280 packets per tick across many unique IPs
+        let mut unique_ips = HashSet::new();
+        for tick in 0..5 {
+            MockTrafficSource::generate_tick_packets(SimulationPreset::SupernovaStress, tick, &mut rng, 1000 + tick * 25, &mut buf);
+            assert_eq!(buf.len(), 280);
+            for p in &buf {
+                unique_ips.insert(p.remote_ip());
+            }
+        }
+        assert!(unique_ips.len() >= 200, "expected >= 200 unique stars, got {}", unique_ips.len());
+    }
+}
