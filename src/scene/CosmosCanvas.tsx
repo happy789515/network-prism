@@ -2,6 +2,7 @@ import { Canvas } from '@react-three/fiber';
 import { EffectComposer, Bloom } from '@react-three/postprocessing';
 import { usePrismStore } from '../store/usePrismStore';
 import { StarfieldBackdrop } from './StarfieldBackdrop';
+import { CosmosClockDriver } from './CosmosClockDriver';
 import { CoreStar } from './CoreStar';
 import { ProcessSatellites } from './ProcessSatellites';
 import { OuterGalaxyStars } from './OuterGalaxyStars';
@@ -34,6 +35,7 @@ export function CosmosCanvas(): JSX.Element {
       <ambientLight intensity={0.25} />
       <pointLight position={[0, 0, 0]} intensity={2.4} distance={65} decay={1.5} color="#38bdf8" />
 
+      <CosmosClockDriver />
       <StarfieldBackdrop />
       <CoreStar />
       <ProcessSatellites />

@@ -284,7 +284,7 @@ function createShootingStarBaseGeometry(): THREE.BufferGeometry {
  * draining `sceneBuffer.pendingPhotons` in `useFrame` with zero per-frame allocations.
  */
 export function PacketPhotonPool(): JSX.Element {
-  const simTimeRef = useRef(0);
+  const lastResetSeqRef = useRef(sceneBuffer.photonPoolResetSeq);
   const cursorRef = useRef(0);
 
   const pool = useMemo(() => {
@@ -369,19 +369,24 @@ export function PacketPhotonPool(): JSX.Element {
     };
   }, [pool]);
 
-  useFrame((state, delta) => {
+  useFrame((state) => {
     const storeState = usePrismStore.getState();
     const pending = sceneBuffer.pendingPhotons;
+    const simTime = sceneBuffer.cosmosTimeSec;
+    pool.material.uniforms.uTime.value = simTime;
 
-    if (storeState.paused) {
+    const didReset = lastResetSeqRef.current !== sceneBuffer.photonPoolResetSeq;
+    if (didReset) {
+      lastResetSeqRef.current = sceneBuffer.photonPoolResetSeq;
+      pool.scaleArr.fill(0);
+      pool.aScale.needsUpdate = true;
+      cursorRef.current = 0;
+    }
+
+    if (storeState.paused && !didReset) {
       pending.length = 0;
       return;
     }
-
-    const dt = Math.min(delta, 0.05);
-    simTimeRef.current += dt;
-    const simTime = simTimeRef.current;
-    pool.material.uniforms.uTime.value = simTime;
 
     const pendingCount = pending.length;
     if (pendingCount === 0) return;
@@ -406,9 +411,10 @@ export function PacketPhotonPool(): JSX.Element {
       excessPending > 0 ? Math.max(0.45, 1.0 - excessPending / 260) : 1.0;
     const densityScale =
       excessPending > 0 ? Math.max(0.76, 1.0 - excessPending / 520) : 1.0;
+    const maxSpawns = didReset ? 320 : MAX_SPAWNS_PER_FRAME;
     const keepRatio =
-      pendingCount > MAX_SPAWNS_PER_FRAME
-        ? MAX_SPAWNS_PER_FRAME / pendingCount
+      pendingCount > maxSpawns
+        ? maxSpawns / pendingCount
         : 1.0;
 
     let spawnBudget = 0.0;
@@ -447,13 +453,9 @@ export function PacketPhotonPool(): JSX.Element {
         _starPos.set(star.x, star.y, star.z);
       }
 
-      recordLinkActivity(photon.pid, photon.remoteIp, nowMs);
-
-      spawnBudget += keepRatio;
-      if (spawnBudget < 1.0) continue;
-      spawnBudget -= 1.0;
-
-      computeSatellitePosition(sat, elapsedSec, _satPos);
+      const ageOffset = photon.ageOffsetSec ?? 0;
+      const satEvalTime = photon.spawnSimTimeSec ?? simTime;
+      computeSatellitePosition(sat, satEvalTime, _satPos);
 
       const isOutbound = isAbsorbed ? true : photon.direction === 'outbound';
       if (isOutbound) {
@@ -469,17 +471,33 @@ export function PacketPhotonPool(): JSX.Element {
       const dist = _dir.length();
       if (dist < 0.01) continue;
 
+      const slot = cursorRef.current;
+
+      // Deterministic slot hashes (zero Math.random GC overhead)
+      const hash1 = (((slot * 2654435761) >>> 0) & 0xffff) / 65535;
+      // Shooting-star flight durations: brisk gravitational plunge for absorbed photons
+      const duration = isAbsorbed
+        ? 0.72 + hash1 * 0.32
+        : photon.protocol === 'DNS'
+          ? 0.65 + hash1 * 0.2
+          : 0.95 + hash1 * 0.5;
+
+      if (ageOffset >= duration) continue;
+
+      recordLinkActivity(photon.pid, photon.remoteIp, nowMs);
+
+      spawnBudget += keepRatio;
+      if (spawnBudget < 1.0) continue;
+      spawnBudget -= 1.0;
+
+      cursorRef.current = (slot + 1) % MAX_PHOTONS;
+
       _perp.crossVectors(_dir, _upAxis);
       if (_perp.lengthSq() < 0.001) {
         _perp.crossVectors(_dir, _fallbackAxis);
       }
       _perp.normalize();
 
-      const slot = cursorRef.current;
-      cursorRef.current = (slot + 1) % MAX_PHOTONS;
-
-      // Deterministic slot hashes (zero Math.random GC overhead)
-      const hash1 = (((slot * 2654435761) >>> 0) & 0xffff) / 65535;
       const hash2 = ((((slot + i * 17) * 2246822519) >>> 0) & 0xffff) / 65535;
       const jitter = hash1 - 0.5;
 
@@ -492,7 +510,9 @@ export function PacketPhotonPool(): JSX.Element {
           .addScaledVector(_perp, pullBend)
           .addScaledVector(_upAxis, jitter * dist * 0.18 + 2.2);
 
-        recordBlackHoleAbsorption(photon.remoteIp, elapsedSec, Math.max(1, photon.weight));
+        if (!sceneBuffer.replayMode) {
+          recordBlackHoleAbsorption(photon.remoteIp, elapsedSec, Math.max(1, photon.weight));
+        }
       } else {
         _mid.addVectors(_p0, _p2).multiplyScalar(0.5);
         const arcLift = dist * (0.16 + Math.abs(jitter) * 0.14);
@@ -532,13 +552,6 @@ export function PacketPhotonPool(): JSX.Element {
         Math.min(Math.log2(Math.max(1, photon.weight)) * 0.1, 0.4);
       const finalScale = Math.min(sizeWeight * scaleMult * (isAbsorbed ? 1.08 : 1.0), 1.48);
 
-      // Shooting-star flight durations: brisk gravitational plunge for absorbed photons
-      const duration = isAbsorbed
-        ? 0.72 + hash1 * 0.32
-        : photon.protocol === 'DNS'
-          ? 0.65 + hash1 * 0.2
-          : 0.95 + hash1 * 0.5;
-
       const trailSpan = isAbsorbed ? 0.26 + hash2 * 0.14 : 0.2 + hash2 * 0.14;
       const seed = hash1;
 
@@ -557,7 +570,7 @@ export function PacketPhotonPool(): JSX.Element {
       pool.endArr[idx3 + 1] = _p2.y;
       pool.endArr[idx3 + 2] = _p2.z;
 
-      pool.timingArr[idx2] = simTime;
+      pool.timingArr[idx2] = simTime - ageOffset;
       pool.timingArr[idx2 + 1] = duration;
 
       pool.colorArr[idx3] = _color.r;

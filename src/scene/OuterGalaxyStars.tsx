@@ -127,12 +127,12 @@ export function OuterGalaxyStars(): JSX.Element {
     return labels;
   }, [favoriteRemotes, remoteStarsList, selectedNode, blockedIps]);
 
-  useFrame((state) => {
+  useFrame(() => {
     const coreMesh = coreMeshRef.current;
     const haloMesh = haloMeshRef.current;
     if (!coreMesh || !haloMesh) return;
 
-    const elapsedSec = state.clock.elapsedTime;
+    const cosmosSec = sceneBuffer.cosmosTimeSec;
     const nowMs =
       sceneBuffer.latestSummary.timestampMs > 0
         ? sceneBuffer.latestSummary.timestampMs
@@ -161,7 +161,7 @@ export function OuterGalaxyStars(): JSX.Element {
       const ttlFade = ageMs > 12_000 ? Math.max(0.1, 1 - (ageMs - 12_000) / 13_000) : 1.0;
 
       const baseScale = 0.52 + Math.min(Math.log10(1 + star.bytesPerSec) * 0.21, 1.35);
-      const twinkle = 0.94 + 0.06 * Math.sin(elapsedSec * 2.4 + idx * 0.73);
+      const twinkle = 0.94 + 0.06 * Math.sin(cosmosSec * 2.4 + idx * 0.73);
       const protocolEnabled = protocolFilter[star.primaryProtocol];
 
       const isSelected = selectedRemoteIp === star.ip;

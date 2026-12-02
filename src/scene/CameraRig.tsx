@@ -72,7 +72,7 @@ export function CameraRig(): JSX.Element {
       const pid = Number(currentSelected.id);
       const sat = sceneBuffer.satellites.get(pid);
       if (sat) {
-        computeSatellitePosition(sat, elapsedSec, _satPos);
+        computeSatellitePosition(sat, sceneBuffer.cosmosTimeSec, _satPos);
         _targetPos.copy(_satPos);
         hasValidTarget = true;
         desiredDistance = 16;

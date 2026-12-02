@@ -96,7 +96,8 @@ function SatelliteLabel({
     }
     group.visible = true;
     const elapsedSec = state.clock.elapsedTime;
-    computeSatellitePosition(sat, elapsedSec, _labelPos);
+    const cosmosSec = sceneBuffer.cosmosTimeSec;
+    computeSatellitePosition(sat, cosmosSec, _labelPos);
     if (collision && !collision.impacted && collision.startSec !== null) {
       const p = Math.min(
         1,
@@ -270,6 +271,7 @@ export function ProcessSatellites(): JSX.Element {
     if (!coreMesh || !haloMesh || !trailArcMesh || !highlightOrbitMesh) return;
 
     const elapsedSec = state.clock.elapsedTime;
+    const cosmosSec = sceneBuffer.cosmosTimeSec;
     const nowMs =
       sceneBuffer.latestSummary.timestampMs > 0
         ? sceneBuffer.latestSummary.timestampMs
@@ -294,7 +296,7 @@ export function ProcessSatellites(): JSX.Element {
       }
 
       instancePidRef.current[idx] = sat.pid;
-      computeSatellitePosition(sat, elapsedSec, _satPos);
+      computeSatellitePosition(sat, cosmosSec, _satPos);
 
       let isIncoming = false;
       let incomingProgress = 0;
@@ -359,7 +361,7 @@ export function ProcessSatellites(): JSX.Element {
         (0.75 + 0.25 * ttlFade);
 
       // Core icosahedron transform
-      _satEuler.set(elapsedSec * 0.45 + idx, elapsedSec * 0.7 + sat.orbitAngle, 0);
+      _satEuler.set(cosmosSec * 0.45 + idx, cosmosSec * 0.7 + sat.orbitAngle, 0);
       _satQuat.setFromEuler(_satEuler);
       _satScale.setScalar(finalScale);
       _satMatrix.compose(_satPos, _satQuat, _satScale);
@@ -388,7 +390,7 @@ export function ProcessSatellites(): JSX.Element {
       coreMesh.setColorAt(idx, _satColor);
 
       // Equatorial ring halo transform (warm gold accent for favorited satellites)
-      _satEuler.set(Math.PI / 2 - sat.inclination, 0, elapsedSec * 0.9 + sat.orbitAngle);
+      _satEuler.set(Math.PI / 2 - sat.inclination, 0, cosmosSec * 0.9 + sat.orbitAngle);
       _satQuat.setFromEuler(_satEuler);
       _satScale.setScalar(finalScale * (isSelected ? 1.18 : isFavorite ? 1.14 : 1.0));
       _satMatrix.compose(_satPos, _satQuat, _satScale);
@@ -411,7 +413,7 @@ export function ProcessSatellites(): JSX.Element {
       haloMesh.setColorAt(idx, _satColor);
 
       // Sleek trailing orbital arc (~39° wake behind every active satellite on its inclined plane)
-      const currentAngle = sat.orbitAngle + elapsedSec * sat.orbitSpeed;
+      const currentAngle = sat.orbitAngle + cosmosSec * sat.orbitSpeed;
       const trailStartAngle = currentAngle - TRAIL_ARC_RAD - 0.03;
       _orbitEuler.set(Math.PI / 2 - sat.inclination, 0, trailStartAngle, 'XYZ');
       _orbitQuat.setFromEuler(_orbitEuler);
