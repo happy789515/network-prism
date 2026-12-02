@@ -2,12 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFrame } from '@react-three/fiber';
 import { Html } from '@react-three/drei';
 import * as THREE from 'three';
-import type { ProtocolKind } from '../types/network';
-import { sceneBuffer } from '../store/ringBuffer';
+import { LOCAL_HOST_ID, type ProtocolKind } from '../types/network';
+import { sceneBuffer, starKey } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
 import { hasRecentLink, PROTOCOL_HEX, writeProtocolHdrColor } from './prismPalette';
 
-const MAX_REMOTE_STARS = 512;
+const MAX_REMOTE_STARS = 1536;
 const MAX_FAVORITE_STAR_LABELS = 8;
 
 // Pre-allocated scratch objects for Zero-GC useFrame
@@ -20,6 +20,8 @@ const _goldCoreColor = new THREE.Color(2.45, 1.85, 0.48);
 const _goldHaloColor = new THREE.Color(1.85, 1.38, 0.34);
 
 interface HoveredStarInfo {
+  key: string;
+  hostId: string;
   ip: string;
   hostname: string | null;
   protocol: ProtocolKind;
@@ -36,18 +38,20 @@ function formatRate(bytesPerSec: number): string {
 }
 
 /**
- * Outer galaxy remote host stars (`r = 38..115`) rendered via InstancedMesh
- * up to 512 nodes with protocol-tinted HDR glow, favorite gold accents,
- * black-hole masking, TTL fade-out, and picking.
+ * Multi-galaxy outer remote host stars (`MAX_REMOTE_STARS = 1536`) rendered via InstancedMesh
+ * with inter-galactic peer deduplication, protocol-tinted HDR glow, favorite gold accents,
+ * black-hole masking, TTL fade-out, and composite-key picking.
  */
 export function OuterGalaxyStars(): JSX.Element {
   const coreMeshRef = useRef<THREE.InstancedMesh>(null);
   const haloMeshRef = useRef<THREE.InstancedMesh>(null);
-  const instanceIpsRef = useRef<string[]>(new Array<string>(MAX_REMOTE_STARS).fill(''));
+  const instanceKeysRef = useRef<string[]>(new Array<string>(MAX_REMOTE_STARS).fill(''));
   const favoriteRemotesSetRef = useRef<Set<string>>(new Set());
   const [hoveredStar, setHoveredStar] = useState<HoveredStarInfo | null>(null);
 
   const selectedNode = usePrismStore((s) => s.selectedNode);
+  const activeHostId = usePrismStore((s) => s.activeHostId);
+  const viewMode = usePrismStore((s) => s.viewMode);
   const remoteStarsList = usePrismStore((s) => s.remoteStars);
   const favoriteRemotes = usePrismStore((s) => s.favoriteRemotes);
   const blockedIps = usePrismStore((s) => s.blockedIps);
@@ -62,7 +66,7 @@ export function OuterGalaxyStars(): JSX.Element {
   const haloGeometry = useMemo(() => new THREE.SphereGeometry(0.72, 24, 24), []);
 
   useEffect(() => {
-    const bound = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 190);
+    const bound = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 520);
     if (coreMeshRef.current) coreMeshRef.current.boundingSphere = bound;
     if (haloMeshRef.current) haloMeshRef.current.boundingSphere = bound;
 
@@ -75,14 +79,21 @@ export function OuterGalaxyStars(): JSX.Element {
 
   const selectedRemoteInfo = useMemo(() => {
     if (selectedNode?.kind !== 'remote') return null;
+    const hostId = selectedNode.hostId ?? activeHostId;
+    const key = starKey(hostId, selectedNode.id);
     // BlackHoleField owns the selected reticle & label when this IP is a black hole
-    if (sceneBuffer.blackHoles.has(selectedNode.id) || blockedIps[selectedNode.id]) {
+    if (
+      sceneBuffer.blackHoles.has(key) ||
+      (hostId === activeHostId && blockedIps[selectedNode.id])
+    ) {
       return null;
     }
-    const runtime = sceneBuffer.remoteStars.get(selectedNode.id);
+    const runtime = sceneBuffer.remoteStars.get(key);
     if (runtime) {
       const resolvedHost = sceneBuffer.hostnames.get(runtime.ip) ?? runtime.hostname;
       return {
+        key,
+        hostId: runtime.hostId,
         ip: runtime.ip,
         label: resolvedHost ?? runtime.ip,
         isFavorite: favoriteRemoteSet.has(runtime.ip),
@@ -92,31 +103,43 @@ export function OuterGalaxyStars(): JSX.Element {
         protocol: runtime.primaryProtocol,
       };
     }
-    const dto = remoteStarsList.find((s) => s.ip === selectedNode.id);
-    if (!dto) return null;
-    return {
-      ip: dto.ip,
-      label: dto.hostname ?? dto.ip,
-      isFavorite: favoriteRemoteSet.has(dto.ip),
-      x: 0,
-      y: 0,
-      z: 0,
-      protocol: dto.primaryProtocol,
-    };
-  }, [selectedNode, remoteStarsList, blockedIps, favoriteRemoteSet]);
+    if (hostId === activeHostId) {
+      const dto = remoteStarsList.find((s) => s.ip === selectedNode.id);
+      if (dto) {
+        return {
+          key,
+          hostId,
+          ip: dto.ip,
+          label: dto.hostname ?? dto.ip,
+          isFavorite: favoriteRemoteSet.has(dto.ip),
+          x: 0,
+          y: 0,
+          z: 0,
+          protocol: dto.primaryProtocol,
+        };
+      }
+    }
+    return null;
+  }, [selectedNode, activeHostId, remoteStarsList, blockedIps, favoriteRemoteSet]);
 
-  // Compact floating gold-star labels for active favorited remote stars (capped at 8)
+  // Compact floating gold-star labels for active favorited remote stars in active galaxy (capped at 8)
   const favoritedStarLabels = useMemo(() => {
-    const labels: { ip: string; label: string; x: number; y: number; z: number }[] = [];
+    if (viewMode !== 'galaxy') return [];
+    const labels: { key: string; ip: string; label: string; x: number; y: number; z: number }[] =
+      [];
     for (let i = 0; i < favoriteRemotes.length; i += 1) {
       if (labels.length >= MAX_FAVORITE_STAR_LABELS) break;
       const ip = favoriteRemotes[i];
-      if (selectedNode?.kind === 'remote' && selectedNode.id === ip) continue;
-      if (blockedIps[ip] || sceneBuffer.blackHoles.has(ip)) continue;
-      const runtime = sceneBuffer.remoteStars.get(ip);
+      const key = starKey(activeHostId, ip);
+      if (selectedRemoteInfo?.key === key) continue;
+      if (blockedIps[ip] || sceneBuffer.blackHoles.has(key)) continue;
+      const runtime = sceneBuffer.remoteStars.get(key);
       if (!runtime) continue;
+      const peerHostId = sceneBuffer.hostIpToHostId.get(ip);
+      if (peerHostId && peerHostId !== activeHostId) continue;
       const resolvedHost = sceneBuffer.hostnames.get(ip) ?? runtime.hostname;
       labels.push({
+        key,
         ip,
         label: resolvedHost ?? ip,
         x: runtime.x,
@@ -125,7 +148,7 @@ export function OuterGalaxyStars(): JSX.Element {
       });
     }
     return labels;
-  }, [favoriteRemotes, remoteStarsList, selectedNode, blockedIps]);
+  }, [favoriteRemotes, activeHostId, viewMode, remoteStarsList, selectedRemoteInfo, blockedIps]);
 
   useFrame(() => {
     const coreMesh = coreMeshRef.current;
@@ -140,21 +163,34 @@ export function OuterGalaxyStars(): JSX.Element {
     const storeState = usePrismStore.getState();
     const sel = storeState.selectedNode;
     const protocolFilter = storeState.protocolFilter;
+    const fallbackHostId = storeState.activeHostId || LOCAL_HOST_ID;
     const selectedPid = sel?.kind === 'process' ? Number(sel.id) : null;
-    const selectedRemoteIp = sel?.kind === 'remote' ? sel.id : null;
+    const selectedProcessHostId =
+      sel?.kind === 'process' ? (sel.hostId ?? fallbackHostId) : null;
+    const selectedRemoteKey =
+      sel?.kind === 'remote' ? starKey(sel.hostId ?? fallbackHostId, sel.id) : null;
     const favSet = favoriteRemotesSetRef.current;
     const blackHoles = sceneBuffer.blackHoles;
+    const hostIpToHostId = sceneBuffer.hostIpToHostId;
 
     let idx = 0;
     for (const star of sceneBuffer.remoteStars.values()) {
       if (idx >= MAX_REMOTE_STARS) break;
 
+      const key = starKey(star.hostId, star.ip);
+
       // Hide normal star whenever it has collapsed into a black hole
-      if (blackHoles.has(star.ip)) {
+      if (blackHoles.has(key)) {
         continue;
       }
 
-      instanceIpsRef.current[idx] = star.ip;
+      // Hide duplicate rim star if this IP belongs to another registered peer galaxy
+      const peerHostId = hostIpToHostId.get(star.ip);
+      if (peerHostId && peerHostId !== star.hostId) {
+        continue;
+      }
+
+      instanceKeysRef.current[idx] = key;
       _starPos.set(star.x, star.y, star.z);
 
       const ageMs = nowMs - star.lastSeenMs;
@@ -164,11 +200,13 @@ export function OuterGalaxyStars(): JSX.Element {
       const twinkle = 0.94 + 0.06 * Math.sin(cosmosSec * 2.4 + idx * 0.73);
       const protocolEnabled = protocolFilter[star.primaryProtocol];
 
-      const isSelected = selectedRemoteIp === star.ip;
-      const isHovered = hoveredStar?.ip === star.ip;
+      const isSelected = selectedRemoteKey === key;
+      const isHovered = hoveredStar?.key === key;
       const isFavorite = favSet.has(star.ip);
       const isConnectedToSelectedProcess =
-        selectedPid !== null && hasRecentLink(selectedPid, star.ip, nowMs);
+        selectedPid !== null &&
+        selectedProcessHostId === star.hostId &&
+        hasRecentLink(selectedPid, star.ip, nowMs, star.hostId);
 
       let intensity = 0.85 * ttlFade * twinkle;
       let scaleMult = 1.0;
@@ -249,9 +287,8 @@ export function OuterGalaxyStars(): JSX.Element {
 
   const hoveredVisible =
     hoveredStar !== null &&
-    hoveredStar.ip !== selectedRemoteInfo?.ip &&
-    !blockedIps[hoveredStar.ip] &&
-    !sceneBuffer.blackHoles.has(hoveredStar.ip);
+    hoveredStar.key !== selectedRemoteInfo?.key &&
+    !sceneBuffer.blackHoles.has(hoveredStar.key);
 
   return (
     <group name="outer-galaxy-stars">
@@ -263,23 +300,30 @@ export function OuterGalaxyStars(): JSX.Element {
         onClick={(e) => {
           e.stopPropagation();
           if (e.instanceId === undefined) return;
-          const ip = instanceIpsRef.current[e.instanceId];
-          if (ip) {
-            usePrismStore.getState().selectNode({ kind: 'remote', id: ip });
+          const key = instanceKeysRef.current[e.instanceId];
+          const star = key ? sceneBuffer.remoteStars.get(key) : undefined;
+          if (star) {
+            usePrismStore.getState().selectNode({
+              kind: 'remote',
+              id: star.ip,
+              hostId: star.hostId,
+            });
           }
         }}
         onPointerMove={(e) => {
           e.stopPropagation();
           if (e.instanceId === undefined) return;
-          const ip = instanceIpsRef.current[e.instanceId];
-          if (!ip || sceneBuffer.blackHoles.has(ip)) return;
-          if (hoveredStar?.ip === ip) return;
-          const star = sceneBuffer.remoteStars.get(ip);
+          const key = instanceKeysRef.current[e.instanceId];
+          if (!key || sceneBuffer.blackHoles.has(key)) return;
+          if (hoveredStar?.key === key) return;
+          const star = sceneBuffer.remoteStars.get(key);
           if (!star) return;
-          const resolvedHostname = sceneBuffer.hostnames.get(ip) ?? star.hostname;
+          const resolvedHostname = sceneBuffer.hostnames.get(star.ip) ?? star.hostname;
           document.body.style.cursor = 'pointer';
           setHoveredStar({
-            ip,
+            key,
+            hostId: star.hostId,
+            ip: star.ip,
             hostname: resolvedHostname,
             protocol: star.primaryProtocol,
             bytesPerSec: star.bytesPerSec,
@@ -318,7 +362,7 @@ export function OuterGalaxyStars(): JSX.Element {
       {/* Compact gold-star floating labels for active favorited remote stars (up to 8) */}
       {favoritedStarLabels.map((fav) => (
         <Html
-          key={fav.ip}
+          key={fav.key}
           position={[fav.x, fav.y + 1.55, fav.z]}
           center
           zIndexRange={[4, 0]}

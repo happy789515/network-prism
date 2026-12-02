@@ -53,6 +53,7 @@ const SHARD_SIZE = new Float32Array(DEBRIS_PER_COLLISION);
 
 // Pre-allocated scratch objects for strictly Zero-GC useFrame updates
 const _satPos = new THREE.Vector3();
+const _relSatPos = new THREE.Vector3();
 const _startPos = new THREE.Vector3();
 const _planetPos = new THREE.Vector3();
 const _trailPos = new THREE.Vector3();
@@ -65,7 +66,7 @@ const _quat = new THREE.Quaternion();
 const _scale = new THREE.Vector3();
 const _matrix = new THREE.Matrix4();
 const _color = new THREE.Color();
-const _completedPids: number[] = [];
+const _completedKeys: string[] = [];
 
 function buildMoltenPlanetGeometry(): THREE.IcosahedronGeometry {
   const geo = new THREE.IcosahedronGeometry(1.15, 2);
@@ -79,8 +80,8 @@ function buildMoltenPlanetGeometry(): THREE.IcosahedronGeometry {
     const vz = pos.getZ(i);
     const ridge =
       Math.sin(vx * 3.8 + vy * 2.1) *
-      Math.cos(vz * 3.4 - vx * 1.7) *
-      0.5 +
+        Math.cos(vz * 3.4 - vx * 1.7) *
+        0.5 +
       0.5;
     const displacement = 0.92 + ridge * 0.16;
     pos.setXYZ(i, vx * displacement, vy * displacement, vz * displacement);
@@ -98,8 +99,8 @@ function buildMoltenPlanetGeometry(): THREE.IcosahedronGeometry {
 }
 
 /**
- * Pool-based 3D Rogue Planet Collision & Supernova Shatter VFX.
- * Strict Zero-GC inside useFrame with pre-allocated InstancedMeshes.
+ * Pool-based 3D Rogue Planet Collision & Supernova Shatter VFX,
+ * keyed by composite `satKey(hostId, pid)` across all galaxies.
  */
 export function PlanetCollisionEffect(): JSX.Element {
   const planetMeshRef = useRef<THREE.InstancedMesh>(null);
@@ -255,7 +256,8 @@ export function PlanetCollisionEffect(): JSX.Element {
 
     hadActiveRef.current = true;
     const elapsedSec = state.clock.elapsedTime;
-    _completedPids.length = 0;
+    const cosmosSec = sceneBuffer.cosmosTimeSec;
+    _completedKeys.length = 0;
 
     let planetIdx = 0;
     let comaIdx = 0;
@@ -265,7 +267,7 @@ export function PlanetCollisionEffect(): JSX.Element {
     let debrisIdx = 0;
     let processedCount = 0;
 
-    for (const collision of collisions.values()) {
+    for (const [key, collision] of collisions) {
       if (processedCount >= MAX_COLLISIONS) break;
       processedCount += 1;
 
@@ -276,13 +278,13 @@ export function PlanetCollisionEffect(): JSX.Element {
       const t = elapsedSec - collision.startSec;
 
       if (t >= COLLISION_TOTAL_DURATION_SEC) {
-        _completedPids.push(collision.pid);
+        _completedKeys.push(key);
         continue;
       }
 
-      const sat = sceneBuffer.satellites.get(collision.pid);
+      const sat = sceneBuffer.satellites.get(key);
       if (sat && !collision.impacted) {
-        computeSatellitePosition(sat, elapsedSec, _satPos);
+        computeSatellitePosition(sat, cosmosSec, _satPos);
         collision.impactX = _satPos.x;
         collision.impactY = _satPos.y;
         collision.impactZ = _satPos.z;
@@ -301,7 +303,19 @@ export function PlanetCollisionEffect(): JSX.Element {
           Math.sin(collision.approachElev),
           Math.sin(collision.approachAngle) * cosElev,
         );
-        if (_satPos.lengthSq() > 0.01 && _dirVec.dot(_satPos) < 0) {
+        const galaxyOrigin = sat
+          ? sat.galaxyOrigin
+          : sceneBuffer.galaxyOrigins.get(collision.hostId);
+        if (galaxyOrigin) {
+          _relSatPos.set(
+            _satPos.x - galaxyOrigin[0],
+            _satPos.y - galaxyOrigin[1],
+            _satPos.z - galaxyOrigin[2],
+          );
+        } else {
+          _relSatPos.copy(_satPos);
+        }
+        if (_relSatPos.lengthSq() > 0.01 && _dirVec.dot(_relSatPos) < 0) {
           _dirVec.x = -_dirVec.x;
           _dirVec.z = -_dirVec.z;
         }
@@ -419,7 +433,6 @@ export function PlanetCollisionEffect(): JSX.Element {
       const sinYaw = Math.sin(seedYaw);
       const shardFadeScale = 1 - Math.pow(u, 1.9);
 
-      // Cooling HDR ramp: white-yellow -> fiery orange -> crimson -> vanish
       let rCol: number;
       let gCol: number;
       let bCol: number;
@@ -476,10 +489,10 @@ export function PlanetCollisionEffect(): JSX.Element {
       }
     }
 
-    for (let i = 0; i < _completedPids.length; i += 1) {
-      collisions.delete(_completedPids[i]);
+    for (let i = 0; i < _completedKeys.length; i += 1) {
+      collisions.delete(_completedKeys[i]);
     }
-    _completedPids.length = 0;
+    _completedKeys.length = 0;
 
     planetMesh.count = planetIdx;
     comaMesh.count = comaIdx;

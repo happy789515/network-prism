@@ -2,19 +2,19 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFrame } from '@react-three/fiber';
 import { Html } from '@react-three/drei';
 import * as THREE from 'three';
-import type { ProcessNodeDto } from '../types/network';
+import { type ProcessNodeDto } from '../types/network';
 import {
   COLLISION_IMPACT_DURATION_SEC,
   isProcessDestroyed,
+  satKey,
   sceneBuffer,
   type SelectedNodeRef,
 } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
 import { computeSatellitePosition, hasRecentLink } from './prismPalette';
 
-const MAX_SATELLITES = 128;
+const MAX_SATELLITES = 384;
 const MAX_VISIBLE_LABELS = 8;
-const REFERENCE_ORBIT_RADII = [8, 12, 16] as const;
 const TRAIL_ARC_RAD = Math.PI * 0.22;
 
 // Pre-allocated scratch objects for Zero-GC useFrame updates
@@ -64,7 +64,15 @@ function createTrailingArcGeometry(): THREE.TorusGeometry {
   return geo;
 }
 
+interface SatelliteLabelEntry {
+  satKeyStr: string;
+  hostId: string;
+  process: ProcessNodeDto;
+}
+
 interface SatelliteLabelProps {
+  satKeyStr: string;
+  hostId: string;
   process: ProcessNodeDto;
   isSelected: boolean;
   isHovered: boolean;
@@ -73,6 +81,8 @@ interface SatelliteLabelProps {
 }
 
 function SatelliteLabel({
+  satKeyStr,
+  hostId,
   process,
   isSelected,
   isHovered,
@@ -88,9 +98,13 @@ function SatelliteLabel({
       sceneBuffer.latestSummary.timestampMs > 0
         ? sceneBuffer.latestSummary.timestampMs
         : Date.now();
-    const sat = sceneBuffer.satellites.get(process.pid);
-    const collision = sceneBuffer.activeCollisions.get(process.pid);
-    if (!sat || (collision && collision.impacted) || isProcessDestroyed(process.pid, nowMs)) {
+    const sat = sceneBuffer.satellites.get(satKeyStr);
+    const collision = sceneBuffer.activeCollisions.get(satKeyStr);
+    if (
+      !sat ||
+      (collision && collision.impacted) ||
+      isProcessDestroyed(process.pid, nowMs, hostId)
+    ) {
       group.visible = false;
       return;
     }
@@ -150,9 +164,8 @@ function SatelliteLabel({
 }
 
 /**
- * Inner-orbit local process satellites (`r = 8..16`) rendered via InstancedMesh
- * with 3 clean concentric ecliptic reference rings, pooled trailing orbital arcs,
- * selective 360° highlight rings (selected/hovered/favorited), and gold favorite accents.
+ * Multi-galaxy inner-orbit process satellites (`MAX_SATELLITES = 384`) rendered via InstancedMesh
+ * with per-galaxy `sat.galaxyOrigin` trailing orbital arcs and selective 360° highlight rings.
  */
 export function ProcessSatellites(): JSX.Element {
   const coreMeshRef = useRef<THREE.InstancedMesh>(null);
@@ -160,12 +173,14 @@ export function ProcessSatellites(): JSX.Element {
   const trailArcMeshRef = useRef<THREE.InstancedMesh>(null);
   const highlightOrbitMeshRef = useRef<THREE.InstancedMesh>(null);
 
-  const instancePidRef = useRef<Int32Array>(new Int32Array(MAX_SATELLITES));
+  const instanceKeysRef = useRef<string[]>(new Array<string>(MAX_SATELLITES).fill(''));
   const favoriteSetRef = useRef<Set<string>>(new Set());
   const favNameCacheRef = useRef<Map<string, boolean>>(new Map());
-  const [hoveredPid, setHoveredPid] = useState<number | null>(null);
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
 
   const processes = usePrismStore((s) => s.processes);
+  const activeHostId = usePrismStore((s) => s.activeHostId);
+  const viewMode = usePrismStore((s) => s.viewMode);
   const selectedNode = usePrismStore((s) => s.selectedNode);
   const processSearch = usePrismStore((s) => s.processSearch);
   const killingPids = usePrismStore((s) => s.killingPids);
@@ -186,13 +201,9 @@ export function ProcessSatellites(): JSX.Element {
   const haloGeometry = useMemo(() => new THREE.TorusGeometry(0.84, 0.045, 10, 48), []);
   const trailArcGeometry = useMemo(() => createTrailingArcGeometry(), []);
   const highlightOrbitGeometry = useMemo(() => new THREE.TorusGeometry(1, 0.0065, 6, 96), []);
-  const referenceRingGeometries = useMemo(
-    () => REFERENCE_ORBIT_RADII.map((r) => new THREE.TorusGeometry(r, 0.018, 6, 128)),
-    [],
-  );
 
   useEffect(() => {
-    const bound = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 24);
+    const bound = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 480);
     if (coreMeshRef.current) coreMeshRef.current.boundingSphere = bound;
     if (haloMeshRef.current) haloMeshRef.current.boundingSphere = bound;
 
@@ -202,66 +213,94 @@ export function ProcessSatellites(): JSX.Element {
       haloGeometry.dispose();
       trailArcGeometry.dispose();
       highlightOrbitGeometry.dispose();
-      for (let i = 0; i < referenceRingGeometries.length; i += 1) {
-        referenceRingGeometries[i].dispose();
-      }
     };
-  }, [
-    coreGeometry,
-    haloGeometry,
-    trailArcGeometry,
-    highlightOrbitGeometry,
-    referenceRingGeometries,
-  ]);
+  }, [coreGeometry, haloGeometry, trailArcGeometry, highlightOrbitGeometry]);
 
-  // Select top/matching/selected/favorited processes for crisp floating labels (~5Hz store rate)
-  const labeledProcesses = useMemo(() => {
+  const selectedSatKey =
+    selectedNode?.kind === 'process'
+      ? satKey(selectedNode.hostId ?? activeHostId, Number(selectedNode.id))
+      : null;
+
+  // Show labels only for activeHostId (in 'galaxy' mode) or selected/hovered satellites
+  const labeledSatellites = useMemo(() => {
     const query = processSearch.trim().toLowerCase();
-    const selectedPid =
-      selectedNode?.kind === 'process' ? Number(selectedNode.id) : null;
+    const chosen: SatelliteLabelEntry[] = [];
+    const seen = new Set<string>();
 
-    const sorted = [...processes].sort(
-      (a, b) =>
-        b.bytesInPerSec + b.bytesOutPerSec - (a.bytesInPerSec + a.bytesOutPerSec),
-    );
-
-    const chosen: ProcessNodeDto[] = [];
-    const seen = new Set<number>();
-
-    const pushProcess = (proc: ProcessNodeDto | undefined) => {
-      if (!proc || seen.has(proc.pid)) return;
-      seen.add(proc.pid);
-      chosen.push(proc);
+    const pushEntry = (hostId: string, proc: ProcessNodeDto | undefined) => {
+      if (!proc) return;
+      const key = satKey(hostId, proc.pid);
+      if (seen.has(key)) return;
+      seen.add(key);
+      chosen.push({ satKeyStr: key, hostId, process: proc });
     };
 
-    if (selectedPid !== null) {
-      pushProcess(sorted.find((p) => p.pid === selectedPid));
-    }
-    if (hoveredPid !== null) {
-      pushProcess(sorted.find((p) => p.pid === hoveredPid));
-    }
-    for (const proc of sorted) {
-      if (killingPids[proc.pid] === 'incoming') {
-        pushProcess(proc);
-      }
-    }
-    // Prioritize all favorited process satellites
-    for (const proc of sorted) {
-      if (favoriteLowerSet.has(proc.name.toLowerCase())) {
-        pushProcess(proc);
+    if (selectedSatKey) {
+      const selSat = sceneBuffer.satellites.get(selectedSatKey);
+      if (selSat) {
+        pushEntry(selSat.hostId, selSat);
       }
     }
 
-    for (const proc of sorted) {
-      if (chosen.length >= MAX_VISIBLE_LABELS) break;
-      if (query && !proc.name.toLowerCase().includes(query) && !String(proc.pid).includes(query)) {
-        continue;
+    if (hoveredKey) {
+      const hovSat = sceneBuffer.satellites.get(hoveredKey);
+      if (hovSat) {
+        pushEntry(hovSat.hostId, hovSat);
       }
-      pushProcess(proc);
+    }
+
+    for (const collision of sceneBuffer.activeCollisions.values()) {
+      if (!collision.impacted) {
+        const key = satKey(collision.hostId, collision.pid);
+        const colSat = sceneBuffer.satellites.get(key);
+        if (colSat) {
+          pushEntry(colSat.hostId, colSat);
+        }
+      }
+    }
+
+    if (viewMode === 'galaxy') {
+      const sorted = [...processes].sort(
+        (a, b) =>
+          b.bytesInPerSec + b.bytesOutPerSec - (a.bytesInPerSec + a.bytesOutPerSec),
+      );
+
+      for (const proc of sorted) {
+        if (killingPids[proc.pid] === 'incoming') {
+          pushEntry(activeHostId, proc);
+        }
+      }
+
+      for (const proc of sorted) {
+        if (favoriteLowerSet.has(proc.name.toLowerCase())) {
+          pushEntry(activeHostId, proc);
+        }
+      }
+
+      for (const proc of sorted) {
+        if (chosen.length >= MAX_VISIBLE_LABELS) break;
+        if (
+          query &&
+          !proc.name.toLowerCase().includes(query) &&
+          !String(proc.pid).includes(query)
+        ) {
+          continue;
+        }
+        pushEntry(activeHostId, proc);
+      }
     }
 
     return chosen;
-  }, [processes, selectedNode, hoveredPid, processSearch, killingPids, favoriteLowerSet]);
+  }, [
+    processes,
+    activeHostId,
+    viewMode,
+    selectedSatKey,
+    hoveredKey,
+    processSearch,
+    killingPids,
+    favoriteLowerSet,
+  ]);
 
   useFrame((state) => {
     const coreMesh = coreMeshRef.current;
@@ -279,8 +318,15 @@ export function ProcessSatellites(): JSX.Element {
     const storeState = usePrismStore.getState();
     const sel: SelectedNodeRef | null = storeState.selectedNode;
     const query = storeState.processSearch.trim().toLowerCase();
-    const selectedPid = sel?.kind === 'process' ? Number(sel.id) : null;
-    const selectedRemoteIp = sel?.kind === 'remote' ? sel.id : null;
+    const selProcessHostId =
+      sel?.kind === 'process' ? (sel.hostId ?? storeState.activeHostId) : null;
+    const selProcessKey =
+      sel?.kind === 'process' && selProcessHostId
+        ? satKey(selProcessHostId, Number(sel.id))
+        : null;
+    const selRemoteHostId =
+      sel?.kind === 'remote' ? (sel.hostId ?? storeState.activeHostId) : null;
+    const selRemoteIp = sel?.kind === 'remote' ? sel.id : null;
     const favSet = favoriteSetRef.current;
     const favCache = favNameCacheRef.current;
 
@@ -290,12 +336,16 @@ export function ProcessSatellites(): JSX.Element {
     for (const sat of sceneBuffer.satellites.values()) {
       if (idx >= MAX_SATELLITES) break;
 
-      const collision = sceneBuffer.activeCollisions.get(sat.pid);
-      if ((collision && collision.impacted) || isProcessDestroyed(sat.pid, nowMs)) {
+      const key = satKey(sat.hostId, sat.pid);
+      const collision = sceneBuffer.activeCollisions.get(key);
+      if (
+        (collision && collision.impacted) ||
+        isProcessDestroyed(sat.pid, nowMs, sat.hostId)
+      ) {
         continue;
       }
 
-      instancePidRef.current[idx] = sat.pid;
+      instanceKeysRef.current[idx] = key;
       computeSatellitePosition(sat, cosmosSec, _satPos);
 
       let isIncoming = false;
@@ -332,16 +382,16 @@ export function ProcessSatellites(): JSX.Element {
       const ageMs = nowMs - sat.lastSeenMs;
       const ttlFade = ageMs > 12_000 ? Math.max(0.18, 1 - (ageMs - 12_000) / 13_000) : 1;
 
-      const isSelected = selectedPid === sat.pid;
-      const isHovered = hoveredPid === sat.pid;
+      const isSelected = selProcessKey === key;
+      const isHovered = hoveredKey === key;
       const matchesSearch =
         query.length === 0 ||
         sat.name.toLowerCase().includes(query) ||
         String(sat.pid).includes(query);
 
       let isPeerOfSelectedRemote = false;
-      if (selectedRemoteIp !== null) {
-        isPeerOfSelectedRemote = hasRecentLink(sat.pid, selectedRemoteIp, nowMs);
+      if (selRemoteIp !== null && selRemoteHostId === sat.hostId) {
+        isPeerOfSelectedRemote = hasRecentLink(sat.pid, selRemoteIp, nowMs, sat.hostId);
       }
 
       let dimFactor = 1.0;
@@ -368,7 +418,8 @@ export function ProcessSatellites(): JSX.Element {
       coreMesh.setMatrixAt(idx, _satMatrix);
 
       // Core HDR color
-      const intensity = (1.1 + Math.min(Math.log10(1 + rate) * 0.15, 0.85)) * ttlFade * dimFactor;
+      const intensity =
+        (1.1 + Math.min(Math.log10(1 + rate) * 0.15, 0.85)) * ttlFade * dimFactor;
       const warnPulse = isIncoming
         ? 0.5 + 0.5 * Math.sin(elapsedSec * (14 + incomingProgress * 22))
         : 0;
@@ -411,6 +462,9 @@ export function ProcessSatellites(): JSX.Element {
         _satColor.setRGB(0.18 * intensity, 0.85 * intensity, 1.45 * intensity);
       }
       haloMesh.setColorAt(idx, _satColor);
+
+      // Translate trailing arc & highlight rings by this satellite's galaxyOrigin
+      _origin.set(sat.galaxyOrigin[0], sat.galaxyOrigin[1], sat.galaxyOrigin[2]);
 
       // Sleek trailing orbital arc (~39° wake behind every active satellite on its inclined plane)
       const currentAngle = sat.orbitAngle + cosmosSec * sat.orbitSpeed;
@@ -477,26 +531,6 @@ export function ProcessSatellites(): JSX.Element {
 
   return (
     <group name="process-satellites">
-      {/* 3 clean concentric ecliptic reference orbit rings (r = 8, 12, 16) */}
-      <group name="reference-orbit-rings">
-        {referenceRingGeometries.map((geo, i) => (
-          <mesh
-            key={REFERENCE_ORBIT_RADII[i]}
-            geometry={geo}
-            rotation={[Math.PI / 2, 0, 0]}
-            raycast={() => null}
-          >
-            <meshBasicMaterial
-              color="#38bdf8"
-              transparent
-              opacity={0.11}
-              depthWrite={false}
-              toneMapped={false}
-            />
-          </mesh>
-        ))}
-      </group>
-
       {/* Satellite cores (clickable) */}
       <instancedMesh
         ref={coreMeshRef}
@@ -505,23 +539,28 @@ export function ProcessSatellites(): JSX.Element {
         onClick={(e) => {
           e.stopPropagation();
           if (e.instanceId === undefined) return;
-          const pid = instancePidRef.current[e.instanceId];
-          if (pid) {
-            usePrismStore.getState().selectNode({ kind: 'process', id: String(pid) });
+          const key = instanceKeysRef.current[e.instanceId];
+          const sat = key ? sceneBuffer.satellites.get(key) : undefined;
+          if (sat) {
+            usePrismStore.getState().selectNode({
+              kind: 'process',
+              id: String(sat.pid),
+              hostId: sat.hostId,
+            });
           }
         }}
         onPointerMove={(e) => {
           e.stopPropagation();
           if (e.instanceId === undefined) return;
-          const pid = instancePidRef.current[e.instanceId];
-          if (pid && pid !== hoveredPid) {
-            setHoveredPid(pid);
+          const key = instanceKeysRef.current[e.instanceId];
+          if (key && key !== hoveredKey) {
+            setHoveredKey(key);
             document.body.style.cursor = 'pointer';
           }
         }}
         onPointerOut={() => {
-          if (hoveredPid !== null) {
-            setHoveredPid(null);
+          if (hoveredKey !== null) {
+            setHoveredKey(null);
             document.body.style.cursor = 'auto';
           }
         }}
@@ -580,15 +619,24 @@ export function ProcessSatellites(): JSX.Element {
         />
       </instancedMesh>
 
-      {/* Crisp floating labels for top/matching/selected/favorited satellites */}
-      {labeledProcesses.map((proc) => (
+      {/* Crisp floating labels for active galaxy (or selected/hovered in universe view) */}
+      {labeledSatellites.map((entry) => (
         <SatelliteLabel
-          key={proc.pid}
-          process={proc}
-          isSelected={selectedNode?.kind === 'process' && Number(selectedNode.id) === proc.pid}
-          isHovered={hoveredPid === proc.pid}
-          isFavorite={favoriteLowerSet.has(proc.name.toLowerCase())}
-          isIncomingCollision={killingPids[proc.pid] === 'incoming'}
+          key={entry.satKeyStr}
+          satKeyStr={entry.satKeyStr}
+          hostId={entry.hostId}
+          process={entry.process}
+          isSelected={selectedSatKey === entry.satKeyStr}
+          isHovered={hoveredKey === entry.satKeyStr}
+          isFavorite={favoriteLowerSet.has(entry.process.name.toLowerCase())}
+          isIncomingCollision={
+            (entry.hostId === activeHostId &&
+              killingPids[entry.process.pid] === 'incoming') ||
+            Boolean(
+              sceneBuffer.activeCollisions.get(entry.satKeyStr) &&
+                !sceneBuffer.activeCollisions.get(entry.satKeyStr)?.impacted,
+            )
+          }
         />
       ))}
     </group>

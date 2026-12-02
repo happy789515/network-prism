@@ -19,7 +19,7 @@ export function CosmosCanvas(): JSX.Element {
   return (
     <Canvas
       dpr={[1, 2]}
-      camera={{ position: [0, 36, 78], fov: 50, near: 0.5, far: 600 }}
+      camera={{ position: [0, 36, 78], fov: 50, near: 0.5, far: 2400 }}
       gl={{
         antialias: true,
         powerPreference: 'high-performance',
@@ -30,7 +30,7 @@ export function CosmosCanvas(): JSX.Element {
       }}
     >
       <color attach="background" args={['#030712']} />
-      <fog attach="fog" args={['#030712', 145, 340]} />
+      <fog attach="fog" args={['#030712', 480, 1650]} />
 
       <ambientLight intensity={0.25} />
       <pointLight position={[0, 0, 0]} intensity={2.4} distance={65} decay={1.5} color="#38bdf8" />

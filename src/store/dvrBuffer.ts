@@ -5,12 +5,13 @@ import {
   type DvrPeakMarker,
   type DvrSparklineBin,
 } from '../types/dvr';
-import type {
-  PacketTickBatch,
-  PhotonSpawnDto,
-  ProcessNodeDto,
-  RemoteStarDto,
-  TickSummaryDto,
+import {
+  LOCAL_HOST_ID,
+  type PacketTickBatch,
+  type PhotonSpawnDto,
+  type ProcessNodeDto,
+  type RemoteStarDto,
+  type TickSummaryDto,
 } from '../types/network';
 import { sceneBuffer, type PendingPhotonEntry } from './ringBuffer';
 
@@ -89,6 +90,9 @@ function upperBoundTimestamp(maxTs: number): number {
 
 export const dvrBuffer = {
   recordLiveBatch(batch: PacketTickBatch, liveCosmosTimeSec: number): void {
+    if ((batch.hostId ?? LOCAL_HOST_ID) !== LOCAL_HOST_ID) {
+      return;
+    }
     let timestampMs = batch.summary.timestampMs > 0 ? batch.summary.timestampMs : Date.now();
     if (timestampMs <= prevTimestampMs) {
       timestampMs = prevTimestampMs + 1;
@@ -203,6 +207,7 @@ export const dvrBuffer = {
     }
     const startIdx = lowerBoundTimestamp(targetMs - windowMs);
     const endExclusive = upperBoundTimestamp(targetMs);
+    const localOrigin = sceneBuffer.galaxyOrigins.get(LOCAL_HOST_ID) ?? [0, 0, 0];
 
     const candidates: PendingPhotonEntry[] = [];
     for (let i = startIdx; i < endExclusive; i += 1) {
@@ -214,6 +219,8 @@ export const dvrBuffer = {
       for (let j = 0; j < frame.photons.length; j += 1) {
         candidates.push({
           ...frame.photons[j],
+          hostId: LOCAL_HOST_ID,
+          galaxyOrigin: localOrigin,
           ageOffsetSec,
           spawnSimTimeSec: frame.simTimeSec,
         });

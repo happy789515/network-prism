@@ -4,12 +4,14 @@ import {
   ArrowUpRight,
   Cpu,
   Globe,
+  Globe2,
   History,
   Pause,
   Play,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
+import { LOCAL_HOST_ID } from '../types/network';
 import { usePrismStore } from '../store/usePrismStore';
 import {
   formatBytesPerSec,
@@ -20,6 +22,9 @@ import {
 export function TopTelemetryBar(): JSX.Element {
   const status = usePrismStore((s) => s.status);
   const summary = usePrismStore((s) => s.summary);
+  const hosts = usePrismStore((s) => s.hosts);
+  const activeHostId = usePrismStore((s) => s.activeHostId);
+  const viewMode = usePrismStore((s) => s.viewMode);
   const paused = usePrismStore((s) => s.paused);
   const dvrMode = usePrismStore((s) => s.dvrMode);
   const toggleDvrPlay = usePrismStore((s) => s.toggleDvrPlay);
@@ -27,15 +32,17 @@ export function TopTelemetryBar(): JSX.Element {
   const selectNode = usePrismStore((s) => s.selectNode);
 
   const healthBadge = getHealthBadgeInfo(status.health, status.mode);
+  const activeHost = hosts.find((h) => h.hostId === activeHostId) ?? hosts[0];
+  const coreHostId = activeHost?.hostId ?? LOCAL_HOST_ID;
 
   return (
     <header className="pointer-events-auto w-full rounded-xl bg-slate-950/70 backdrop-blur-md border border-cyan-500/20 shadow-[0_0_25px_rgba(0,240,255,0.08)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
-      {/* Brand + Health Pill */}
-      <div className="flex items-center gap-3 min-w-0">
+      {/* Brand + Active Galaxy + Health Pill */}
+      <div className="flex flex-wrap items-center gap-3 min-w-0">
         <button
           type="button"
-          onClick={() => selectNode({ kind: 'core', id: 'core' })}
-          title="중심 항성 (My PC) 인스펙터 열기"
+          onClick={() => selectNode({ kind: 'core', id: coreHostId, hostId: coreHostId })}
+          title={`중심 항성 (${activeHost?.label ?? 'My PC'}) 인스펙터 열기`}
           className="group flex items-center gap-2.5 text-left focus:outline-none"
         >
           <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-cyan-400/40 bg-cyan-500/15 text-cyan-300 shadow-[0_0_16px_rgba(0,240,255,0.22)] transition group-hover:border-cyan-300/70 group-hover:bg-cyan-400/20">
@@ -57,6 +64,31 @@ export function TopTelemetryBar(): JSX.Element {
         </button>
 
         <div className="h-6 w-px bg-cyan-500/20 hidden sm:block" />
+
+        {/* Active Galaxy / Universe Indicator */}
+        {viewMode === 'universe' ? (
+          <div className="inline-flex items-center gap-1.5 rounded-full border border-violet-400/45 bg-violet-500/15 px-2.5 py-1 font-mono text-[11px] font-semibold text-violet-100">
+            <Globe2 className="h-3.5 w-3.5 text-violet-300" />
+            <span>UNIVERSE · {hosts.length} 은하</span>
+          </div>
+        ) : (
+          activeHost && (
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-slate-700/80 bg-slate-900/75 px-2.5 py-1 text-xs font-medium text-slate-100">
+              <span className="font-semibold max-w-[130px] truncate">
+                {activeHost.label}
+              </span>
+              <span
+                className={`rounded border px-1.5 py-0 font-mono text-[9px] font-bold uppercase ${
+                  activeHost.os === 'linux'
+                    ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
+                    : 'border-sky-400/40 bg-sky-500/15 text-sky-300'
+                }`}
+              >
+                {activeHost.os === 'linux' ? 'LINUX' : 'WIN'}
+              </span>
+            </div>
+          )
+        )}
 
         <div
           className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${healthBadge.pillClass}`}
@@ -94,7 +126,8 @@ export function TopTelemetryBar(): JSX.Element {
               패킷 속도
             </div>
             <div className="font-mono text-xs sm:text-sm font-semibold tabular-nums text-cyan-100 min-w-[68px]">
-              {formatPps(summary.packetsPerSec)} <span className="text-[10px] text-slate-400">PPS</span>
+              {formatPps(summary.packetsPerSec)}{' '}
+              <span className="text-[10px] text-slate-400">PPS</span>
             </div>
           </div>
         </div>

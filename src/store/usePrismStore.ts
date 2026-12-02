@@ -1,20 +1,23 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
-import type {
-  BlockedIpDto,
-  BlockIpResultDto,
-  CaptureMode,
-  CaptureStatusDto,
-  KillProcessResultDto,
-  PacketDirection,
-  PacketTickBatch,
-  PhotonSpawnDto,
-  ProcessNodeDto,
-  ProtocolKind,
-  RemoteStarDto,
-  ResolvedHostPatchDto,
-  SimulationPreset,
-  TickSummaryDto,
+import {
+  LOCAL_HOST_ID,
+  type BlockedIpDto,
+  type BlockIpResultDto,
+  type CaptureMode,
+  type CaptureStatusDto,
+  type HostInfoDto,
+  type KillProcessResultDto,
+  type PacketDirection,
+  type PacketTickBatch,
+  type PhotonSpawnDto,
+  type ProcessNodeDto,
+  type ProtocolKind,
+  type RegisterHostRequestDto,
+  type RemoteStarDto,
+  type ResolvedHostPatchDto,
+  type SimulationPreset,
+  type TickSummaryDto,
 } from '../types/network';
 import {
   DVR_MAX_BOOKMARKS,
@@ -33,8 +36,11 @@ import {
   ingestTickBatch,
   isProcessDestroyed,
   markProcessDestroyed,
+  satKey,
   sceneBuffer,
   spawnBlackHole,
+  starKey,
+  syncHostsToSceneBuffer,
   triggerPlanetCollision,
   unmarkProcessDestroyed,
   type SelectedNodeRef,
@@ -49,11 +55,23 @@ export interface ProtocolFilterState {
   ICMP: boolean;
 }
 
+export interface BlockRemoteIpMeta {
+  hostname?: string | null;
+  subnetGroup?: string;
+  primaryProtocol?: ProtocolKind;
+  hostId?: string;
+}
+
 export interface PrismStoreState {
   status: CaptureStatusDto;
   summary: TickSummaryDto;
   processes: ProcessNodeDto[];
   remoteStars: RemoteStarDto[];
+  hosts: HostInfoDto[];
+  activeHostId: string;
+  viewMode: 'galaxy' | 'universe';
+  multiGalaxyDemo: boolean;
+  hostRegisterOpen: boolean;
   protocolFilter: ProtocolFilterState;
   processSearch: string;
   selectedNode: SelectedNodeRef | null;
@@ -72,6 +90,15 @@ export interface PrismStoreState {
   dvrBookmarks: DvrBookmark[];
   dvrExpanded: boolean;
   startStream: () => Promise<void>;
+  refreshHosts: () => Promise<void>;
+  registerHost: (req: RegisterHostRequestDto) => Promise<HostInfoDto>;
+  removeHost: (hostId: string) => Promise<void>;
+  connectHost: (hostId: string, sshPassword?: string) => Promise<void>;
+  disconnectHost: (hostId: string) => Promise<void>;
+  setMultiGalaxyDemo: (enabled: boolean) => Promise<void>;
+  focusGalaxy: (hostId: string) => void;
+  setUniverseView: () => void;
+  setHostRegisterOpen: (open: boolean) => void;
   setMode: (mode: CaptureMode) => Promise<void>;
   setPreset: (preset: SimulationPreset) => Promise<void>;
   toggleProtocol: (proto: ProtocolKind) => void;
@@ -94,19 +121,17 @@ export interface PrismStoreState {
     playheadMs: number,
   ) => void;
   requestElevation: () => Promise<void>;
-  killProcess: (pid: number, processName?: string) => Promise<void>;
+  killProcess: (pid: number, processNameOrHostId?: string, hostId?: string) => Promise<void>;
   clearKillResult: () => void;
   restoreMockProcesses: () => Promise<void>;
   blockRemoteIp: (
     ip: string,
-    meta?: {
-      hostname?: string | null;
-      subnetGroup?: string;
-      primaryProtocol?: ProtocolKind;
-    },
+    metaOrHostname?: BlockRemoteIpMeta | string | null,
+    proto?: ProtocolKind,
+    hostId?: string,
   ) => Promise<void>;
-  unblockRemoteIp: (ip: string) => Promise<void>;
-  clearAllBlockedIps: () => Promise<void>;
+  unblockRemoteIp: (ip: string, hostId?: string) => Promise<void>;
+  clearAllBlockedIps: (hostId?: string) => Promise<void>;
   clearBlockResult: () => void;
   toggleFavoriteProcess: (processName: string) => void;
   toggleFavoriteRemote: (ip: string) => void;
@@ -130,9 +155,33 @@ const INITIAL_STATUS: CaptureStatusDto = {
   message: null,
 };
 
+const DEFAULT_LOCAL_HOST: HostInfoDto = {
+  hostId: LOCAL_HOST_ID,
+  label: 'My PC',
+  os: 'windows',
+  transport: 'direct',
+  endpoint: null,
+  sshConfig: null,
+  hostIps: ['192.168.1.42'],
+  health: 'connected',
+  simulated: true,
+  allowControl: true,
+  galaxyOrigin: [0, 0, 0],
+  message: null,
+};
+
 const UI_THROTTLE_MS = 200;
 const MOCK_TICK_INTERVAL_MS = 25;
 const FAVORITES_STORAGE_KEY = 'network-prism:favorites:v1';
+const GALAXY_RING_RADIUS = 290;
+
+function computeMockGalaxyOrigin(slot: number): [number, number, number] {
+  const angle = (slot * Math.PI * 2) / 6;
+  const x = Math.round(Math.cos(angle) * GALAXY_RING_RADIUS * 100) / 100;
+  const z = Math.round(Math.sin(angle) * GALAXY_RING_RADIUS * 100) / 100;
+  const y = slot % 2 === 0 ? 14 : -14;
+  return [x, y, z];
+}
 
 interface StoredFavorites {
   processes: string[];
@@ -251,6 +300,146 @@ function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
+interface HostSnapshot {
+  summary: TickSummaryDto;
+  processes: ProcessNodeDto[];
+  remoteStars: RemoteStarDto[];
+  blockedIps: Record<string, BlockedIpDto>;
+  killingPids: Record<number, 'incoming' | 'impacting'>;
+  blockingIps: Record<string, 'collapsing' | 'dissolving'>;
+}
+
+const hostSnapshots = new Map<string, HostSnapshot>();
+let localReplaySnapshot: {
+  summary: TickSummaryDto;
+  processes: ProcessNodeDto[];
+  remoteStars: RemoteStarDto[];
+} | null = null;
+
+function createEmptyHostSnapshot(): HostSnapshot {
+  return {
+    summary: { ...INITIAL_SUMMARY },
+    processes: [],
+    remoteStars: [],
+    blockedIps: {},
+    killingPids: {},
+    blockingIps: {},
+  };
+}
+
+function getOrCreateHostSnapshot(hostId: string): HostSnapshot {
+  let snap = hostSnapshots.get(hostId);
+  if (!snap) {
+    snap = createEmptyHostSnapshot();
+    hostSnapshots.set(hostId, snap);
+  }
+  return snap;
+}
+
+function getVisibleHostLists(
+  hostId: string,
+  dvrMode: DvrMode,
+  nowMs: number,
+): {
+  summary: TickSummaryDto;
+  processes: ProcessNodeDto[];
+  remoteStars: RemoteStarDto[];
+  blockedIps: Record<string, BlockedIpDto>;
+  killingPids: Record<number, 'incoming' | 'impacting'>;
+  blockingIps: Record<string, 'collapsing' | 'dissolving'>;
+} {
+  const snap = getOrCreateHostSnapshot(hostId);
+  if (hostId === LOCAL_HOST_ID && dvrMode === 'replay' && localReplaySnapshot) {
+    return {
+      summary: localReplaySnapshot.summary,
+      processes: localReplaySnapshot.processes,
+      remoteStars: localReplaySnapshot.remoteStars,
+      blockedIps: snap.blockedIps,
+      killingPids: snap.killingPids,
+      blockingIps: snap.blockingIps,
+    };
+  }
+
+  const visibleProcesses =
+    sceneBuffer.destroyedPids.size > 0
+      ? snap.processes.filter((p) => !isProcessDestroyed(p.pid, nowMs, hostId))
+      : snap.processes;
+
+  const blockedKeys = Object.keys(snap.blockedIps);
+  const visibleRemoteStars =
+    blockedKeys.length > 0
+      ? snap.remoteStars.filter((s) => !(s.ip in snap.blockedIps))
+      : snap.remoteStars;
+
+  return {
+    summary: snap.summary,
+    processes: visibleProcesses,
+    remoteStars: visibleRemoteStars,
+    blockedIps: snap.blockedIps,
+    killingPids: snap.killingPids,
+    blockingIps: snap.blockingIps,
+  };
+}
+
+function buildProjectedState(
+  hosts: HostInfoDto[],
+  activeHostId: string,
+  viewMode: 'galaxy' | 'universe',
+  dvrMode: DvrMode,
+): {
+  summary: TickSummaryDto;
+  processes: ProcessNodeDto[];
+  remoteStars: RemoteStarDto[];
+  blockedIps: Record<string, BlockedIpDto>;
+  killingPids: Record<number, 'incoming' | 'impacting'>;
+  blockingIps: Record<string, 'collapsing' | 'dissolving'>;
+} {
+  const nowMs = Date.now();
+  const activeView = getVisibleHostLists(activeHostId, dvrMode, nowMs);
+
+  if (viewMode === 'galaxy') {
+    return activeView;
+  }
+
+  let timestampMs = 0;
+  let packetsPerSec = 0;
+  let bytesInPerSec = 0;
+  let bytesOutPerSec = 0;
+  let activeProcesses = 0;
+  let activeRemoteStars = 0;
+
+  const hostIdsToSum = hosts.length > 0 ? hosts.map((h) => h.hostId) : [LOCAL_HOST_ID];
+  for (let i = 0; i < hostIdsToSum.length; i += 1) {
+    const hId = hostIdsToSum[i];
+    const view = getVisibleHostLists(hId, dvrMode, nowMs);
+    if (view.summary.timestampMs > timestampMs) {
+      timestampMs = view.summary.timestampMs;
+    }
+    packetsPerSec += view.summary.packetsPerSec;
+    bytesInPerSec += view.summary.bytesInPerSec;
+    bytesOutPerSec += view.summary.bytesOutPerSec;
+    activeProcesses += view.processes.length > 0 ? view.processes.length : view.summary.activeProcesses;
+    activeRemoteStars +=
+      view.remoteStars.length > 0 ? view.remoteStars.length : view.summary.activeRemoteStars;
+  }
+
+  return {
+    summary: {
+      timestampMs,
+      packetsPerSec,
+      bytesInPerSec,
+      bytesOutPerSec,
+      activeProcesses,
+      activeRemoteStars,
+    },
+    processes: activeView.processes,
+    remoteStars: activeView.remoteStars,
+    blockedIps: activeView.blockedIps,
+    killingPids: activeView.killingPids,
+    blockingIps: activeView.blockingIps,
+  };
+}
+
 interface MockProcessSeed {
   pid: number;
   name: string;
@@ -275,6 +464,19 @@ const MOCK_PROCESSES: MockProcessSeed[] = [
   { pid: 24912, name: 'node.exe', connections: 8 },
 ];
 
+const DEMO_LINUX_PROCESSES: MockProcessSeed[] = [
+  { pid: 1102, name: 'nginx', connections: 24 },
+  { pid: 1420, name: 'postgres', connections: 16 },
+  { pid: 904, name: 'sshd', connections: 4 },
+  { pid: 2208, name: 'dockerd', connections: 11 },
+];
+
+const DEMO_WIN_BUILD_PROCESSES: MockProcessSeed[] = [
+  { pid: 5120, name: 'msbuild.exe', connections: 9 },
+  { pid: 6340, name: 'cargo.exe', connections: 14 },
+  { pid: 7210, name: 'git.exe', connections: 5 },
+];
+
 const BASE_REMOTE_STARS: MockStarSeed[] = [
   { ip: '142.250.196.110', hostname: 'lax31s19-in-f14.1e100.net', subnetGroup: '142.250.0.0/16', protocol: 'HTTPS' },
   { ip: '142.250.207.46', hostname: 'nrt20s21-in-f14.1e100.net', subnetGroup: '142.250.0.0/16', protocol: 'UDP' },
@@ -297,6 +499,27 @@ const BASE_REMOTE_STARS: MockStarSeed[] = [
   { ip: '198.51.100.44', hostname: 'probe-node-44.net-diag.org', subnetGroup: '198.51.0.0/16', protocol: 'ICMP' },
   { ip: '203.0.113.77', hostname: 'scan-relay-77.example.net', subnetGroup: '203.0.0.0/16', protocol: 'TCP' },
 ];
+
+const DEMO_PEER_STAR_LINUX: MockStarSeed = {
+  ip: '10.42.0.15',
+  hostname: 'prod-linux.internal',
+  subnetGroup: '10.42.0.0/16',
+  protocol: 'HTTPS',
+};
+
+const DEMO_PEER_STAR_WIN: MockStarSeed = {
+  ip: '10.42.0.22',
+  hostname: 'win-build.internal',
+  subnetGroup: '10.42.0.0/16',
+  protocol: 'TCP',
+};
+
+const DEMO_LOCAL_STAR: MockStarSeed = {
+  ip: '192.168.1.42',
+  hostname: 'my-pc.local',
+  subnetGroup: '192.168.0.0/16',
+  protocol: 'HTTPS',
+};
 
 const STRESS_SUBNETS = [
   '104.16',
@@ -335,37 +558,55 @@ function buildStressStarPool(count: number): MockStarSeed[] {
 const STRESS_STAR_POOL = buildStressStarPool(224);
 
 class BrowserMockTrafficEngine {
-  private seq = 0;
+  private seqByHost = new Map<string, number>();
   private rngState = 0x13579bdf;
-  private procTotals = new Map<number, { totalBytes: number; emaIn: number; emaOut: number }>();
+  private procTotals = new Map<string, { totalBytes: number; emaIn: number; emaOut: number }>();
   private starTotals = new Map<string, { totalBytes: number; packetCount: number; emaBytes: number }>();
   private announcedHosts = new Set<string>();
-  private killedPids = new Set<number>();
-  private blockedIps = new Map<string, ProtocolKind>();
+  private killedPidsByHost = new Map<string, Set<number>>();
+  private blockedIpsByHost = new Map<string, Map<string, ProtocolKind>>();
   private radarCursor = 0;
 
-  public killPid(pid: number): void {
-    this.killedPids.add(pid);
+  public killPid(pid: number, hostId = LOCAL_HOST_ID): void {
+    let set = this.killedPidsByHost.get(hostId);
+    if (!set) {
+      set = new Set();
+      this.killedPidsByHost.set(hostId, set);
+    }
+    set.add(pid);
   }
 
-  public clearKilledPids(): void {
-    this.killedPids.clear();
+  public clearKilledPids(hostId?: string): void {
+    if (!hostId) {
+      this.killedPidsByHost.clear();
+      return;
+    }
+    this.killedPidsByHost.delete(hostId);
   }
 
-  public getKilledCount(): number {
-    return this.killedPids.size;
+  public getKilledCount(hostId = LOCAL_HOST_ID): number {
+    return this.killedPidsByHost.get(hostId)?.size ?? 0;
   }
 
-  public blockIp(ip: string, protocol: ProtocolKind = 'TCP'): void {
-    this.blockedIps.set(ip, protocol);
+  public blockIp(ip: string, protocol: ProtocolKind = 'TCP', hostId = LOCAL_HOST_ID): void {
+    let map = this.blockedIpsByHost.get(hostId);
+    if (!map) {
+      map = new Map();
+      this.blockedIpsByHost.set(hostId, map);
+    }
+    map.set(ip, protocol);
   }
 
-  public unblockIp(ip: string): void {
-    this.blockedIps.delete(ip);
+  public unblockIp(ip: string, hostId = LOCAL_HOST_ID): void {
+    this.blockedIpsByHost.get(hostId)?.delete(ip);
   }
 
-  public clearBlockedIps(): void {
-    this.blockedIps.clear();
+  public clearBlockedIps(hostId?: string): void {
+    if (!hostId) {
+      this.blockedIpsByHost.clear();
+      return;
+    }
+    this.blockedIpsByHost.delete(hostId);
   }
 
   private nextRand(): number {
@@ -381,13 +622,18 @@ class BrowserMockTrafficEngine {
     return min + Math.floor(this.nextRand() * (max - min + 1));
   }
 
-  public generateTick(preset: SimulationPreset): PacketTickBatch {
-    this.seq += 1;
+  public generateTick(
+    preset: SimulationPreset,
+    hostId = LOCAL_HOST_ID,
+    demoEnabled = false,
+  ): PacketTickBatch {
+    const seq = (this.seqByHost.get(hostId) ?? 0) + 1;
+    this.seqByHost.set(hostId, seq);
     const nowMs = Date.now();
-    const tickScale = 1000 / MOCK_TICK_INTERVAL_MS; // 40 ticks/sec
+    const tickScale = 1000 / MOCK_TICK_INTERVAL_MS;
 
-    const activeProcs = this.selectActiveProcesses(preset);
-    const activeStars = this.selectActiveStars(preset);
+    const activeProcs = this.selectActiveProcesses(preset, hostId);
+    const activeStars = this.selectActiveStars(preset, hostId, demoEnabled);
 
     const tickProcStats = new Map<number, { inB: number; outB: number }>();
     const tickStarStats = new Map<string, { bytes: number; packets: number; proto: ProtocolKind }>();
@@ -457,7 +703,15 @@ class BrowserMockTrafficEngine {
     };
 
     if (activeProcs.length > 0 && activeStars.length > 0) {
-      if (preset === 'idle-orbit') {
+      if (hostId !== LOCAL_HOST_ID) {
+        const burstCount = this.randInt(3, 6);
+        for (let i = 0; i < burstCount; i += 1) {
+          const proc = activeProcs[this.randInt(0, activeProcs.length - 1)];
+          const star = activeStars[this.randInt(0, activeStars.length - 1)];
+          const dir: PacketDirection = this.nextRand() < 0.55 ? 'inbound' : 'outbound';
+          emitPacket(proc, star, star.protocol, dir, this.randInt(140, 1280));
+        }
+      } else if (preset === 'idle-orbit') {
         if (this.nextRand() < 0.35) {
           const proc = activeProcs[this.randInt(0, activeProcs.length - 1)];
           const star = activeStars[this.randInt(0, activeStars.length - 1)];
@@ -507,7 +761,6 @@ class BrowserMockTrafficEngine {
         }
         this.radarCursor = (this.radarCursor + 1) % activeProcs.length;
       } else if (preset === 'supernova-stress') {
-        // Simulate 10,000+ pkt/sec (>250 raw packets/tick) merged via photon weight <= 250 entries/tick
         const flowSamples = 140;
         for (let i = 0; i < flowSamples; i += 1) {
           const proc = activeProcs[this.randInt(0, activeProcs.length - 1)];
@@ -520,9 +773,9 @@ class BrowserMockTrafficEngine {
       }
     }
 
-    // Emit occasional absorbed outbound packets toward blocked IPs so black holes visibly pull them in
-    if (activeProcs.length > 0 && this.blockedIps.size > 0) {
-      for (const [blockedIp, proto] of this.blockedIps) {
+    const hostBlocked = this.blockedIpsByHost.get(hostId);
+    if (activeProcs.length > 0 && hostBlocked && hostBlocked.size > 0) {
+      for (const [blockedIp, proto] of hostBlocked) {
         if (photonMap.size >= 250) break;
         if (this.nextRand() < 0.24) {
           const proc = activeProcs[this.randInt(0, activeProcs.length - 1)];
@@ -545,14 +798,15 @@ class BrowserMockTrafficEngine {
 
     const alpha = 0.18;
     const processes: ProcessNodeDto[] = activeProcs.map((seed) => {
+      const pKey = satKey(hostId, seed.pid);
       const stat = tickProcStats.get(seed.pid) ?? { inB: 0, outB: 0 };
-      const prev = this.procTotals.get(seed.pid) ?? { totalBytes: 0, emaIn: 0, emaOut: 0 };
+      const prev = this.procTotals.get(pKey) ?? { totalBytes: 0, emaIn: 0, emaOut: 0 };
       const instantIn = stat.inB * tickScale;
       const instantOut = stat.outB * tickScale;
       const emaIn = prev.emaIn * (1 - alpha) + instantIn * alpha;
       const emaOut = prev.emaOut * (1 - alpha) + instantOut * alpha;
       const totalBytes = prev.totalBytes + stat.inB + stat.outB;
-      this.procTotals.set(seed.pid, { totalBytes, emaIn, emaOut });
+      this.procTotals.set(pKey, { totalBytes, emaIn, emaOut });
 
       return {
         pid: seed.pid,
@@ -565,13 +819,14 @@ class BrowserMockTrafficEngine {
     });
 
     const remoteStars: RemoteStarDto[] = activeStars.map((seed) => {
+      const sKey = starKey(hostId, seed.ip);
       const stat = tickStarStats.get(seed.ip) ?? { bytes: 0, packets: 0, proto: seed.protocol };
-      const prev = this.starTotals.get(seed.ip) ?? { totalBytes: 0, packetCount: 0, emaBytes: 0 };
+      const prev = this.starTotals.get(sKey) ?? { totalBytes: 0, packetCount: 0, emaBytes: 0 };
       const instantRate = stat.bytes * tickScale;
       const emaBytes = prev.emaBytes * (1 - alpha) + instantRate * alpha;
       const totalBytes = prev.totalBytes + stat.bytes;
       const packetCount = prev.packetCount + stat.packets;
-      this.starTotals.set(seed.ip, { totalBytes, packetCount, emaBytes });
+      this.starTotals.set(sKey, { totalBytes, packetCount, emaBytes });
 
       return {
         ip: seed.ip,
@@ -589,7 +844,8 @@ class BrowserMockTrafficEngine {
     const packetsPerSec = Math.round(rawPacketsThisTick * tickScale);
 
     return {
-      seq: this.seq,
+      hostId,
+      seq,
       summary: {
         timestampMs: nowMs,
         packetsPerSec,
@@ -605,64 +861,100 @@ class BrowserMockTrafficEngine {
     };
   }
 
-  private selectActiveProcesses(preset: SimulationPreset): MockProcessSeed[] {
+  private selectActiveProcesses(preset: SimulationPreset, hostId: string): MockProcessSeed[] {
     let base: MockProcessSeed[];
-    switch (preset) {
-      case 'idle-orbit':
-        base = MOCK_PROCESSES.filter((p) => p.name === 'svchost.exe' || p.name === 'discord.exe');
-        break;
-      case 'warp-download':
-        base = MOCK_PROCESSES.filter((p) => p.name === 'steam.exe' || p.name === 'chrome.exe');
-        break;
-      case 'radar-sweep':
-        base = MOCK_PROCESSES.slice(0, 6);
-        break;
-      case 'supernova-stress':
-        base = MOCK_PROCESSES;
-        break;
-      case 'daily-browsing':
-      default:
-        base = MOCK_PROCESSES.slice(0, 5);
-        break;
+    if (hostId === 'sim-linux-prod') {
+      base = DEMO_LINUX_PROCESSES;
+    } else if (hostId === 'sim-win-build') {
+      base = DEMO_WIN_BUILD_PROCESSES;
+    } else {
+      switch (preset) {
+        case 'idle-orbit':
+          base = MOCK_PROCESSES.filter((p) => p.name === 'svchost.exe' || p.name === 'discord.exe');
+          break;
+        case 'warp-download':
+          base = MOCK_PROCESSES.filter((p) => p.name === 'steam.exe' || p.name === 'chrome.exe');
+          break;
+        case 'radar-sweep':
+          base = MOCK_PROCESSES.slice(0, 6);
+          break;
+        case 'supernova-stress':
+          base = MOCK_PROCESSES;
+          break;
+        case 'daily-browsing':
+        default:
+          base = MOCK_PROCESSES.slice(0, 5);
+          break;
+      }
     }
-    if (this.killedPids.size === 0) {
+    const killed = this.killedPidsByHost.get(hostId);
+    if (!killed || killed.size === 0) {
       return base;
     }
-    return base.filter((p) => !this.killedPids.has(p.pid));
+    return base.filter((p) => !killed.has(p.pid));
   }
 
-  private selectActiveStars(preset: SimulationPreset): MockStarSeed[] {
+  private selectActiveStars(
+    preset: SimulationPreset,
+    hostId: string,
+    demoEnabled: boolean,
+  ): MockStarSeed[] {
     let base: MockStarSeed[];
-    switch (preset) {
-      case 'idle-orbit':
-        base = BASE_REMOTE_STARS.filter(
-          (s) => s.ip === '1.1.1.1' || s.ip === '104.16.85.20' || s.ip === '52.96.165.130',
-        );
-        break;
-      case 'warp-download':
-        base = BASE_REMOTE_STARS.filter(
-          (s) => s.ip === '23.56.112.88' || s.ip === '23.56.114.19' || s.ip === '151.101.1.69',
-        );
-        break;
-      case 'radar-sweep':
-        base = [
-          ...BASE_REMOTE_STARS.slice(0, 6),
-          BASE_REMOTE_STARS[BASE_REMOTE_STARS.length - 2],
-          BASE_REMOTE_STARS[BASE_REMOTE_STARS.length - 1],
-        ];
-        break;
-      case 'supernova-stress':
-        base = STRESS_STAR_POOL;
-        break;
-      case 'daily-browsing':
-      default:
-        base = BASE_REMOTE_STARS.slice(0, 18);
-        break;
+    if (hostId === 'sim-linux-prod') {
+      base = [
+        DEMO_LOCAL_STAR,
+        DEMO_PEER_STAR_WIN,
+        BASE_REMOTE_STARS[2],
+        BASE_REMOTE_STARS[7],
+        BASE_REMOTE_STARS[14],
+        BASE_REMOTE_STARS[17],
+      ];
+    } else if (hostId === 'sim-win-build') {
+      base = [
+        DEMO_LOCAL_STAR,
+        DEMO_PEER_STAR_LINUX,
+        BASE_REMOTE_STARS[7],
+        BASE_REMOTE_STARS[8],
+        BASE_REMOTE_STARS[10],
+        BASE_REMOTE_STARS[15],
+      ];
+    } else {
+      switch (preset) {
+        case 'idle-orbit':
+          base = BASE_REMOTE_STARS.filter(
+            (s) => s.ip === '1.1.1.1' || s.ip === '104.16.85.20' || s.ip === '52.96.165.130',
+          );
+          break;
+        case 'warp-download':
+          base = BASE_REMOTE_STARS.filter(
+            (s) => s.ip === '23.56.112.88' || s.ip === '23.56.114.19' || s.ip === '151.101.1.69',
+          );
+          break;
+        case 'radar-sweep':
+          base = [
+            ...BASE_REMOTE_STARS.slice(0, 6),
+            BASE_REMOTE_STARS[BASE_REMOTE_STARS.length - 2],
+            BASE_REMOTE_STARS[BASE_REMOTE_STARS.length - 1],
+          ];
+          break;
+        case 'supernova-stress':
+          base = STRESS_STAR_POOL;
+          break;
+        case 'daily-browsing':
+        default:
+          base = BASE_REMOTE_STARS.slice(0, 18);
+          break;
+      }
+      if (demoEnabled) {
+        base = [...base, DEMO_PEER_STAR_LINUX, DEMO_PEER_STAR_WIN];
+      }
     }
-    if (this.blockedIps.size === 0) {
+
+    const blocked = this.blockedIpsByHost.get(hostId);
+    if (!blocked || blocked.size === 0) {
       return base;
     }
-    return base.filter((s) => !this.blockedIps.has(s.ip));
+    return base.filter((s) => !blocked.has(s.ip));
   }
 }
 
@@ -689,29 +981,158 @@ function pruneBookmarksBefore(
   return bookmarks.filter((b) => b.timestampMs >= oldestMs);
 }
 
-function resetDvrAndSceneBuffers(): void {
+function resetLocalDvrAndSceneBuffers(): void {
   dvrBuffer.clear();
-  clearSatelliteOrbitCache();
-  clearLinkActivity();
+  localReplaySnapshot = null;
+  clearSatelliteOrbitCache(LOCAL_HOST_ID);
+  clearLinkActivity(LOCAL_HOST_ID);
   sceneBuffer.replayMode = false;
   sceneBuffer.replayPaused = false;
   sceneBuffer.playbackSpeed = 1;
   sceneBuffer.cosmosTimeSec = 0;
   sceneBuffer.liveCosmosTimeSec = 0;
   sceneBuffer.temporalPulseSec = -999;
-  sceneBuffer.pendingPhotons = [];
-  sceneBuffer.satellites.clear();
-  sceneBuffer.remoteStars.clear();
+  sceneBuffer.pendingPhotons = sceneBuffer.pendingPhotons.filter(
+    (p) => p.hostId !== LOCAL_HOST_ID,
+  );
+  for (const [key, sat] of sceneBuffer.satellites) {
+    if (sat.hostId === LOCAL_HOST_ID) {
+      sceneBuffer.satellites.delete(key);
+    }
+  }
+  for (const [key, star] of sceneBuffer.remoteStars) {
+    if (star.hostId === LOCAL_HOST_ID) {
+      sceneBuffer.remoteStars.delete(key);
+    }
+  }
+  sceneBuffer.hostSummaries.delete(LOCAL_HOST_ID);
   sceneBuffer.photonPoolResetSeq += 1;
+}
+
+function buildDemoHosts(): HostInfoDto[] {
+  return [
+    {
+      hostId: 'sim-linux-prod',
+      label: 'prod-linux',
+      os: 'linux',
+      transport: 'ssh-tunnel',
+      endpoint: null,
+      sshConfig: {
+        sshHost: '10.42.0.15',
+        sshPort: 22,
+        sshUser: 'ops',
+        identityFile: null,
+        remoteAgentPort: 7749,
+      },
+      hostIps: ['10.42.0.15'],
+      health: 'simulated',
+      simulated: true,
+      allowControl: true,
+      galaxyOrigin: computeMockGalaxyOrigin(0),
+      message: 'Simulated Linux production galaxy',
+    },
+    {
+      hostId: 'sim-win-build',
+      label: 'win-build',
+      os: 'windows',
+      transport: 'direct',
+      endpoint: 'ws://10.42.0.22:7749',
+      sshConfig: null,
+      hostIps: ['10.42.0.22'],
+      health: 'simulated',
+      simulated: true,
+      allowControl: true,
+      galaxyOrigin: computeMockGalaxyOrigin(1),
+      message: 'Simulated Windows build galaxy',
+    },
+  ];
 }
 
 export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<PrismStoreState>(
   (set, get) => {
     const initialFavorites = loadFavoritesFromStorage();
+    syncHostsToSceneBuffer([DEFAULT_LOCAL_HOST]);
+
+    const applyHostsList = (hostsList: HostInfoDto[]) => {
+      const normalizedHosts = hostsList.length > 0 ? hostsList : [DEFAULT_LOCAL_HOST];
+      syncHostsToSceneBuffer(normalizedHosts);
+
+      const validIds = new Set(normalizedHosts.map((h) => h.hostId));
+      for (const hId of hostSnapshots.keys()) {
+        if (!validIds.has(hId)) {
+          hostSnapshots.delete(hId);
+        }
+      }
+      for (const h of normalizedHosts) {
+        getOrCreateHostSnapshot(h.hostId);
+      }
+
+      const current = get();
+      const nextActiveHostId = validIds.has(current.activeHostId)
+        ? current.activeHostId
+        : LOCAL_HOST_ID;
+      sceneBuffer.activeHostId = nextActiveHostId;
+
+      const nextSelectedNode =
+        current.selectedNode?.hostId && !validIds.has(current.selectedNode.hostId)
+          ? null
+          : current.selectedNode;
+
+      const demoActive =
+        validIds.has('sim-linux-prod') || validIds.has('sim-win-build');
+
+      set({
+        hosts: normalizedHosts,
+        activeHostId: nextActiveHostId,
+        selectedNode: nextSelectedNode,
+        multiGalaxyDemo: demoActive,
+        ...buildProjectedState(
+          normalizedHosts,
+          nextActiveHostId,
+          current.viewMode,
+          current.dvrMode,
+        ),
+      });
+    };
+
+    const hydrateBlockedIpsForHost = async (hostId: string) => {
+      if (!isTauriRuntime()) return;
+      try {
+        const list = await invoke<BlockedIpDto[]>('get_blocked_ips', { hostId });
+        if (!Array.isArray(list)) return;
+        const snap = getOrCreateHostSnapshot(hostId);
+        const blockedMap: Record<string, BlockedIpDto> = {};
+        for (const entry of list) {
+          const entryHostId = entry.hostId ?? hostId;
+          blockedMap[entry.ip] = { ...entry, hostId: entryHostId };
+          const bh = spawnBlackHole(
+            entry.ip,
+            {
+              hostname: entry.hostname,
+              subnetGroup: entry.subnetGroup,
+              primaryProtocol: entry.primaryProtocol,
+              blockedAtMs: entry.blockedAtMs,
+              simulated: entry.simulated,
+            },
+            entryHostId,
+          );
+          bh.absorbedPackets = entry.absorbedPackets;
+        }
+        snap.blockedIps = blockedMap;
+      } catch {
+        // Ignore if host is not connected or has no blocked entries.
+      }
+    };
 
     const handleTickBatch = (batch: PacketTickBatch) => {
-      dvrBuffer.recordLiveBatch(batch, sceneBuffer.liveCosmosTimeSec);
-      const latestRecorded = dvrBuffer.getLatestFrame();
+      const hostId = batch.hostId ?? LOCAL_HOST_ID;
+      const isLocal = hostId === LOCAL_HOST_ID;
+
+      if (isLocal) {
+        dvrBuffer.recordLiveBatch(batch, sceneBuffer.liveCosmosTimeSec);
+      }
+
+      const latestRecorded = isLocal ? dvrBuffer.getLatestFrame() : null;
       const batchTs = latestRecorded
         ? latestRecorded.frame.timestampMs
         : batch.summary.timestampMs > 0
@@ -721,69 +1142,63 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
 
       const state = get();
       const now = performance.now();
+      const shouldIngest = !state.paused && (state.dvrMode === 'live' || !isLocal);
 
-      if (state.dvrMode === 'live' && !state.paused) {
+      if (shouldIngest) {
         ingestTickBatch(batch);
-        dvrBuffer.setDvrPlayheadMs(batchTs);
+        if (isLocal) {
+          dvrBuffer.setDvrPlayheadMs(batchTs);
+        }
 
-        if (now - lastUiUpdateMs >= UI_THROTTLE_MS) {
-          lastUiUpdateMs = now;
-          const visibleProcesses =
-            sceneBuffer.destroyedPids.size > 0
-              ? batch.processes.filter((p) => !isProcessDestroyed(p.pid, batchTs))
-              : batch.processes;
+        const snap = getOrCreateHostSnapshot(hostId);
+        snap.summary = normalizedSummary;
+        snap.processes = batch.processes;
+        snap.remoteStars = batch.remoteStars;
 
-          const currentBlocked = state.blockedIps;
-          const blockedKeys = Object.keys(currentBlocked);
-          const visibleRemoteStars =
-            blockedKeys.length > 0
-              ? batch.remoteStars.filter((s) => !(s.ip in currentBlocked))
-              : batch.remoteStars;
-
+        const blockedKeys = Object.keys(snap.blockedIps);
+        if (blockedKeys.length > 0) {
           let nextBlockedIps: Record<string, BlockedIpDto> | null = null;
-          if (blockedKeys.length > 0) {
-            for (const ip of blockedKeys) {
-              const dto = currentBlocked[ip];
-              const bh = sceneBuffer.blackHoles.get(ip);
-              if (!bh) continue;
-              const resolvedHost = bh.hostname ?? sceneBuffer.hostnames.get(ip) ?? dto.hostname;
-              if (bh.absorbedPackets !== dto.absorbedPackets || resolvedHost !== dto.hostname) {
-                if (!nextBlockedIps) {
-                  nextBlockedIps = { ...currentBlocked };
-                }
-                nextBlockedIps[ip] = {
-                  ...dto,
-                  hostname: resolvedHost,
-                  absorbedPackets: bh.absorbedPackets,
-                };
+          for (const ip of blockedKeys) {
+            const dto = snap.blockedIps[ip];
+            const bh = sceneBuffer.blackHoles.get(starKey(hostId, ip));
+            if (!bh) continue;
+            const resolvedHost = bh.hostname ?? sceneBuffer.hostnames.get(ip) ?? dto.hostname;
+            if (bh.absorbedPackets !== dto.absorbedPackets || resolvedHost !== dto.hostname) {
+              if (!nextBlockedIps) {
+                nextBlockedIps = { ...snap.blockedIps };
               }
+              nextBlockedIps[ip] = {
+                ...dto,
+                hostname: resolvedHost,
+                absorbedPackets: bh.absorbedPackets,
+              };
             }
           }
-
-          const dvrSnapshot = dvrBuffer.buildHudSnapshot(batchTs);
-          const prunedBookmarks = pruneBookmarksBefore(state.dvrBookmarks, dvrSnapshot.oldestMs);
-
-          set({
-            summary: normalizedSummary,
-            processes: visibleProcesses,
-            remoteStars: visibleRemoteStars,
-            dvrSnapshot,
-            ...(nextBlockedIps ? { blockedIps: nextBlockedIps } : {}),
-            ...(prunedBookmarks ? { dvrBookmarks: prunedBookmarks } : {}),
-          });
+          if (nextBlockedIps) {
+            snap.blockedIps = nextBlockedIps;
+          }
         }
-        return;
       }
 
       if (now - lastUiUpdateMs >= UI_THROTTLE_MS) {
         lastUiUpdateMs = now;
-        const dvrSnapshot = dvrBuffer.buildHudSnapshot(dvrBuffer.getDvrPlayheadMs());
+        const playheadMs =
+          state.dvrMode === 'live' && isLocal
+            ? batchTs
+            : dvrBuffer.getDvrPlayheadMs();
+        const dvrSnapshot = dvrBuffer.buildHudSnapshot(playheadMs);
         const prunedBookmarks = pruneBookmarksBefore(state.dvrBookmarks, dvrSnapshot.oldestMs);
-        set(
-          prunedBookmarks
-            ? { dvrSnapshot, dvrBookmarks: prunedBookmarks }
-            : { dvrSnapshot },
-        );
+
+        set({
+          ...buildProjectedState(
+            state.hosts,
+            state.activeHostId,
+            state.viewMode,
+            state.dvrMode,
+          ),
+          dvrSnapshot,
+          ...(prunedBookmarks ? { dvrBookmarks: prunedBookmarks } : {}),
+        });
       }
     };
 
@@ -792,6 +1207,11 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       summary: INITIAL_SUMMARY,
       processes: [],
       remoteStars: [],
+      hosts: [DEFAULT_LOCAL_HOST],
+      activeHostId: LOCAL_HOST_ID,
+      viewMode: 'galaxy',
+      multiGalaxyDemo: false,
+      hostRegisterOpen: false,
       protocolFilter: {
         HTTPS: true,
         TCP: true,
@@ -822,6 +1242,8 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
         }
         streamStarted = true;
 
+        await get().refreshHosts();
+
         if (isTauriRuntime()) {
           try {
             const initialStatus = await invoke<CaptureStatusDto>('get_capture_status');
@@ -832,26 +1254,16 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
             // Keep default status if backend is still initializing.
           }
 
-          try {
-            const initialBlocked = await invoke<BlockedIpDto[]>('get_blocked_ips');
-            if (Array.isArray(initialBlocked) && initialBlocked.length > 0) {
-              const blockedMap: Record<string, BlockedIpDto> = {};
-              for (const entry of initialBlocked) {
-                blockedMap[entry.ip] = entry;
-                const bh = spawnBlackHole(entry.ip, {
-                  hostname: entry.hostname,
-                  subnetGroup: entry.subnetGroup,
-                  primaryProtocol: entry.primaryProtocol,
-                  blockedAtMs: entry.blockedAtMs,
-                  simulated: entry.simulated,
-                });
-                bh.absorbedPackets = entry.absorbedPackets;
-              }
-              set({ blockedIps: blockedMap });
-            }
-          } catch {
-            // Backend may not have blocked entries yet.
-          }
+          await hydrateBlockedIpsForHost(LOCAL_HOST_ID);
+          const currentState = get();
+          set(
+            buildProjectedState(
+              currentState.hosts,
+              currentState.activeHostId,
+              currentState.viewMode,
+              currentState.dvrMode,
+            ),
+          );
 
           try {
             const channel = new Channel<PacketTickBatch>();
@@ -876,30 +1288,267 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
         const mockEngine = new BrowserMockTrafficEngine();
         activeMockEngine = mockEngine;
         lastUiUpdateMs = -UI_THROTTLE_MS;
-        const firstBatch = mockEngine.generateTick(get().status.preset);
+        const firstBatch = mockEngine.generateTick(
+          get().status.preset,
+          LOCAL_HOST_ID,
+          get().multiGalaxyDemo,
+        );
         handleTickBatch(firstBatch);
 
         mockTimerId = setInterval(() => {
-          const batch = mockEngine.generateTick(get().status.preset);
-          handleTickBatch(batch);
+          const state = get();
+          const localBatch = mockEngine.generateTick(
+            state.status.preset,
+            LOCAL_HOST_ID,
+            state.multiGalaxyDemo,
+          );
+          handleTickBatch(localBatch);
+
+          for (const host of state.hosts) {
+            if (
+              host.hostId !== LOCAL_HOST_ID &&
+              (host.health === 'simulated' || host.health === 'connected')
+            ) {
+              const remoteBatch = mockEngine.generateTick(
+                state.status.preset,
+                host.hostId,
+                state.multiGalaxyDemo,
+              );
+              handleTickBatch(remoteBatch);
+            }
+          }
         }, MOCK_TICK_INTERVAL_MS);
       },
 
+      refreshHosts: async () => {
+        if (isTauriRuntime()) {
+          try {
+            const hostsList = await invoke<HostInfoDto[]>('list_hosts');
+            if (Array.isArray(hostsList)) {
+              applyHostsList(hostsList);
+            }
+          } catch {
+            // Keep existing hosts list if backend isn't ready.
+          }
+          return;
+        }
+        applyHostsList(get().hosts);
+      },
+
+      registerHost: async (req: RegisterHostRequestDto) => {
+        if (isTauriRuntime()) {
+          const created = await invoke<HostInfoDto>('register_host', { req });
+          await get().refreshHosts();
+          return created;
+        }
+
+        const currentHosts = get().hosts;
+        const remoteCount = currentHosts.filter((h) => h.hostId !== LOCAL_HOST_ID).length;
+        const slug = req.label
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '') || `host-${remoteCount + 1}`;
+        const hostId = currentHosts.some((h) => h.hostId === slug)
+          ? `${slug}-${remoteCount + 1}`
+          : slug;
+        const hostIp =
+          req.transport === 'ssh-tunnel'
+            ? req.sshConfig?.sshHost ?? '10.42.0.50'
+            : '10.42.0.51';
+        const created: HostInfoDto = {
+          hostId,
+          label: req.label,
+          os: req.os,
+          transport: req.transport,
+          endpoint: req.endpoint,
+          sshConfig: req.sshConfig,
+          hostIps: [hostIp],
+          health: req.autoConnect ? 'simulated' : 'disconnected',
+          simulated: true,
+          allowControl: true,
+          galaxyOrigin: computeMockGalaxyOrigin(remoteCount),
+          message: 'Browser preview host entry',
+          sshPasswordCached: Boolean(req.sshPassword),
+        };
+        applyHostsList([...currentHosts, created]);
+        return created;
+      },
+
+      removeHost: async (hostId: string) => {
+        if (hostId === LOCAL_HOST_ID) {
+          return;
+        }
+        if (isTauriRuntime()) {
+          const hostsList = await invoke<HostInfoDto[]>('remove_host', { hostId });
+          applyHostsList(hostsList);
+          return;
+        }
+        activeMockEngine?.clearKilledPids(hostId);
+        activeMockEngine?.clearBlockedIps(hostId);
+        applyHostsList(get().hosts.filter((h) => h.hostId !== hostId));
+      },
+
+      connectHost: async (hostId: string, sshPassword?: string) => {
+        if (isTauriRuntime()) {
+          const updated = await invoke<HostInfoDto>('connect_host', {
+            hostId,
+            sshPassword: sshPassword ?? null,
+          });
+          const nextHosts = get().hosts.some((h) => h.hostId === updated.hostId)
+            ? get().hosts.map((h) => (h.hostId === updated.hostId ? updated : h))
+            : [...get().hosts, updated];
+          applyHostsList(nextHosts);
+          await hydrateBlockedIpsForHost(updated.hostId);
+          const state = get();
+          set(
+            buildProjectedState(
+              state.hosts,
+              state.activeHostId,
+              state.viewMode,
+              state.dvrMode,
+            ),
+          );
+          return;
+        }
+
+        const nextHosts = get().hosts.map((h) =>
+          h.hostId === hostId
+            ? {
+                ...h,
+                health: 'simulated' as const,
+                message: 'Connected (browser mock)',
+                sshPasswordCached: Boolean(sshPassword) || h.sshPasswordCached,
+              }
+            : h,
+        );
+        applyHostsList(nextHosts);
+      },
+
+      disconnectHost: async (hostId: string) => {
+        if (hostId === LOCAL_HOST_ID) {
+          return;
+        }
+        if (isTauriRuntime()) {
+          const updated = await invoke<HostInfoDto>('disconnect_host', { hostId });
+          const nextHosts = get().hosts.some((h) => h.hostId === updated.hostId)
+            ? get().hosts.map((h) => (h.hostId === updated.hostId ? updated : h))
+            : get().hosts;
+          applyHostsList(nextHosts);
+          return;
+        }
+
+        const nextHosts = get().hosts.map((h) =>
+          h.hostId === hostId
+            ? { ...h, health: 'disconnected' as const, message: 'Disconnected' }
+            : h,
+        );
+        applyHostsList(nextHosts);
+      },
+
+      setMultiGalaxyDemo: async (enabled: boolean) => {
+        if (isTauriRuntime()) {
+          const hostsList = await invoke<HostInfoDto[]>('set_multi_galaxy_demo', { enabled });
+          set({ multiGalaxyDemo: enabled });
+          applyHostsList(hostsList);
+          if (enabled) {
+            for (const h of hostsList) {
+              if (h.hostId !== LOCAL_HOST_ID) {
+                await hydrateBlockedIpsForHost(h.hostId);
+              }
+            }
+          }
+          return;
+        }
+
+        const nonDemoHosts = get().hosts.filter(
+          (h) => h.hostId !== 'sim-linux-prod' && h.hostId !== 'sim-win-build',
+        );
+        const nextHosts = enabled
+          ? [...nonDemoHosts, ...buildDemoHosts()]
+          : nonDemoHosts;
+        if (!enabled) {
+          activeMockEngine?.clearKilledPids('sim-linux-prod');
+          activeMockEngine?.clearKilledPids('sim-win-build');
+          activeMockEngine?.clearBlockedIps('sim-linux-prod');
+          activeMockEngine?.clearBlockedIps('sim-win-build');
+        }
+        set({ multiGalaxyDemo: enabled });
+        applyHostsList(nextHosts);
+      },
+
+      focusGalaxy: (hostId: string) => {
+        const state = get();
+        const exists = state.hosts.some((h) => h.hostId === hostId);
+        const targetHostId = exists ? hostId : LOCAL_HOST_ID;
+
+        sceneBuffer.activeHostId = targetHostId;
+        sceneBuffer.viewMode = 'galaxy';
+
+        const hostSummary =
+          sceneBuffer.hostSummaries.get(targetHostId) ??
+          hostSnapshots.get(targetHostId)?.summary;
+        if (hostSummary) {
+          sceneBuffer.latestSummary = hostSummary;
+        }
+
+        const nextSelected =
+          state.selectedNode?.hostId && state.selectedNode.hostId !== targetHostId
+            ? null
+            : state.selectedNode;
+
+        set({
+          activeHostId: targetHostId,
+          viewMode: 'galaxy',
+          selectedNode: nextSelected,
+          ...buildProjectedState(state.hosts, targetHostId, 'galaxy', state.dvrMode),
+        });
+      },
+
+      setUniverseView: () => {
+        const state = get();
+        sceneBuffer.viewMode = 'universe';
+        set({
+          viewMode: 'universe',
+          selectedNode: null,
+          ...buildProjectedState(
+            state.hosts,
+            state.activeHostId,
+            'universe',
+            state.dvrMode,
+          ),
+        });
+      },
+
+      setHostRegisterOpen: (open: boolean) => {
+        set({ hostRegisterOpen: open });
+      },
+
       setMode: async (mode: CaptureMode) => {
-        clearDestroyedProcesses();
-        clearAllBlackHoles(true);
-        activeMockEngine?.clearKilledPids();
-        activeMockEngine?.clearBlockedIps();
-        resetDvrAndSceneBuffers();
+        clearDestroyedProcesses(LOCAL_HOST_ID);
+        clearAllBlackHoles(true, LOCAL_HOST_ID);
+        activeMockEngine?.clearKilledPids(LOCAL_HOST_ID);
+        activeMockEngine?.clearBlockedIps(LOCAL_HOST_ID);
+        resetLocalDvrAndSceneBuffers();
+
+        const localSnap = getOrCreateHostSnapshot(LOCAL_HOST_ID);
+        localSnap.blockedIps = {};
+        localSnap.blockingIps = {};
+        localSnap.killingPids = {};
+
+        const current = get();
         set({
           killedMockCount: 0,
-          blockedIps: {},
-          blockingIps: {},
           dvrMode: 'live',
           paused: false,
           dvrSpeed: 1,
           dvrBookmarks: [],
           dvrSnapshot: EMPTY_DVR_HUD_SNAPSHOT,
+          ...buildProjectedState(
+            current.hosts,
+            current.activeHostId,
+            current.viewMode,
+            'live',
+          ),
         });
 
         if (isTauriRuntime()) {
@@ -944,15 +1593,20 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       },
 
       setPreset: async (preset: SimulationPreset) => {
-        clearDestroyedProcesses();
-        clearAllBlackHoles(true);
-        activeMockEngine?.clearKilledPids();
-        activeMockEngine?.clearBlockedIps();
-        resetDvrAndSceneBuffers();
+        clearDestroyedProcesses(LOCAL_HOST_ID);
+        clearAllBlackHoles(true, LOCAL_HOST_ID);
+        activeMockEngine?.clearKilledPids(LOCAL_HOST_ID);
+        activeMockEngine?.clearBlockedIps(LOCAL_HOST_ID);
+        resetLocalDvrAndSceneBuffers();
+
+        const localSnap = getOrCreateHostSnapshot(LOCAL_HOST_ID);
+        localSnap.blockedIps = {};
+        localSnap.blockingIps = {};
+        localSnap.killingPids = {};
+
+        const current = get();
         set((state) => ({
           killedMockCount: 0,
-          blockedIps: {},
-          blockingIps: {},
           dvrMode: 'live',
           paused: false,
           dvrSpeed: 1,
@@ -962,6 +1616,12 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
             ...state.status,
             preset,
           },
+          ...buildProjectedState(
+            current.hosts,
+            current.activeHostId,
+            current.viewMode,
+            'live',
+          ),
         }));
 
         if (isTauriRuntime()) {
@@ -996,6 +1656,33 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       },
 
       selectNode: (node: SelectedNodeRef | null) => {
+        if (!node) {
+          set({ selectedNode: null });
+          return;
+        }
+        const state = get();
+        if (node.hostId && node.hostId !== state.activeHostId) {
+          sceneBuffer.activeHostId = node.hostId;
+          sceneBuffer.viewMode = 'galaxy';
+          const hostSummary =
+            sceneBuffer.hostSummaries.get(node.hostId) ??
+            hostSnapshots.get(node.hostId)?.summary;
+          if (hostSummary) {
+            sceneBuffer.latestSummary = hostSummary;
+          }
+          set({
+            selectedNode: node,
+            activeHostId: node.hostId,
+            viewMode: 'galaxy',
+            ...buildProjectedState(
+              state.hosts,
+              node.hostId,
+              'galaxy',
+              state.dvrMode,
+            ),
+          });
+          return;
+        }
         set({ selectedNode: node });
       },
 
@@ -1070,18 +1757,28 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           prewarmPhotons,
         });
 
+        localReplaySnapshot = {
+          summary: hit.frame.summary,
+          processes: hit.keyframe.processes,
+          remoteStars: hit.keyframe.remoteStars,
+        };
+
         dvrBuffer.setDvrPlayheadMs(hit.frame.timestampMs);
         dvrBuffer.setLastDeliveredKeyframeId(hit.keyframe.id);
         const dvrSnapshot = dvrBuffer.buildHudSnapshot(hit.frame.timestampMs);
-        const prunedBookmarks = pruneBookmarksBefore(get().dvrBookmarks, dvrSnapshot.oldestMs);
+        const current = get();
+        const prunedBookmarks = pruneBookmarksBefore(current.dvrBookmarks, dvrSnapshot.oldestMs);
 
         set({
           dvrMode: 'replay',
           paused: nextPaused,
-          summary: hit.frame.summary,
-          processes: hit.keyframe.processes,
-          remoteStars: hit.keyframe.remoteStars,
           dvrSnapshot,
+          ...buildProjectedState(
+            current.hosts,
+            current.activeHostId,
+            current.viewMode,
+            'replay',
+          ),
           ...(prunedBookmarks ? { dvrBookmarks: prunedBookmarks } : {}),
         });
       },
@@ -1109,6 +1806,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
         sceneBuffer.replayPaused = false;
         sceneBuffer.playbackSpeed = 1;
         sceneBuffer.temporalPulseSec = performance.now() / 1000;
+        localReplaySnapshot = null;
 
         if (!latest) {
           set({
@@ -1130,31 +1828,30 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           prewarmPhotons,
         });
 
+        const localSnap = getOrCreateHostSnapshot(LOCAL_HOST_ID);
+        localSnap.summary = latest.frame.summary;
+        localSnap.processes = latest.keyframe.processes;
+        localSnap.remoteStars = latest.keyframe.remoteStars;
+
         sceneBuffer.liveCosmosTimeSec = latest.frame.simTimeSec;
         dvrBuffer.setDvrPlayheadMs(latest.frame.timestampMs);
         dvrBuffer.setLastDeliveredKeyframeId(latest.keyframe.id);
 
         const dvrSnapshot = dvrBuffer.buildHudSnapshot(latest.frame.timestampMs);
-        const currentBlocked = get().blockedIps;
-        const blockedKeys = Object.keys(currentBlocked);
-        const visibleProcesses =
-          sceneBuffer.destroyedPids.size > 0
-            ? latest.keyframe.processes.filter((p) => !isProcessDestroyed(p.pid, latest.frame.timestampMs))
-            : latest.keyframe.processes;
-        const visibleRemoteStars =
-          blockedKeys.length > 0
-            ? latest.keyframe.remoteStars.filter((s) => !(s.ip in currentBlocked))
-            : latest.keyframe.remoteStars;
-        const prunedBookmarks = pruneBookmarksBefore(get().dvrBookmarks, dvrSnapshot.oldestMs);
+        const current = get();
+        const prunedBookmarks = pruneBookmarksBefore(current.dvrBookmarks, dvrSnapshot.oldestMs);
 
         set({
           dvrMode: 'live',
           paused: false,
           dvrSpeed: 1,
-          summary: latest.frame.summary,
-          processes: visibleProcesses,
-          remoteStars: visibleRemoteStars,
           dvrSnapshot,
+          ...buildProjectedState(
+            current.hosts,
+            current.activeHostId,
+            current.viewMode,
+            'live',
+          ),
           ...(prunedBookmarks ? { dvrBookmarks: prunedBookmarks } : {}),
         });
       },
@@ -1231,13 +1928,18 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
         playheadMs: number,
       ) => {
         dvrBuffer.setDvrPlayheadMs(playheadMs);
+        localReplaySnapshot = { summary, processes, remoteStars };
         const dvrSnapshot = dvrBuffer.buildHudSnapshot(playheadMs);
-        const prunedBookmarks = pruneBookmarksBefore(get().dvrBookmarks, dvrSnapshot.oldestMs);
+        const current = get();
+        const prunedBookmarks = pruneBookmarksBefore(current.dvrBookmarks, dvrSnapshot.oldestMs);
         set({
-          summary,
-          processes,
-          remoteStars,
           dvrSnapshot,
+          ...buildProjectedState(
+            current.hosts,
+            current.activeHostId,
+            current.viewMode,
+            current.dvrMode,
+          ),
           ...(prunedBookmarks ? { dvrBookmarks: prunedBookmarks } : {}),
         });
       },
@@ -1266,111 +1968,168 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
         }));
       },
 
-      killProcess: async (pid: number, processName?: string) => {
-        if (get().dvrMode === 'replay') {
+      killProcess: async (pid: number, processNameOrHostId?: string, hostIdArg?: string) => {
+        const state = get();
+        if (state.dvrMode === 'replay') {
           return;
         }
-        if (get().killingPids[pid]) {
+
+        let processName: string | undefined;
+        let targetHostId: string;
+        if (hostIdArg !== undefined) {
+          processName = processNameOrHostId;
+          targetHostId = hostIdArg;
+        } else if (
+          processNameOrHostId !== undefined &&
+          state.hosts.some((h) => h.hostId === processNameOrHostId)
+        ) {
+          targetHostId = processNameOrHostId;
+        } else {
+          processName = processNameOrHostId;
+          targetHostId = state.selectedNode?.hostId ?? state.activeHostId ?? LOCAL_HOST_ID;
+        }
+
+        const snap = getOrCreateHostSnapshot(targetHostId);
+        if (snap.killingPids[pid]) {
           return;
         }
 
         const resolvedName =
           processName ??
-          get().processes.find((p) => p.pid === pid)?.name ??
-          sceneBuffer.satellites.get(pid)?.name ??
+          snap.processes.find((p) => p.pid === pid)?.name ??
+          sceneBuffer.satellites.get(satKey(targetHostId, pid))?.name ??
           `PID ${pid}`;
 
-        set((state) => ({
-          selectedNode: { kind: 'process', id: String(pid) },
-          killingPids: { ...state.killingPids, [pid]: 'incoming' },
+        snap.killingPids = { ...snap.killingPids, [pid]: 'incoming' };
+        set({
+          selectedNode: { kind: 'process', id: String(pid), hostId: targetHostId },
           lastKillResult: null,
-        }));
+          ...buildProjectedState(
+            state.hosts,
+            state.activeHostId,
+            state.viewMode,
+            state.dvrMode,
+          ),
+        });
 
-        triggerPlanetCollision(pid, resolvedName, () => {
-          set((state) => ({
-            killingPids: { ...state.killingPids, [pid]: 'impacting' },
-          }));
+        triggerPlanetCollision(
+          pid,
+          resolvedName,
+          () => {
+            const impactSnap = getOrCreateHostSnapshot(targetHostId);
+            impactSnap.killingPids = { ...impactSnap.killingPids, [pid]: 'impacting' };
+            const cur = get();
+            set(
+              buildProjectedState(
+                cur.hosts,
+                cur.activeHostId,
+                cur.viewMode,
+                cur.dvrMode,
+              ),
+            );
 
-          markProcessDestroyed(pid);
+            markProcessDestroyed(pid, undefined, targetHostId);
 
-          void (async () => {
-            let result: KillProcessResultDto;
+            void (async () => {
+              let result: KillProcessResultDto;
 
-            if (isTauriRuntime()) {
-              try {
-                result = await invoke<KillProcessResultDto>('kill_process', { pid });
-              } catch (err) {
+              if (isTauriRuntime()) {
+                try {
+                  result = await invoke<KillProcessResultDto>('kill_process', {
+                    pid,
+                    hostId: targetHostId,
+                  });
+                } catch (err) {
+                  result = {
+                    hostId: targetHostId,
+                    pid,
+                    processName: resolvedName,
+                    success: false,
+                    simulated: get().status.mode === 'simulation',
+                    message:
+                      err instanceof Error
+                        ? err.message
+                        : '프로세스 종료 IPC 호출에 실패했습니다.',
+                  };
+                }
+              } else if (pid === 0 || pid === 4) {
                 result = {
+                  hostId: targetHostId,
                   pid,
                   processName: resolvedName,
                   success: false,
-                  simulated: get().status.mode === 'simulation',
-                  message:
-                    err instanceof Error
-                      ? err.message
-                      : '프로세스 종료 IPC 호출에 실패했습니다.',
+                  simulated: true,
+                  message: '시스템 핵심 프로세스 또는 Network Prism 자체는 종료할 수 없습니다.',
+                };
+              } else {
+                activeMockEngine?.killPid(pid, targetHostId);
+                result = {
+                  hostId: targetHostId,
+                  pid,
+                  processName: resolvedName,
+                  success: true,
+                  simulated: true,
+                  message: '시뮬레이션 프로세스가 행성 충돌로 소멸되었습니다.',
                 };
               }
-            } else if (pid === 0 || pid === 4) {
-              result = {
-                pid,
-                processName: resolvedName,
-                success: false,
-                simulated: true,
-                message: '시스템 핵심 프로세스 또는 Network Prism 자체는 종료할 수 없습니다.',
-              };
-            } else {
-              activeMockEngine?.killPid(pid);
-              result = {
-                pid,
-                processName: resolvedName,
-                success: true,
-                simulated: true,
-                message: '시뮬레이션 프로세스가 행성 충돌로 소멸되었습니다.',
-              };
-            }
 
-            if (result.success) {
-              sceneBuffer.satellites.delete(pid);
-              set((state) => {
-                const nextKilling = { ...state.killingPids };
-                delete nextKilling[pid];
-                const filteredProcesses = state.processes.filter((p) => p.pid !== pid);
-                return {
-                  killingPids: nextKilling,
-                  processes: filteredProcesses,
-                  summary: {
-                    ...state.summary,
-                    activeProcesses: filteredProcesses.length,
-                  },
+              const afterSnap = getOrCreateHostSnapshot(targetHostId);
+              const nextKilling = { ...afterSnap.killingPids };
+              delete nextKilling[pid];
+              afterSnap.killingPids = nextKilling;
+
+              if (result.success) {
+                sceneBuffer.satellites.delete(satKey(targetHostId, pid));
+                const filteredProcesses = afterSnap.processes.filter((p) => p.pid !== pid);
+                afterSnap.processes = filteredProcesses;
+                afterSnap.summary = {
+                  ...afterSnap.summary,
+                  activeProcesses: filteredProcesses.length,
+                };
+
+                const latestState = get();
+                set({
+                  ...buildProjectedState(
+                    latestState.hosts,
+                    latestState.activeHostId,
+                    latestState.viewMode,
+                    latestState.dvrMode,
+                  ),
                   lastKillResult: result,
                   killedMockCount: result.simulated
                     ? activeMockEngine
-                      ? activeMockEngine.getKilledCount()
-                      : state.killedMockCount + 1
-                    : state.killedMockCount,
-                };
-              });
+                      ? activeMockEngine.getKilledCount(LOCAL_HOST_ID)
+                      : latestState.killedMockCount + 1
+                    : latestState.killedMockCount,
+                });
 
-              setTimeout(() => {
-                const currentSel = get().selectedNode;
-                if (currentSel?.kind === 'process' && Number(currentSel.id) === pid) {
-                  set({ selectedNode: null });
-                }
-              }, 1600);
-            } else {
-              unmarkProcessDestroyed(pid);
-              set((state) => {
-                const nextKilling = { ...state.killingPids };
-                delete nextKilling[pid];
-                return {
-                  killingPids: nextKilling,
+                setTimeout(() => {
+                  const currentSel = get().selectedNode;
+                  if (
+                    currentSel?.kind === 'process' &&
+                    Number(currentSel.id) === pid &&
+                    (currentSel.hostId ?? LOCAL_HOST_ID) === targetHostId
+                  ) {
+                    set({ selectedNode: null });
+                  }
+                }, 1600);
+              } else {
+                unmarkProcessDestroyed(pid, targetHostId);
+                const latestState = get();
+                set({
+                  ...buildProjectedState(
+                    latestState.hosts,
+                    latestState.activeHostId,
+                    latestState.viewMode,
+                    latestState.dvrMode,
+                  ),
                   lastKillResult: result,
-                };
-              });
-            }
-          })();
-        });
+                });
+              }
+            })();
+          },
+          targetHostId,
+        );
       },
 
       clearKillResult: () => {
@@ -1378,8 +2137,8 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       },
 
       restoreMockProcesses: async () => {
-        clearDestroyedProcesses();
-        activeMockEngine?.clearKilledPids();
+        clearDestroyedProcesses(LOCAL_HOST_ID);
+        activeMockEngine?.clearKilledPids(LOCAL_HOST_ID);
         if (isTauriRuntime()) {
           try {
             await invoke('restore_mock_processes');
@@ -1400,43 +2159,63 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
 
       blockRemoteIp: async (
         ip: string,
-        meta?: {
-          hostname?: string | null;
-          subnetGroup?: string;
-          primaryProtocol?: ProtocolKind;
-        },
+        metaOrHostname?: BlockRemoteIpMeta | string | null,
+        protoArg?: ProtocolKind,
+        hostIdArg?: string,
       ) => {
-        if (get().dvrMode === 'replay') {
+        const current = get();
+        if (current.dvrMode === 'replay') {
           return;
         }
         const trimmedIp = ip.trim();
         if (!trimmedIp) return;
-        const current = get();
-        if (current.blockedIps[trimmedIp] || current.blockingIps[trimmedIp]) {
+
+        const metaObj: BlockRemoteIpMeta | undefined =
+          typeof metaOrHostname === 'object' && metaOrHostname !== null
+            ? metaOrHostname
+            : undefined;
+        const targetHostId =
+          metaObj?.hostId ??
+          hostIdArg ??
+          current.selectedNode?.hostId ??
+          current.activeHostId ??
+          LOCAL_HOST_ID;
+
+        const snap = getOrCreateHostSnapshot(targetHostId);
+        if (snap.blockedIps[trimmedIp] || snap.blockingIps[trimmedIp]) {
           return;
         }
 
         const existingStar =
-          current.remoteStars.find((s) => s.ip === trimmedIp) ??
-          sceneBuffer.remoteStars.get(trimmedIp);
+          snap.remoteStars.find((s) => s.ip === trimmedIp) ??
+          sceneBuffer.remoteStars.get(starKey(targetHostId, trimmedIp));
+        const hostnameArg =
+          typeof metaOrHostname === 'string' ? metaOrHostname : metaObj?.hostname;
         const hostname =
-          meta?.hostname ??
+          hostnameArg ??
           existingStar?.hostname ??
           sceneBuffer.hostnames.get(trimmedIp) ??
           null;
         const subnetGroup =
-          meta?.subnetGroup ??
+          metaObj?.subnetGroup ??
           existingStar?.subnetGroup ??
           deriveSubnetFromIp(trimmedIp);
         const primaryProtocol: ProtocolKind =
-          meta?.primaryProtocol ??
+          metaObj?.primaryProtocol ??
+          protoArg ??
           existingStar?.primaryProtocol ??
           'TCP';
 
-        set((state) => ({
-          blockingIps: { ...state.blockingIps, [trimmedIp]: 'collapsing' },
+        snap.blockingIps = { ...snap.blockingIps, [trimmedIp]: 'collapsing' };
+        set({
           lastBlockResult: null,
-        }));
+          ...buildProjectedState(
+            current.hosts,
+            current.activeHostId,
+            current.viewMode,
+            current.dvrMode,
+          ),
+        });
 
         let result: BlockIpResultDto;
         if (isTauriRuntime()) {
@@ -1445,9 +2224,11 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
               ip: trimmedIp,
               hostname,
               primaryProtocol,
+              hostId: targetHostId,
             });
           } catch (err) {
             result = {
+              hostId: targetHostId,
               ip: trimmedIp,
               hostname,
               success: false,
@@ -1462,10 +2243,11 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
         } else {
           const protectedReason = getProtectedIpReason(
             trimmedIp,
-            get().status.boundInterfaceIp,
+            targetHostId === LOCAL_HOST_ID ? get().status.boundInterfaceIp : null,
           );
           if (protectedReason) {
             result = {
+              hostId: targetHostId,
               ip: trimmedIp,
               hostname,
               success: false,
@@ -1474,8 +2256,9 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
               message: protectedReason,
             };
           } else {
-            activeMockEngine?.blockIp(trimmedIp, primaryProtocol);
+            activeMockEngine?.blockIp(trimmedIp, primaryProtocol, targetHostId);
             result = {
+              hostId: targetHostId,
               ip: trimmedIp,
               hostname,
               success: true,
@@ -1487,16 +2270,26 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           }
         }
 
+        const afterSnap = getOrCreateHostSnapshot(targetHostId);
+        const nextBlocking = { ...afterSnap.blockingIps };
+        delete nextBlocking[trimmedIp];
+        afterSnap.blockingIps = nextBlocking;
+
         if (result.success && result.blocked) {
           const blockedAtMs = Date.now();
-          const bh = spawnBlackHole(trimmedIp, {
-            hostname: result.hostname ?? hostname,
-            subnetGroup,
-            primaryProtocol,
-            blockedAtMs,
-            simulated: result.simulated,
-          });
+          const bh = spawnBlackHole(
+            trimmedIp,
+            {
+              hostname: result.hostname ?? hostname,
+              subnetGroup,
+              primaryProtocol,
+              blockedAtMs,
+              simulated: result.simulated,
+            },
+            targetHostId,
+          );
           const blockedDto: BlockedIpDto = {
+            hostId: targetHostId,
             ip: trimmedIp,
             hostname: bh.hostname,
             subnetGroup: bh.subnetGroup,
@@ -1506,64 +2299,83 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
             absorbedPackets: bh.absorbedPackets,
           };
 
-          set((state) => {
-            const nextBlocking = { ...state.blockingIps };
-            delete nextBlocking[trimmedIp];
-            const filteredStars = state.remoteStars.filter((s) => s.ip !== trimmedIp);
-            return {
-              blockingIps: nextBlocking,
-              blockedIps: {
-                ...state.blockedIps,
-                [trimmedIp]: blockedDto,
-              },
-              remoteStars: filteredStars,
-              summary: {
-                ...state.summary,
-                activeRemoteStars: filteredStars.length,
-              },
-              selectedNode: { kind: 'remote', id: trimmedIp },
-              lastBlockResult: result,
-            };
+          afterSnap.blockedIps = {
+            ...afterSnap.blockedIps,
+            [trimmedIp]: blockedDto,
+          };
+          afterSnap.remoteStars = afterSnap.remoteStars.filter((s) => s.ip !== trimmedIp);
+          afterSnap.summary = {
+            ...afterSnap.summary,
+            activeRemoteStars: afterSnap.remoteStars.length,
+          };
+
+          const latestState = get();
+          set({
+            ...buildProjectedState(
+              latestState.hosts,
+              latestState.activeHostId,
+              latestState.viewMode,
+              latestState.dvrMode,
+            ),
+            selectedNode: { kind: 'remote', id: trimmedIp, hostId: targetHostId },
+            lastBlockResult: result,
           });
         } else {
-          set((state) => {
-            const nextBlocking = { ...state.blockingIps };
-            delete nextBlocking[trimmedIp];
-            return {
-              blockingIps: nextBlocking,
-              lastBlockResult: result,
-            };
+          const latestState = get();
+          set({
+            ...buildProjectedState(
+              latestState.hosts,
+              latestState.activeHostId,
+              latestState.viewMode,
+              latestState.dvrMode,
+            ),
+            lastBlockResult: result,
           });
         }
       },
 
-      unblockRemoteIp: async (ip: string) => {
-        if (get().dvrMode === 'replay') {
+      unblockRemoteIp: async (ip: string, hostId?: string) => {
+        const current = get();
+        if (current.dvrMode === 'replay') {
           return;
         }
         const trimmedIp = ip.trim();
         if (!trimmedIp) return;
-        const current = get();
-        if (current.blockingIps[trimmedIp]) {
+
+        const targetHostId =
+          hostId ??
+          current.selectedNode?.hostId ??
+          current.activeHostId ??
+          LOCAL_HOST_ID;
+        const snap = getOrCreateHostSnapshot(targetHostId);
+        if (snap.blockingIps[trimmedIp]) {
           return;
         }
-        const existingDto = current.blockedIps[trimmedIp];
+        const existingDto = snap.blockedIps[trimmedIp];
         const fallbackHostname =
           existingDto?.hostname ?? sceneBuffer.hostnames.get(trimmedIp) ?? null;
 
-        set((state) => ({
-          blockingIps: { ...state.blockingIps, [trimmedIp]: 'dissolving' },
+        snap.blockingIps = { ...snap.blockingIps, [trimmedIp]: 'dissolving' };
+        set({
           lastBlockResult: null,
-        }));
+          ...buildProjectedState(
+            current.hosts,
+            current.activeHostId,
+            current.viewMode,
+            current.dvrMode,
+          ),
+        });
 
         let result: BlockIpResultDto;
         if (isTauriRuntime()) {
           try {
             result = await invoke<BlockIpResultDto>('unblock_remote_ip', {
               ip: trimmedIp,
+              hostId: targetHostId,
             });
           } catch (err) {
             result = {
+              hostId: targetHostId,
               ip: trimmedIp,
               hostname: fallbackHostname,
               success: false,
@@ -1576,8 +2388,9 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
             };
           }
         } else {
-          activeMockEngine?.unblockIp(trimmedIp);
+          activeMockEngine?.unblockIp(trimmedIp, targetHostId);
           result = {
+            hostId: targetHostId,
             ip: trimmedIp,
             hostname: fallbackHostname,
             success: true,
@@ -1587,46 +2400,54 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           };
         }
 
+        const afterSnap = getOrCreateHostSnapshot(targetHostId);
+        const nextBlocking = { ...afterSnap.blockingIps };
+        delete nextBlocking[trimmedIp];
+        afterSnap.blockingIps = nextBlocking;
+
         if (result.success) {
-          dissolveBlackHole(trimmedIp);
-          set((state) => {
-            const nextBlocking = { ...state.blockingIps };
-            delete nextBlocking[trimmedIp];
-            const nextBlocked = { ...state.blockedIps };
-            delete nextBlocked[trimmedIp];
-            return {
-              blockingIps: nextBlocking,
-              blockedIps: nextBlocked,
-              lastBlockResult: result,
-            };
-          });
-        } else {
-          set((state) => {
-            const nextBlocking = { ...state.blockingIps };
-            delete nextBlocking[trimmedIp];
-            return {
-              blockingIps: nextBlocking,
-              lastBlockResult: result,
-            };
-          });
+          dissolveBlackHole(trimmedIp, targetHostId);
+          const nextBlocked = { ...afterSnap.blockedIps };
+          delete nextBlocked[trimmedIp];
+          afterSnap.blockedIps = nextBlocked;
         }
+
+        const latestState = get();
+        set({
+          ...buildProjectedState(
+            latestState.hosts,
+            latestState.activeHostId,
+            latestState.viewMode,
+            latestState.dvrMode,
+          ),
+          lastBlockResult: result,
+        });
       },
 
-      clearAllBlockedIps: async () => {
+      clearAllBlockedIps: async (hostId?: string) => {
         const current = get();
-        const count = Object.keys(current.blockedIps).length;
+        const targetHostId = hostId ?? current.activeHostId ?? LOCAL_HOST_ID;
+        const snap = getOrCreateHostSnapshot(targetHostId);
+        const count = Object.keys(snap.blockedIps).length;
         if (count === 0) {
-          clearAllBlackHoles(false);
+          clearAllBlackHoles(false, targetHostId);
           return;
         }
 
-        const isSim = current.status.mode === 'simulation' || !isTauriRuntime();
+        const hostInfo = current.hosts.find((h) => h.hostId === targetHostId);
+        const isSim =
+          (targetHostId === LOCAL_HOST_ID && current.status.mode === 'simulation') ||
+          Boolean(hostInfo?.simulated) ||
+          !isTauriRuntime();
+
         let failedMessage: string | null = null;
         let succeededIps: string[] | null = null;
 
         if (isTauriRuntime()) {
           try {
-            const results = await invoke<BlockIpResultDto[]>('clear_all_blocked_ips');
+            const results = await invoke<BlockIpResultDto[]>('clear_all_blocked_ips', {
+              hostId: targetHostId,
+            });
             if (Array.isArray(results)) {
               const firstFailure = results.find((r) => !r.success);
               if (firstFailure) {
@@ -1641,42 +2462,52 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
                 : '전체 블랙홀 차단 해제 요청에 실패했습니다.';
           }
         } else {
-          activeMockEngine?.clearBlockedIps();
+          activeMockEngine?.clearBlockedIps(targetHostId);
         }
 
         if (failedMessage) {
           if (succeededIps && succeededIps.length > 0) {
+            const nextBlocked = { ...snap.blockedIps };
             for (const ip of succeededIps) {
-              dissolveBlackHole(ip);
+              dissolveBlackHole(ip, targetHostId);
+              delete nextBlocked[ip];
             }
+            snap.blockedIps = nextBlocked;
           }
-          set((state) => {
-            const nextBlocked = { ...state.blockedIps };
-            if (succeededIps) {
-              for (const ip of succeededIps) {
-                delete nextBlocked[ip];
-              }
-            }
-            return {
-              blockedIps: nextBlocked,
-              lastBlockResult: {
-                ip: 'ALL',
-                hostname: null,
-                success: false,
-                simulated: isSim,
-                blocked: Object.keys(nextBlocked).length > 0,
-                message: failedMessage,
-              },
-            };
+          const latestState = get();
+          set({
+            ...buildProjectedState(
+              latestState.hosts,
+              latestState.activeHostId,
+              latestState.viewMode,
+              latestState.dvrMode,
+            ),
+            lastBlockResult: {
+              hostId: targetHostId,
+              ip: 'ALL',
+              hostname: null,
+              success: false,
+              simulated: isSim,
+              blocked: Object.keys(snap.blockedIps).length > 0,
+              message: failedMessage,
+            },
           });
           return;
         }
 
-        clearAllBlackHoles(false);
+        clearAllBlackHoles(false, targetHostId);
+        snap.blockedIps = {};
+        snap.blockingIps = {};
+        const latestState = get();
         set({
-          blockedIps: {},
-          blockingIps: {},
+          ...buildProjectedState(
+            latestState.hosts,
+            latestState.activeHostId,
+            latestState.viewMode,
+            latestState.dvrMode,
+          ),
           lastBlockResult: {
+            hostId: targetHostId,
             ip: 'ALL',
             hostname: null,
             success: true,
@@ -1730,4 +2561,6 @@ export function stopMockStreamForTests(): void {
   }
   activeMockEngine = null;
   streamStarted = false;
+  hostSnapshots.clear();
+  localReplaySnapshot = null;
 }

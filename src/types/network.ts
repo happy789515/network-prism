@@ -1,3 +1,55 @@
+export const LOCAL_HOST_ID = 'local';
+
+export type HostOs = 'windows' | 'linux';
+
+export type HostTransportMode = 'direct' | 'ssh-tunnel';
+
+export type HostConnectionHealth =
+  | 'connected'
+  | 'connecting'
+  | 'disconnected'
+  | 'auth-failed'
+  | 'error'
+  | 'simulated';
+
+export type SshAuthMode = 'key' | 'password';
+
+export interface SshTunnelConfigDto {
+  sshHost: string;
+  sshPort: number;
+  sshUser: string;
+  authMode?: SshAuthMode;
+  identityFile: string | null;
+  remoteAgentPort: number;
+}
+
+export interface HostInfoDto {
+  hostId: string;
+  label: string;
+  os: HostOs;
+  transport: HostTransportMode;
+  endpoint: string | null;
+  sshConfig: SshTunnelConfigDto | null;
+  hostIps: string[];
+  health: HostConnectionHealth;
+  simulated: boolean;
+  allowControl: boolean;
+  galaxyOrigin: [number, number, number];
+  message: string | null;
+  sshPasswordCached?: boolean;
+}
+
+export interface RegisterHostRequestDto {
+  label: string;
+  os: HostOs;
+  transport: HostTransportMode;
+  endpoint: string | null;
+  sshConfig: SshTunnelConfigDto | null;
+  token: string;
+  sshPassword?: string | null;
+  autoConnect: boolean;
+}
+
 export type ProtocolKind = 'HTTPS' | 'TCP' | 'UDP' | 'DNS' | 'ICMP';
 
 export type PacketDirection = 'inbound' | 'outbound';
@@ -63,6 +115,7 @@ export interface TickSummaryDto {
 }
 
 export interface PacketTickBatch {
+  hostId?: string;
   seq: number;
   summary: TickSummaryDto;
   processes: ProcessNodeDto[];
@@ -81,6 +134,7 @@ export interface CaptureStatusDto {
 }
 
 export interface KillProcessResultDto {
+  hostId?: string;
   pid: number;
   processName: string | null;
   success: boolean;
@@ -89,6 +143,7 @@ export interface KillProcessResultDto {
 }
 
 export interface BlockedIpDto {
+  hostId?: string;
   ip: string;
   hostname: string | null;
   subnetGroup: string;
@@ -99,6 +154,7 @@ export interface BlockedIpDto {
 }
 
 export interface BlockIpResultDto {
+  hostId?: string;
   ip: string;
   hostname: string | null;
   success: boolean;

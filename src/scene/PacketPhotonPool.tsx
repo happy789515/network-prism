@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
-import { recordBlackHoleAbsorption, sceneBuffer } from '../store/ringBuffer';
+import { LOCAL_HOST_ID } from '../types/network';
+import {
+  recordBlackHoleAbsorption,
+  satKey,
+  sceneBuffer,
+  starKey,
+} from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
 import {
   computeSatellitePosition,
@@ -9,10 +15,10 @@ import {
   recordLinkActivity,
 } from './prismPalette';
 
-export const MAX_PHOTONS = 4096;
+export const MAX_PHOTONS = 6144;
 
 const TRAIL_SEGMENTS = 14;
-const MAX_SPAWNS_PER_FRAME = 84;
+const MAX_SPAWNS_PER_FRAME = 112;
 
 const PHOTON_VERTEX_SHADER = /* glsl */ `
   attribute float aPart;
@@ -280,8 +286,8 @@ function createShootingStarBaseGeometry(): THREE.BufferGeometry {
 }
 
 /**
- * Fixed-capacity GPU-driven shooting-star photon pool (`MAX_PHOTONS = 4096`, 1 draw call)
- * draining `sceneBuffer.pendingPhotons` in `useFrame` with zero per-frame allocations.
+ * Fixed-capacity GPU-driven multi-galaxy shooting-star photon pool (`MAX_PHOTONS = 6144`, 1 draw call)
+ * with inter-galactic high-arc routing and lightweight 60fps LOD under burst load.
  */
 export function PacketPhotonPool(): JSX.Element {
   const lastResetSeqRef = useRef(sceneBuffer.photonPoolResetSeq);
@@ -398,32 +404,39 @@ export function PacketPhotonPool(): JSX.Element {
         : Date.now();
     const protocolFilter = storeState.protocolFilter;
     const searchQuery = storeState.processSearch.trim().toLowerCase();
+    const activeHostId = storeState.activeHostId || LOCAL_HOST_ID;
     const selectedNode = storeState.selectedNode;
+    const selectedHostId =
+      selectedNode && selectedNode.kind !== 'core'
+        ? (selectedNode.hostId ?? activeHostId)
+        : null;
     const selectedPid =
       selectedNode?.kind === 'process' ? Number(selectedNode.id) : null;
     const selectedRemoteIp =
       selectedNode?.kind === 'remote' ? selectedNode.id : null;
 
+    const highQueueLod = pendingCount > 1500;
+    const hostIpToHostId = sceneBuffer.hostIpToHostId;
+    const galaxyOrigins = sceneBuffer.galaxyOrigins;
+
     // Gentle density damping under heavy burst traffic (e.g. supernova-stress)
-    // so additive blending stays a luminous meteor shower instead of solid whiteout.
     const excessPending = pendingCount > 60 ? pendingCount - 60 : 0;
     const densityBrightness =
       excessPending > 0 ? Math.max(0.45, 1.0 - excessPending / 260) : 1.0;
     const densityScale =
       excessPending > 0 ? Math.max(0.76, 1.0 - excessPending / 520) : 1.0;
     const maxSpawns = didReset ? 320 : MAX_SPAWNS_PER_FRAME;
-    const keepRatio =
-      pendingCount > maxSpawns
-        ? maxSpawns / pendingCount
-        : 1.0;
+    const keepRatio = pendingCount > maxSpawns ? maxSpawns / pendingCount : 1.0;
 
     let spawnBudget = 0.0;
     let spawnedCount = 0;
 
     for (let i = 0; i < pendingCount; i++) {
       const photon = pending[i];
+      const hostId = photon.hostId ?? LOCAL_HOST_ID;
 
-      const bh = sceneBuffer.blackHoles.get(photon.remoteIp);
+      const bKey = starKey(hostId, photon.remoteIp);
+      const bh = sceneBuffer.blackHoles.get(bKey);
       const hasActiveBlackHole = bh !== undefined && bh.dissolvingAtSec === null;
       const isAbsorbed = Boolean(photon.absorbed) || hasActiveBlackHole;
 
@@ -436,19 +449,37 @@ export function PacketPhotonPool(): JSX.Element {
         continue;
       }
 
-      const sat = sceneBuffer.satellites.get(photon.pid);
+      const peerHostId = !isAbsorbed ? hostIpToHostId.get(photon.remoteIp) : undefined;
+      const peerOrigin =
+        peerHostId && peerHostId !== hostId ? galaxyOrigins.get(peerHostId) : undefined;
+      const isInterGalactic = peerOrigin !== undefined;
+
+      // Lightweight 60fps LOD for non-active galaxies under heavy queue pressure
+      if (
+        highQueueLod &&
+        hostId !== activeHostId &&
+        !isInterGalactic &&
+        !isAbsorbed &&
+        (i & 3) !== 0
+      ) {
+        continue;
+      }
+
+      const sat = sceneBuffer.satellites.get(satKey(hostId, photon.pid));
       if (!sat) continue;
 
       if (isAbsorbed) {
         if (bh) {
           _starPos.set(bh.x, bh.y, bh.z);
         } else {
-          const fallbackStar = sceneBuffer.remoteStars.get(photon.remoteIp);
+          const fallbackStar = sceneBuffer.remoteStars.get(bKey);
           if (!fallbackStar) continue;
           _starPos.set(fallbackStar.x, fallbackStar.y, fallbackStar.z);
         }
+      } else if (isInterGalactic) {
+        _starPos.set(peerOrigin[0], peerOrigin[1], peerOrigin[2]);
       } else {
-        const star = sceneBuffer.remoteStars.get(photon.remoteIp);
+        const star = sceneBuffer.remoteStars.get(bKey);
         if (!star) continue;
         _starPos.set(star.x, star.y, star.z);
       }
@@ -475,16 +506,17 @@ export function PacketPhotonPool(): JSX.Element {
 
       // Deterministic slot hashes (zero Math.random GC overhead)
       const hash1 = (((slot * 2654435761) >>> 0) & 0xffff) / 65535;
-      // Shooting-star flight durations: brisk gravitational plunge for absorbed photons
       const duration = isAbsorbed
         ? 0.72 + hash1 * 0.32
-        : photon.protocol === 'DNS'
-          ? 0.65 + hash1 * 0.2
-          : 0.95 + hash1 * 0.5;
+        : isInterGalactic
+          ? 1.5 + hash1 * 0.6
+          : photon.protocol === 'DNS'
+            ? 0.65 + hash1 * 0.2
+            : 0.95 + hash1 * 0.5;
 
       if (ageOffset >= duration) continue;
 
-      recordLinkActivity(photon.pid, photon.remoteIp, nowMs);
+      recordLinkActivity(photon.pid, photon.remoteIp, nowMs, hostId);
 
       spawnBudget += keepRatio;
       if (spawnBudget < 1.0) continue;
@@ -511,8 +543,22 @@ export function PacketPhotonPool(): JSX.Element {
           .addScaledVector(_upAxis, jitter * dist * 0.18 + 2.2);
 
         if (!sceneBuffer.replayMode) {
-          recordBlackHoleAbsorption(photon.remoteIp, elapsedSec, Math.max(1, photon.weight));
+          recordBlackHoleAbsorption(
+            photon.remoteIp,
+            elapsedSec,
+            Math.max(1, photon.weight),
+            hostId,
+          );
         }
+      } else if (isInterGalactic) {
+        // High sweeping inter-galactic bridge arc (+65..95 Y lift)
+        _mid.addVectors(_p0, _p2).multiplyScalar(0.5);
+        const sideSign = isOutbound ? 1 : -1;
+        const sideBend = sideSign * (18 + Math.abs(jitter) * 24);
+        _ctrl
+          .copy(_mid)
+          .addScaledVector(_perp, sideBend)
+          .addScaledVector(_upAxis, 65 + hash2 * 30);
       } else {
         _mid.addVectors(_p0, _p2).multiplyScalar(0.5);
         const arcLift = dist * (0.16 + Math.abs(jitter) * 0.14);
@@ -529,8 +575,12 @@ export function PacketPhotonPool(): JSX.Element {
       let scaleMult = densityScale;
       if (selectedNode !== null && selectedNode.kind !== 'core') {
         const connected =
-          (selectedPid !== null && photon.pid === selectedPid) ||
-          (selectedRemoteIp !== null && photon.remoteIp === selectedRemoteIp);
+          (selectedPid !== null &&
+            hostId === selectedHostId &&
+            photon.pid === selectedPid) ||
+          (selectedRemoteIp !== null &&
+            ((hostId === selectedHostId && photon.remoteIp === selectedRemoteIp) ||
+              (isInterGalactic && peerHostId === selectedHostId)));
         if (connected) {
           brightnessMult = Math.max(densityBrightness * 1.35, 1.15);
           scaleMult = Math.max(densityScale * 1.25, 1.1);
@@ -550,7 +600,11 @@ export function PacketPhotonPool(): JSX.Element {
         0.58 +
         Math.min(Math.log10(1 + photon.bytes) * 0.08, 0.35) +
         Math.min(Math.log2(Math.max(1, photon.weight)) * 0.1, 0.4);
-      const finalScale = Math.min(sizeWeight * scaleMult * (isAbsorbed ? 1.08 : 1.0), 1.48);
+      const roleScale = isAbsorbed ? 1.08 : isInterGalactic ? 1.35 : 1.0;
+      const finalScale = Math.min(
+        sizeWeight * scaleMult * roleScale,
+        isInterGalactic ? 2.0 : 1.48,
+      );
 
       const trailSpan = isAbsorbed ? 0.26 + hash2 * 0.14 : 0.2 + hash2 * 0.14;
       const seed = hash1;

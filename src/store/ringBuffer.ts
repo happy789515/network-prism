@@ -1,14 +1,26 @@
-import type {
-  PacketTickBatch,
-  PhotonSpawnDto,
-  ProcessNodeDto,
-  ProtocolKind,
-  RemoteStarDto,
-  TickSummaryDto,
+import {
+  LOCAL_HOST_ID,
+  type HostInfoDto,
+  type PacketTickBatch,
+  type PhotonSpawnDto,
+  type ProcessNodeDto,
+  type ProtocolKind,
+  type RemoteStarDto,
+  type TickSummaryDto,
 } from '../types/network';
 import { clearLinkActivity } from '../scene/prismPalette';
 
+export function satKey(hostId: string, pid: number): string {
+  return `${hostId}:${pid}`;
+}
+
+export function starKey(hostId: string, ip: string): string {
+  return `${hostId}:${ip}`;
+}
+
 export interface PendingPhotonEntry extends PhotonSpawnDto {
+  hostId: string;
+  galaxyOrigin: [number, number, number];
   ageOffsetSec?: number;
   spawnSimTimeSec?: number;
 }
@@ -16,9 +28,12 @@ export interface PendingPhotonEntry extends PhotonSpawnDto {
 export interface SelectedNodeRef {
   kind: 'core' | 'process' | 'remote';
   id: string;
+  hostId?: string;
 }
 
 export interface SatelliteRuntime extends ProcessNodeDto {
+  hostId: string;
+  galaxyOrigin: [number, number, number];
   orbitRadius: number;
   orbitAngle: number;
   orbitSpeed: number;
@@ -27,6 +42,8 @@ export interface SatelliteRuntime extends ProcessNodeDto {
 }
 
 export interface RemoteStarRuntime extends RemoteStarDto {
+  hostId: string;
+  galaxyOrigin: [number, number, number];
   x: number;
   y: number;
   z: number;
@@ -34,6 +51,8 @@ export interface RemoteStarRuntime extends RemoteStarDto {
 }
 
 export interface BlackHoleRuntime {
+  hostId: string;
+  galaxyOrigin: [number, number, number];
   ip: string;
   hostname: string | null;
   subnetGroup: string;
@@ -62,8 +81,11 @@ const GOLDEN_RATIO_CONJUGATE = 0.6180339887498949;
 const PLASTIC_CONSTANT_INV = 0.7548776662466927;
 const GALAXY_MIN_RADIUS = 38;
 const GALAXY_MAX_RADIUS = 115;
+const DEFAULT_ORIGIN: [number, number, number] = [0, 0, 0];
 
 export interface PlanetCollisionEvent {
+  hostId: string;
+  galaxyOrigin: [number, number, number];
   pid: number;
   processName: string;
   startSec: number | null;
@@ -79,13 +101,18 @@ export interface PlanetCollisionEvent {
 
 export interface PrismSceneBuffer {
   pendingPhotons: PendingPhotonEntry[];
-  satellites: Map<number, SatelliteRuntime>;
+  satellites: Map<string, SatelliteRuntime>;
   remoteStars: Map<string, RemoteStarRuntime>;
   blackHoles: Map<string, BlackHoleRuntime>;
   hostnames: Map<string, string>;
   latestSummary: TickSummaryDto;
-  activeCollisions: Map<number, PlanetCollisionEvent>;
-  destroyedPids: Map<number, number>;
+  activeCollisions: Map<string, PlanetCollisionEvent>;
+  destroyedPids: Map<string, number>;
+  galaxyOrigins: Map<string, [number, number, number]>;
+  hostSummaries: Map<string, TickSummaryDto>;
+  hostIpToHostId: Map<string, string>;
+  activeHostId: string;
+  viewMode: 'galaxy' | 'universe';
   cameraShakeUntilSec: number;
   cameraShakeIntensity: number;
   cosmosTimeSec: number;
@@ -113,6 +140,11 @@ export const sceneBuffer: PrismSceneBuffer = {
   },
   activeCollisions: new Map(),
   destroyedPids: new Map(),
+  galaxyOrigins: new Map([[LOCAL_HOST_ID, [0, 0, 0]]]),
+  hostSummaries: new Map(),
+  hostIpToHostId: new Map(),
+  activeHostId: LOCAL_HOST_ID,
+  viewMode: 'galaxy',
   cameraShakeUntilSec: 0,
   cameraShakeIntensity: 0,
   cosmosTimeSec: 0,
@@ -124,34 +156,154 @@ export const sceneBuffer: PrismSceneBuffer = {
   temporalPulseSec: -999,
 };
 
+function getGalaxyOrigin(hostId: string): [number, number, number] {
+  return sceneBuffer.galaxyOrigins.get(hostId) ?? DEFAULT_ORIGIN;
+}
+
+function originsEqual(
+  a: [number, number, number] | undefined,
+  b: [number, number, number],
+): boolean {
+  return Boolean(a && a[0] === b[0] && a[1] === b[1] && a[2] === b[2]);
+}
+
+export function syncHostsToSceneBuffer(hosts: HostInfoDto[]): void {
+  const validHostIds = new Set<string>();
+  sceneBuffer.hostIpToHostId.clear();
+
+  if (hosts.length === 0) {
+    sceneBuffer.galaxyOrigins.set(LOCAL_HOST_ID, [0, 0, 0]);
+    validHostIds.add(LOCAL_HOST_ID);
+  }
+
+  for (let i = 0; i < hosts.length; i += 1) {
+    const host = hosts[i];
+    validHostIds.add(host.hostId);
+    const nextOrigin: [number, number, number] = [
+      host.galaxyOrigin[0],
+      host.galaxyOrigin[1],
+      host.galaxyOrigin[2],
+    ];
+    const prevOrigin = sceneBuffer.galaxyOrigins.get(host.hostId);
+    sceneBuffer.galaxyOrigins.set(host.hostId, nextOrigin);
+
+    for (let j = 0; j < host.hostIps.length; j += 1) {
+      sceneBuffer.hostIpToHostId.set(host.hostIps[j], host.hostId);
+    }
+
+    if (!originsEqual(prevOrigin, nextOrigin)) {
+      for (const sat of sceneBuffer.satellites.values()) {
+        if (sat.hostId === host.hostId) {
+          sat.galaxyOrigin = nextOrigin;
+        }
+      }
+      for (const star of sceneBuffer.remoteStars.values()) {
+        if (star.hostId === host.hostId) {
+          star.galaxyOrigin = nextOrigin;
+          const [x, y, z] = computeStarPosition(star.ip, star.subnetGroup, nextOrigin);
+          star.x = x;
+          star.y = y;
+          star.z = z;
+        }
+      }
+      for (const bh of sceneBuffer.blackHoles.values()) {
+        if (bh.hostId === host.hostId) {
+          bh.galaxyOrigin = nextOrigin;
+          const [x, y, z] = computeStarPosition(bh.ip, bh.subnetGroup, nextOrigin);
+          bh.x = x;
+          bh.y = y;
+          bh.z = z;
+        }
+      }
+      for (const ev of sceneBuffer.activeCollisions.values()) {
+        if (ev.hostId === host.hostId) {
+          ev.galaxyOrigin = nextOrigin;
+        }
+      }
+    }
+  }
+
+  for (const hostId of sceneBuffer.galaxyOrigins.keys()) {
+    if (!validHostIds.has(hostId)) {
+      sceneBuffer.galaxyOrigins.delete(hostId);
+      sceneBuffer.hostSummaries.delete(hostId);
+      nextSatelliteSlotByHost.delete(hostId);
+    }
+  }
+  for (const [key, sat] of sceneBuffer.satellites) {
+    if (!validHostIds.has(sat.hostId)) {
+      sceneBuffer.satellites.delete(key);
+    }
+  }
+  for (const [key, star] of sceneBuffer.remoteStars) {
+    if (!validHostIds.has(star.hostId)) {
+      sceneBuffer.remoteStars.delete(key);
+    }
+  }
+  for (const [key, bh] of sceneBuffer.blackHoles) {
+    if (!validHostIds.has(bh.hostId)) {
+      sceneBuffer.blackHoles.delete(key);
+    }
+  }
+  for (const [key, ev] of sceneBuffer.activeCollisions) {
+    if (!validHostIds.has(ev.hostId)) {
+      sceneBuffer.activeCollisions.delete(key);
+    }
+  }
+  for (const key of sceneBuffer.destroyedPids.keys()) {
+    const sep = key.indexOf(':');
+    const hostId = sep >= 0 ? key.slice(0, sep) : LOCAL_HOST_ID;
+    if (!validHostIds.has(hostId)) {
+      sceneBuffer.destroyedPids.delete(key);
+    }
+  }
+  for (const key of satelliteOrbitCache.keys()) {
+    const sep = key.indexOf(':');
+    const hostId = sep >= 0 ? key.slice(0, sep) : LOCAL_HOST_ID;
+    if (!validHostIds.has(hostId)) {
+      satelliteOrbitCache.delete(key);
+    }
+  }
+  if (sceneBuffer.pendingPhotons.some((p) => !validHostIds.has(p.hostId))) {
+    sceneBuffer.pendingPhotons = sceneBuffer.pendingPhotons.filter((p) =>
+      validHostIds.has(p.hostId),
+    );
+  }
+}
+
 let nextCollisionSeq = 1;
 
 export function triggerPlanetCollision(
   pid: number,
   processName: string,
   onImpact?: () => void,
+  hostId = LOCAL_HOST_ID,
 ): void {
-  const existing = sceneBuffer.activeCollisions.get(pid);
+  const key = satKey(hostId, pid);
+  const existing = sceneBuffer.activeCollisions.get(key);
   if (existing && !existing.impacted) {
     return;
   }
 
   const seq = nextCollisionSeq;
   nextCollisionSeq += 1;
-  const seed = hashFnv1a(`${pid}:${seq}`, 0x517cc1b7);
-  const sat = sceneBuffer.satellites.get(pid);
+  const seed = hashFnv1a(`${key}:${seq}`, 0x517cc1b7);
+  const sat = sceneBuffer.satellites.get(key);
+  const origin = sat?.galaxyOrigin ?? getGalaxyOrigin(hostId);
 
   const approachAngle = ((seed & 0xffff) / 0xffff) * Math.PI * 2;
   const approachElev = 0.28 + (((seed >>> 16) & 0xff) / 255) * 0.42;
 
-  sceneBuffer.activeCollisions.set(pid, {
+  sceneBuffer.activeCollisions.set(key, {
+    hostId,
+    galaxyOrigin: origin,
     pid,
     processName,
     startSec: null,
     impacted: false,
-    impactX: sat ? Math.cos(sat.orbitAngle) * sat.orbitRadius : 10,
-    impactY: 0,
-    impactZ: sat ? Math.sin(sat.orbitAngle) * sat.orbitRadius : 0,
+    impactX: (sat ? Math.cos(sat.orbitAngle) * sat.orbitRadius : 10) + origin[0],
+    impactY: origin[1],
+    impactZ: (sat ? Math.sin(sat.orbitAngle) * sat.orbitRadius : 0) + origin[2],
     approachAngle,
     approachElev,
     seed,
@@ -159,23 +311,41 @@ export function triggerPlanetCollision(
   });
 }
 
-export function markProcessDestroyed(pid: number, ttlMs = DESTROYED_PID_TTL_MS): void {
-  sceneBuffer.destroyedPids.set(pid, Date.now() + ttlMs);
+export function markProcessDestroyed(
+  pid: number,
+  ttlMs = DESTROYED_PID_TTL_MS,
+  hostId = LOCAL_HOST_ID,
+): void {
+  sceneBuffer.destroyedPids.set(satKey(hostId, pid), Date.now() + ttlMs);
 }
 
-export function unmarkProcessDestroyed(pid: number): void {
-  sceneBuffer.destroyedPids.delete(pid);
+export function unmarkProcessDestroyed(pid: number, hostId = LOCAL_HOST_ID): void {
+  sceneBuffer.destroyedPids.delete(satKey(hostId, pid));
 }
 
-export function clearDestroyedProcesses(): void {
-  sceneBuffer.destroyedPids.clear();
+export function clearDestroyedProcesses(hostId?: string): void {
+  if (!hostId) {
+    sceneBuffer.destroyedPids.clear();
+    return;
+  }
+  const prefix = `${hostId}:`;
+  for (const key of sceneBuffer.destroyedPids.keys()) {
+    if (key.startsWith(prefix)) {
+      sceneBuffer.destroyedPids.delete(key);
+    }
+  }
 }
 
-export function isProcessDestroyed(pid: number, nowMs = Date.now()): boolean {
-  const expiresAt = sceneBuffer.destroyedPids.get(pid);
+export function isProcessDestroyed(
+  pid: number,
+  nowMs = Date.now(),
+  hostId = LOCAL_HOST_ID,
+): boolean {
+  const key = satKey(hostId, pid);
+  const expiresAt = sceneBuffer.destroyedPids.get(key);
   if (expiresAt === undefined) return false;
   if (expiresAt <= nowMs) {
-    sceneBuffer.destroyedPids.delete(pid);
+    sceneBuffer.destroyedPids.delete(key);
     return false;
   }
   return true;
@@ -198,9 +368,12 @@ export function spawnBlackHole(
     blockedAtMs?: number;
     simulated?: boolean;
   },
+  hostId = LOCAL_HOST_ID,
 ): BlackHoleRuntime {
-  const existingStar = sceneBuffer.remoteStars.get(ip);
-  const existingBh = sceneBuffer.blackHoles.get(ip);
+  const key = starKey(hostId, ip);
+  const origin = getGalaxyOrigin(hostId);
+  const existingStar = sceneBuffer.remoteStars.get(key);
+  const existingBh = sceneBuffer.blackHoles.get(key);
   const subnetGroup =
     meta?.subnetGroup ??
     existingStar?.subnetGroup ??
@@ -232,10 +405,12 @@ export function spawnBlackHole(
     y = existingBh.y;
     z = existingBh.z;
   } else {
-    [x, y, z] = computeStarPosition(ip, subnetGroup);
+    [x, y, z] = computeStarPosition(ip, subnetGroup, origin);
   }
 
   const bh: BlackHoleRuntime = {
+    hostId,
+    galaxyOrigin: origin,
     ip,
     hostname,
     subnetGroup,
@@ -249,18 +424,18 @@ export function spawnBlackHole(
     absorbedPackets: 0,
     lastAbsorbSec: -999,
     simulated,
-    seed: existingBh?.seed ?? hashFnv1a(`${ip}:${blockedAtMs}`, 0x9e3779b9),
+    seed: existingBh?.seed ?? hashFnv1a(`${key}:${blockedAtMs}`, 0x9e3779b9),
   };
 
-  sceneBuffer.blackHoles.set(ip, bh);
-  sceneBuffer.remoteStars.delete(ip);
+  sceneBuffer.blackHoles.set(key, bh);
+  sceneBuffer.remoteStars.delete(key);
   sceneBuffer.cameraShakeIntensity = Math.max(sceneBuffer.cameraShakeIntensity, 0.55);
 
   return bh;
 }
 
-export function dissolveBlackHole(ip: string): void {
-  const bh = sceneBuffer.blackHoles.get(ip);
+export function dissolveBlackHole(ip: string, hostId = LOCAL_HOST_ID): void {
+  const bh = sceneBuffer.blackHoles.get(starKey(hostId, ip));
   if (bh && bh.dissolvingAtSec === null) {
     bh.dissolvingAtSec = -1;
   }
@@ -270,27 +445,34 @@ export function recordBlackHoleAbsorption(
   ip: string,
   elapsedSec: number,
   count = 1,
+  hostId = LOCAL_HOST_ID,
 ): void {
-  const bh = sceneBuffer.blackHoles.get(ip);
+  const bh = sceneBuffer.blackHoles.get(starKey(hostId, ip));
   if (bh && bh.dissolvingAtSec === null) {
     bh.absorbedPackets += Math.max(1, count);
     bh.lastAbsorbSec = elapsedSec;
   }
 }
 
-export function clearAllBlackHoles(instant = false): void {
+export function clearAllBlackHoles(instant = false, hostId?: string): void {
   if (instant) {
-    sceneBuffer.blackHoles.clear();
+    if (!hostId) {
+      sceneBuffer.blackHoles.clear();
+      return;
+    }
+    for (const [key, bh] of sceneBuffer.blackHoles) {
+      if (bh.hostId === hostId) {
+        sceneBuffer.blackHoles.delete(key);
+      }
+    }
     return;
   }
   for (const bh of sceneBuffer.blackHoles.values()) {
-    if (bh.dissolvingAtSec === null) {
+    if ((!hostId || bh.hostId === hostId) && bh.dissolvingAtSec === null) {
       bh.dissolvingAtSec = -1;
     }
   }
 }
-
-let nextSatelliteSlot = 0;
 
 interface SatelliteOrbitParams {
   orbitRadius: number;
@@ -299,11 +481,22 @@ interface SatelliteOrbitParams {
   inclination: number;
 }
 
-const satelliteOrbitCache = new Map<number, SatelliteOrbitParams>();
+const satelliteOrbitCache = new Map<string, SatelliteOrbitParams>();
+const nextSatelliteSlotByHost = new Map<string, number>();
 
-export function clearSatelliteOrbitCache(): void {
-  satelliteOrbitCache.clear();
-  nextSatelliteSlot = 0;
+export function clearSatelliteOrbitCache(hostId?: string): void {
+  if (!hostId) {
+    satelliteOrbitCache.clear();
+    nextSatelliteSlotByHost.clear();
+    return;
+  }
+  const prefix = `${hostId}:`;
+  for (const key of satelliteOrbitCache.keys()) {
+    if (key.startsWith(prefix)) {
+      satelliteOrbitCache.delete(key);
+    }
+  }
+  nextSatelliteSlotByHost.delete(hostId);
 }
 
 function hashFnv1a(input: string, seed = 0x811c9dc5): number {
@@ -317,9 +510,14 @@ function hashFnv1a(input: string, seed = 0x811c9dc5): number {
 
 /**
  * Computes deterministic 3D spiral-galaxy coordinates (r = 38..115) for a remote star,
- * clustering stars that share the same /16 subnetGroup along one of 4 spiral arms.
+ * clustering stars that share the same /16 subnetGroup along one of 4 spiral arms,
+ * offset by the host galaxy's `origin`.
  */
-export function computeStarPosition(ip: string, subnetGroup: string): [number, number, number] {
+export function computeStarPosition(
+  ip: string,
+  subnetGroup: string,
+  origin: [number, number, number] = [0, 0, 0],
+): [number, number, number] {
   const subnetHash = hashFnv1a(subnetGroup, 0x811c9dc5);
   const ipHashA = hashFnv1a(ip, 0x9e3779b9);
   const ipHashB = hashFnv1a(`${subnetGroup}:${ip}`, 0x85ebca6b);
@@ -345,14 +543,20 @@ export function computeStarPosition(ip: string, subnetGroup: string): [number, n
   const x = Math.cos(theta) * r;
   const z = Math.sin(theta) * r;
 
-  return [x, y, z];
+  return [x + origin[0], y + origin[1], z + origin[2]];
 }
 
-function createSatelliteRuntime(proc: ProcessNodeDto, nowMs: number): SatelliteRuntime {
-  let orbit = satelliteOrbitCache.get(proc.pid);
+function createSatelliteRuntime(
+  proc: ProcessNodeDto,
+  nowMs: number,
+  hostId: string,
+  origin: [number, number, number],
+): SatelliteRuntime {
+  const key = satKey(hostId, proc.pid);
+  let orbit = satelliteOrbitCache.get(key);
   if (!orbit) {
-    const slot = nextSatelliteSlot;
-    nextSatelliteSlot += 1;
+    const slot = nextSatelliteSlotByHost.get(hostId) ?? 0;
+    nextSatelliteSlotByHost.set(hostId, slot + 1);
 
     const radialUnit = (slot * GOLDEN_RATIO_CONJUGATE) % 1;
     orbit = {
@@ -361,11 +565,13 @@ function createSatelliteRuntime(proc: ProcessNodeDto, nowMs: number): SatelliteR
       orbitSpeed: 0.14 + (1 - radialUnit) * 0.18,
       inclination: (((slot * PLASTIC_CONSTANT_INV) % 1) - 0.5) * 0.32,
     };
-    satelliteOrbitCache.set(proc.pid, orbit);
+    satelliteOrbitCache.set(key, orbit);
   }
 
   return {
     ...proc,
+    hostId,
+    galaxyOrigin: origin,
     orbitRadius: orbit.orbitRadius,
     orbitAngle: orbit.orbitAngle,
     orbitSpeed: orbit.orbitSpeed,
@@ -375,8 +581,9 @@ function createSatelliteRuntime(proc: ProcessNodeDto, nowMs: number): SatelliteR
 }
 
 /**
- * Replaces satellites, remoteStars, summary, cosmos clock, and pre-warmed photons
- * for a DVR snapshot or live return without touching live blackHoles.
+ * Replaces local (`hostId === LOCAL_HOST_ID`) satellites, remoteStars, summary, cosmos clock,
+ * and local pre-warmed photons for a DVR snapshot or live return without touching live blackHoles
+ * or any remote galaxy entries.
  */
 export function applyReplaySnapshot(params: {
   targetMs: number;
@@ -387,30 +594,45 @@ export function applyReplaySnapshot(params: {
   prewarmPhotons: PendingPhotonEntry[];
 }): void {
   const { targetMs, targetSimTimeSec, summary, processes, remoteStars, prewarmPhotons } = params;
+  const localOrigin = getGalaxyOrigin(LOCAL_HOST_ID);
 
-  sceneBuffer.satellites.clear();
+  for (const [key, sat] of sceneBuffer.satellites) {
+    if (sat.hostId === LOCAL_HOST_ID) {
+      sceneBuffer.satellites.delete(key);
+    }
+  }
   for (let i = 0; i < processes.length; i += 1) {
     const proc = processes[i];
-    sceneBuffer.satellites.set(proc.pid, createSatelliteRuntime(proc, targetMs));
+    sceneBuffer.satellites.set(
+      satKey(LOCAL_HOST_ID, proc.pid),
+      createSatelliteRuntime(proc, targetMs, LOCAL_HOST_ID, localOrigin),
+    );
   }
 
-  sceneBuffer.remoteStars.clear();
+  for (const [key, star] of sceneBuffer.remoteStars) {
+    if (star.hostId === LOCAL_HOST_ID) {
+      sceneBuffer.remoteStars.delete(key);
+    }
+  }
   for (let i = 0; i < remoteStars.length; i += 1) {
     const star = remoteStars[i];
     const resolvedHostname = star.hostname ?? sceneBuffer.hostnames.get(star.ip) ?? null;
     if (resolvedHostname) {
       sceneBuffer.hostnames.set(star.ip, resolvedHostname);
     }
-    const activeBh = sceneBuffer.blackHoles.get(star.ip);
+    const rKey = starKey(LOCAL_HOST_ID, star.ip);
+    const activeBh = sceneBuffer.blackHoles.get(rKey);
     if (activeBh && activeBh.dissolvingAtSec === null && !sceneBuffer.replayMode) {
       if (resolvedHostname) {
         activeBh.hostname = resolvedHostname;
       }
       continue;
     }
-    const [x, y, z] = computeStarPosition(star.ip, star.subnetGroup);
-    sceneBuffer.remoteStars.set(star.ip, {
+    const [x, y, z] = computeStarPosition(star.ip, star.subnetGroup, localOrigin);
+    sceneBuffer.remoteStars.set(rKey, {
       ...star,
+      hostId: LOCAL_HOST_ID,
+      galaxyOrigin: localOrigin,
       hostname: resolvedHostname,
       x,
       y,
@@ -419,17 +641,32 @@ export function applyReplaySnapshot(params: {
     });
   }
 
-  sceneBuffer.latestSummary = summary;
+  sceneBuffer.hostSummaries.set(LOCAL_HOST_ID, summary);
+  if (sceneBuffer.activeHostId === LOCAL_HOST_ID) {
+    sceneBuffer.latestSummary = summary;
+  }
   sceneBuffer.cosmosTimeSec = targetSimTimeSec;
-  clearLinkActivity();
-  sceneBuffer.pendingPhotons = prewarmPhotons
-    .slice(0, MAX_PHOTON_QUEUE)
-    .map((p) => ({ ...p }));
+  clearLinkActivity(LOCAL_HOST_ID);
+
+  const preservedRemotePhotons = sceneBuffer.pendingPhotons.filter(
+    (p) => p.hostId !== LOCAL_HOST_ID,
+  );
+  const localPrewarm = prewarmPhotons.slice(0, MAX_PHOTON_QUEUE).map((p) => ({
+    ...p,
+    hostId: LOCAL_HOST_ID,
+    galaxyOrigin: localOrigin,
+  }));
+  const combined = preservedRemotePhotons.concat(localPrewarm);
+  if (combined.length > MAX_PHOTON_QUEUE) {
+    combined.splice(0, combined.length - MAX_PHOTON_QUEUE);
+  }
+  sceneBuffer.pendingPhotons = combined;
   sceneBuffer.photonPoolResetSeq += 1;
 }
 
 /**
- * Ingests a single historical DVR frame during replay playback without touching blackHoles.
+ * Ingests a single historical local DVR frame during replay playback without touching blackHoles
+ * or remote galaxies.
  */
 export function ingestReplayFrame(params: {
   targetMs: number;
@@ -440,15 +677,20 @@ export function ingestReplayFrame(params: {
   keyRemoteStars: RemoteStarDto[] | null;
 }): void {
   const { targetMs, targetSimTimeSec, summary, photons, keyProcesses, keyRemoteStars } = params;
+  const localOrigin = getGalaxyOrigin(LOCAL_HOST_ID);
 
-  sceneBuffer.latestSummary = summary;
+  sceneBuffer.hostSummaries.set(LOCAL_HOST_ID, summary);
+  if (sceneBuffer.activeHostId === LOCAL_HOST_ID) {
+    sceneBuffer.latestSummary = summary;
+  }
 
   if (keyProcesses !== null) {
-    const activePids = new Set<number>();
+    const activeKeys = new Set<string>();
     for (let i = 0; i < keyProcesses.length; i += 1) {
       const proc = keyProcesses[i];
-      activePids.add(proc.pid);
-      const existing = sceneBuffer.satellites.get(proc.pid);
+      const key = satKey(LOCAL_HOST_ID, proc.pid);
+      activeKeys.add(key);
+      const existing = sceneBuffer.satellites.get(key);
       if (existing) {
         existing.name = proc.name;
         existing.bytesInPerSec = proc.bytesInPerSec;
@@ -456,27 +698,32 @@ export function ingestReplayFrame(params: {
         existing.totalBytes = proc.totalBytes;
         existing.activeConnections = proc.activeConnections;
         existing.lastSeenMs = targetMs;
+        existing.galaxyOrigin = localOrigin;
       } else {
-        sceneBuffer.satellites.set(proc.pid, createSatelliteRuntime(proc, targetMs));
+        sceneBuffer.satellites.set(
+          key,
+          createSatelliteRuntime(proc, targetMs, LOCAL_HOST_ID, localOrigin),
+        );
       }
     }
-    for (const pid of sceneBuffer.satellites.keys()) {
-      if (!activePids.has(pid)) {
-        sceneBuffer.satellites.delete(pid);
+    for (const [key, sat] of sceneBuffer.satellites) {
+      if (sat.hostId === LOCAL_HOST_ID && !activeKeys.has(key)) {
+        sceneBuffer.satellites.delete(key);
       }
     }
   }
 
   if (keyRemoteStars !== null) {
-    const activeIps = new Set<string>();
+    const activeKeys = new Set<string>();
     for (let i = 0; i < keyRemoteStars.length; i += 1) {
       const star = keyRemoteStars[i];
-      activeIps.add(star.ip);
+      const key = starKey(LOCAL_HOST_ID, star.ip);
+      activeKeys.add(key);
       const resolvedHostname = star.hostname ?? sceneBuffer.hostnames.get(star.ip) ?? null;
       if (resolvedHostname) {
         sceneBuffer.hostnames.set(star.ip, resolvedHostname);
       }
-      const existing = sceneBuffer.remoteStars.get(star.ip);
+      const existing = sceneBuffer.remoteStars.get(key);
       if (existing) {
         existing.hostname = resolvedHostname;
         existing.subnetGroup = star.subnetGroup;
@@ -485,10 +732,13 @@ export function ingestReplayFrame(params: {
         existing.totalBytes = star.totalBytes;
         existing.packetCount = star.packetCount;
         existing.lastSeenMs = targetMs;
+        existing.galaxyOrigin = localOrigin;
       } else {
-        const [x, y, z] = computeStarPosition(star.ip, star.subnetGroup);
-        sceneBuffer.remoteStars.set(star.ip, {
+        const [x, y, z] = computeStarPosition(star.ip, star.subnetGroup, localOrigin);
+        sceneBuffer.remoteStars.set(key, {
           ...star,
+          hostId: LOCAL_HOST_ID,
+          galaxyOrigin: localOrigin,
           hostname: resolvedHostname,
           x,
           y,
@@ -497,9 +747,9 @@ export function ingestReplayFrame(params: {
         });
       }
     }
-    for (const ip of sceneBuffer.remoteStars.keys()) {
-      if (!activeIps.has(ip)) {
-        sceneBuffer.remoteStars.delete(ip);
+    for (const [key, star] of sceneBuffer.remoteStars) {
+      if (star.hostId === LOCAL_HOST_ID && !activeKeys.has(key)) {
+        sceneBuffer.remoteStars.delete(key);
       }
     }
   }
@@ -508,6 +758,8 @@ export function ingestReplayFrame(params: {
   for (let i = 0; i < photons.length; i += 1) {
     queue.push({
       ...photons[i],
+      hostId: LOCAL_HOST_ID,
+      galaxyOrigin: localOrigin,
       spawnSimTimeSec: targetSimTimeSec,
     });
   }
@@ -518,26 +770,34 @@ export function ingestReplayFrame(params: {
 
 /**
  * Ingests a 20-33ms PacketTickBatch into the mutable zero-GC scene buffer without
- * triggering React state updates.
+ * triggering React state updates, namespaced by `batch.hostId ?? LOCAL_HOST_ID`.
  */
 export function ingestTickBatch(batch: PacketTickBatch): void {
+  const hostId = batch.hostId ?? LOCAL_HOST_ID;
+  const origin = getGalaxyOrigin(hostId);
   const nowMs = batch.summary.timestampMs > 0 ? batch.summary.timestampMs : Date.now();
-  sceneBuffer.latestSummary = batch.summary;
 
-  for (const [pid, expiresAt] of sceneBuffer.destroyedPids) {
-    if (expiresAt <= nowMs) {
-      sceneBuffer.destroyedPids.delete(pid);
+  sceneBuffer.hostSummaries.set(hostId, batch.summary);
+  if (hostId === sceneBuffer.activeHostId || sceneBuffer.latestSummary.timestampMs === 0) {
+    sceneBuffer.latestSummary = batch.summary;
+  }
+
+  const wallNow = Date.now();
+  for (const [key, expiresAt] of sceneBuffer.destroyedPids) {
+    if (expiresAt <= wallNow) {
+      sceneBuffer.destroyedPids.delete(key);
     }
   }
 
   for (let i = 0; i < batch.resolvedHosts.length; i += 1) {
     const patch = batch.resolvedHosts[i];
     sceneBuffer.hostnames.set(patch.ip, patch.hostname);
-    const existingStar = sceneBuffer.remoteStars.get(patch.ip);
+    const rKey = starKey(hostId, patch.ip);
+    const existingStar = sceneBuffer.remoteStars.get(rKey);
     if (existingStar) {
       existingStar.hostname = patch.hostname;
     }
-    const existingBh = sceneBuffer.blackHoles.get(patch.ip);
+    const existingBh = sceneBuffer.blackHoles.get(rKey);
     if (existingBh) {
       existingBh.hostname = patch.hostname;
     }
@@ -545,10 +805,11 @@ export function ingestTickBatch(batch: PacketTickBatch): void {
 
   for (let i = 0; i < batch.processes.length; i += 1) {
     const proc = batch.processes[i];
-    if (sceneBuffer.destroyedPids.has(proc.pid)) {
+    const sKey = satKey(hostId, proc.pid);
+    if (sceneBuffer.destroyedPids.has(sKey)) {
       continue;
     }
-    const existing = sceneBuffer.satellites.get(proc.pid);
+    const existing = sceneBuffer.satellites.get(sKey);
     if (existing) {
       existing.name = proc.name;
       existing.bytesInPerSec = proc.bytesInPerSec;
@@ -556,8 +817,9 @@ export function ingestTickBatch(batch: PacketTickBatch): void {
       existing.totalBytes = proc.totalBytes;
       existing.activeConnections = proc.activeConnections;
       existing.lastSeenMs = nowMs;
+      existing.galaxyOrigin = origin;
     } else {
-      sceneBuffer.satellites.set(proc.pid, createSatelliteRuntime(proc, nowMs));
+      sceneBuffer.satellites.set(sKey, createSatelliteRuntime(proc, nowMs, hostId, origin));
     }
   }
 
@@ -568,7 +830,8 @@ export function ingestTickBatch(batch: PacketTickBatch): void {
       sceneBuffer.hostnames.set(star.ip, resolvedHostname);
     }
 
-    const activeBh = sceneBuffer.blackHoles.get(star.ip);
+    const rKey = starKey(hostId, star.ip);
+    const activeBh = sceneBuffer.blackHoles.get(rKey);
     if (activeBh && activeBh.dissolvingAtSec === null) {
       if (resolvedHostname) {
         activeBh.hostname = resolvedHostname;
@@ -576,7 +839,7 @@ export function ingestTickBatch(batch: PacketTickBatch): void {
       continue;
     }
 
-    const existing = sceneBuffer.remoteStars.get(star.ip);
+    const existing = sceneBuffer.remoteStars.get(rKey);
     if (existing) {
       existing.hostname = resolvedHostname;
       existing.subnetGroup = star.subnetGroup;
@@ -585,10 +848,13 @@ export function ingestTickBatch(batch: PacketTickBatch): void {
       existing.totalBytes = star.totalBytes;
       existing.packetCount = star.packetCount;
       existing.lastSeenMs = nowMs;
+      existing.galaxyOrigin = origin;
     } else {
-      const [x, y, z] = computeStarPosition(star.ip, star.subnetGroup);
-      sceneBuffer.remoteStars.set(star.ip, {
+      const [x, y, z] = computeStarPosition(star.ip, star.subnetGroup, origin);
+      sceneBuffer.remoteStars.set(rKey, {
         ...star,
+        hostId,
+        galaxyOrigin: origin,
         hostname: resolvedHostname,
         x,
         y,
@@ -601,24 +867,28 @@ export function ingestTickBatch(batch: PacketTickBatch): void {
   const queue = sceneBuffer.pendingPhotons;
   for (let i = 0; i < batch.photons.length; i += 1) {
     const photon = batch.photons[i];
-    if (sceneBuffer.destroyedPids.has(photon.pid)) {
+    if (sceneBuffer.destroyedPids.has(satKey(hostId, photon.pid))) {
       continue;
     }
-    queue.push(photon);
+    queue.push({
+      ...photon,
+      hostId,
+      galaxyOrigin: origin,
+    });
   }
   if (queue.length > MAX_PHOTON_QUEUE) {
     queue.splice(0, queue.length - MAX_PHOTON_QUEUE);
   }
 
   const staleCutoff = nowMs - STALE_NODE_TTL_MS;
-  for (const [pid, sat] of sceneBuffer.satellites) {
-    if (sat.lastSeenMs < staleCutoff) {
-      sceneBuffer.satellites.delete(pid);
+  for (const [key, sat] of sceneBuffer.satellites) {
+    if (sat.hostId === hostId && sat.lastSeenMs < staleCutoff) {
+      sceneBuffer.satellites.delete(key);
     }
   }
-  for (const [ip, star] of sceneBuffer.remoteStars) {
-    if (star.lastSeenMs < staleCutoff) {
-      sceneBuffer.remoteStars.delete(ip);
+  for (const [key, star] of sceneBuffer.remoteStars) {
+    if (star.hostId === hostId && star.lastSeenMs < staleCutoff) {
+      sceneBuffer.remoteStars.delete(key);
     }
   }
 }

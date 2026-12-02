@@ -2,9 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFrame } from '@react-three/fiber';
 import { Html } from '@react-three/drei';
 import * as THREE from 'three';
+import { LOCAL_HOST_ID } from '../types/network';
 import {
   BLACK_HOLE_DISSOLVE_DURATION_SEC,
   sceneBuffer,
+  starKey,
 } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
 
@@ -233,7 +235,7 @@ const _euler = new THREE.Euler();
 const _quat = new THREE.Quaternion();
 const _matrix = new THREE.Matrix4();
 const _color = new THREE.Color();
-const _completedIps: string[] = [];
+const _completedKeys: string[] = [];
 
 function createInstancedQuadGeometry(
   maxInstances: number,
@@ -296,6 +298,8 @@ function createInstancedQuadGeometry(
 }
 
 interface HoveredBlackHoleInfo {
+  key: string;
+  hostId: string;
   ip: string;
   hostname: string | null;
   absorbedPackets: number;
@@ -306,10 +310,8 @@ interface HoveredBlackHoleInfo {
 }
 
 /**
- * Pool-based Interstellar (Gargantua) Black Hole VFX field (`MAX_BLACK_HOLES = 32`).
- * Renders pitch-black event horizons, swirling Keplerian Doppler accretion disks,
- * relativistic camera-facing gravitational lensing halos, collapse implosions,
- * absorption flares, and white-hole restoration pulses with strict Zero-GC in useFrame.
+ * Pool-based Interstellar (Gargantua) Black Hole VFX field (`MAX_BLACK_HOLES = 32`),
+ * keyed by composite `starKey(hostId, ip)` across all galaxies.
  */
 export function BlackHoleField(): JSX.Element {
   const horizonMeshRef = useRef<THREE.InstancedMesh>(null);
@@ -318,7 +320,7 @@ export function BlackHoleField(): JSX.Element {
   const shockwaveMeshRef = useRef<THREE.InstancedMesh>(null);
   const selectedReticleRef = useRef<THREE.Mesh>(null);
 
-  const instanceIpsRef = useRef<string[]>(new Array<string>(MAX_BLACK_HOLES).fill(''));
+  const instanceKeysRef = useRef<string[]>(new Array<string>(MAX_BLACK_HOLES).fill(''));
   const hadActiveRef = useRef(false);
   const lastUiSyncRef = useRef(0);
 
@@ -326,6 +328,7 @@ export function BlackHoleField(): JSX.Element {
   const [liveAbsorbedCount, setLiveAbsorbedCount] = useState(0);
 
   const selectedNode = usePrismStore((s) => s.selectedNode);
+  const activeHostId = usePrismStore((s) => s.activeHostId);
   const blockedIps = usePrismStore((s) => s.blockedIps);
 
   const horizonGeo = useMemo(() => new THREE.SphereGeometry(EVENT_HORIZON_RADIUS, 28, 28), []);
@@ -417,7 +420,7 @@ export function BlackHoleField(): JSX.Element {
   );
 
   useEffect(() => {
-    const bound = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 195);
+    const bound = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 520);
     if (horizonMeshRef.current) horizonMeshRef.current.boundingSphere = bound;
     if (hitMeshRef.current) hitMeshRef.current.boundingSphere = bound;
 
@@ -458,12 +461,16 @@ export function BlackHoleField(): JSX.Element {
 
   const selectedBlackHoleInfo = useMemo(() => {
     if (selectedNode?.kind !== 'remote') return null;
-    const bh = sceneBuffer.blackHoles.get(selectedNode.id);
-    const dto = blockedIps[selectedNode.id];
+    const hostId = selectedNode.hostId ?? activeHostId;
+    const key = starKey(hostId, selectedNode.id);
+    const bh = sceneBuffer.blackHoles.get(key);
+    const dto = hostId === activeHostId ? blockedIps[selectedNode.id] : undefined;
     if (!bh || bh.dissolvingAtSec !== null) return null;
     const resolvedHost =
       sceneBuffer.hostnames.get(bh.ip) ?? bh.hostname ?? dto?.hostname ?? null;
     return {
+      key,
+      hostId: bh.hostId,
       ip: bh.ip,
       label: resolvedHost ?? bh.ip,
       hasHostname: resolvedHost !== null,
@@ -473,7 +480,7 @@ export function BlackHoleField(): JSX.Element {
       y: bh.y,
       z: bh.z,
     };
-  }, [selectedNode, blockedIps, liveAbsorbedCount]);
+  }, [selectedNode, activeHostId, blockedIps, liveAbsorbedCount]);
 
   useFrame((state) => {
     const horizonMesh = horizonMeshRef.current;
@@ -509,17 +516,19 @@ export function BlackHoleField(): JSX.Element {
     }
 
     hadActiveRef.current = true;
-    _completedIps.length = 0;
+    _completedKeys.length = 0;
 
     const storeState = usePrismStore.getState();
     const sel = storeState.selectedNode;
-    const selectedRemoteIp = sel?.kind === 'remote' ? sel.id : null;
+    const fallbackHostId = storeState.activeHostId || LOCAL_HOST_ID;
+    const selectedRemoteKey =
+      sel?.kind === 'remote' ? starKey(sel.hostId ?? fallbackHostId, sel.id) : null;
 
     let bhIdx = 0;
     let flashIdx = 0;
     let shockIdx = 0;
 
-    for (const bh of blackHoles.values()) {
+    for (const [key, bh] of blackHoles) {
       if (bhIdx >= MAX_BLACK_HOLES) break;
 
       if (bh.createdAtSec === null) {
@@ -544,7 +553,7 @@ export function BlackHoleField(): JSX.Element {
         }
         const dtDissolve = Math.max(0, elapsedSec - (bh.dissolvingAtSec ?? elapsedSec));
         if (dtDissolve >= BLACK_HOLE_DISSOLVE_DURATION_SEC) {
-          _completedIps.push(bh.ip);
+          _completedKeys.push(key);
           continue;
         }
         dissolveProgress = Math.min(1, dtDissolve / BLACK_HOLE_DISSOLVE_DURATION_SEC);
@@ -555,7 +564,6 @@ export function BlackHoleField(): JSX.Element {
       let collapseGrow = 1.0;
       if (isCollapsing) {
         const p = ageSec / COLLAPSE_DURATION_SEC;
-        // Ease-out emergence as the star implodes into the singularity
         const smooth = p * p * (3 - 2 * p);
         collapseGrow = 0.15 + smooth * 0.85;
       }
@@ -570,8 +578,8 @@ export function BlackHoleField(): JSX.Element {
         }
       }
 
-      const isSelected = selectedRemoteIp === bh.ip;
-      const isHovered = hoveredBh?.ip === bh.ip;
+      const isSelected = selectedRemoteKey === key;
+      const isHovered = hoveredBh?.key === key;
       const highlightScale = isSelected ? 1.12 : isHovered ? 1.06 : 1.0;
 
       // Shrink event horizon during White-Hole Restoration
@@ -593,7 +601,7 @@ export function BlackHoleField(): JSX.Element {
         (isDissolving ? Math.max(0.12, 1 - dissolveProgress * 0.72) : collapseGrow) *
         highlightScale;
 
-      instanceIpsRef.current[bhIdx] = bh.ip;
+      instanceKeysRef.current[bhIdx] = key;
       _pos.set(bh.x, bh.y, bh.z);
 
       // 1. Pitch-black Event Horizon Core Sphere
@@ -607,9 +615,9 @@ export function BlackHoleField(): JSX.Element {
       _matrix.compose(_pos, _quat, _scale);
       hitMesh.setMatrixAt(bhIdx, _matrix);
 
-      // Deterministic Gargantua disk inclination from seed (always angled nicely for 3D depth)
-      const seedUnitA = ((bh.seed & 0xffff) / 0xffff);
-      const seedUnitB = (((bh.seed >>> 16) & 0xffff) / 0xffff);
+      // Deterministic Gargantua disk inclination from seed
+      const seedUnitA = (bh.seed & 0xffff) / 0xffff;
+      const seedUnitB = ((bh.seed >>> 16) & 0xffff) / 0xffff;
       const tiltX = (seedUnitA > 0.5 ? 1 : -1) * (0.28 + seedUnitA * 0.24);
       const tiltY = seedUnitB * Math.PI * 2;
       const tiltZ = (seedUnitB - 0.5) * 0.36;
@@ -653,7 +661,6 @@ export function BlackHoleField(): JSX.Element {
       if (isCollapsing) {
         const p = ageSec / COLLAPSE_DURATION_SEC;
 
-        // 5a. Gravitational implosion flash peaking around p = 0.28
         if (flashIdx < MAX_BLACK_HOLES) {
           const flashEnv = Math.sin(Math.min(1, p * 1.15) * Math.PI);
           const flashIntensity = Math.pow(Math.max(0, flashEnv), 1.5);
@@ -671,7 +678,6 @@ export function BlackHoleField(): JSX.Element {
           flashIdx += 1;
         }
 
-        // 5b. Two inward-collapsing gravitational shockwave rings
         if (shockIdx + 1 < MAX_SHOCKWAVES) {
           const inwardEase = Math.pow(1 - p, 1.75);
           const ringFade = Math.sin(p * Math.PI) * 1.15;
@@ -702,7 +708,6 @@ export function BlackHoleField(): JSX.Element {
       if (isDissolving) {
         const dtDissolve = dissolveProgress * BLACK_HOLE_DISSOLVE_DURATION_SEC;
 
-        // 6a. Luminous cyan-white restoration flash sphere
         if (dtDissolve < 0.62 && flashIdx < MAX_BLACK_HOLES) {
           const flashU = dtDissolve / 0.62;
           const flashScale = 1.1 + Math.pow(flashU, 0.42) * 5.8;
@@ -711,16 +716,11 @@ export function BlackHoleField(): JSX.Element {
           _scale.setScalar(flashScale);
           _matrix.compose(_pos, _quat, _scale);
           flashMesh.setMatrixAt(flashIdx, _matrix);
-          _color.setRGB(
-            3.2 * flashFade,
-            5.1 * flashFade,
-            5.8 * flashFade,
-          );
+          _color.setRGB(3.2 * flashFade, 5.1 * flashFade, 5.8 * flashFade);
           flashMesh.setColorAt(flashIdx, _color);
           flashIdx += 1;
         }
 
-        // 6b. Two expanding cyan-white restoration shockwave rings
         if (shockIdx + 1 < MAX_SHOCKWAVES) {
           const expandEase = 1 - Math.pow(1 - dissolveProgress, 2.25);
           const ringFade = Math.pow(1 - dissolveProgress, 1.55);
@@ -750,10 +750,10 @@ export function BlackHoleField(): JSX.Element {
       bhIdx += 1;
     }
 
-    for (let i = 0; i < _completedIps.length; i += 1) {
-      blackHoles.delete(_completedIps[i]);
+    for (let i = 0; i < _completedKeys.length; i += 1) {
+      blackHoles.delete(_completedKeys[i]);
     }
-    _completedIps.length = 0;
+    _completedKeys.length = 0;
 
     horizonMesh.count = bhIdx;
     hitMesh.count = bhIdx;
@@ -790,20 +790,20 @@ export function BlackHoleField(): JSX.Element {
     if (elapsedSec - lastUiSyncRef.current >= 0.25) {
       lastUiSyncRef.current = elapsedSec;
       if (hoveredBh) {
-        const liveBh = blackHoles.get(hoveredBh.ip);
+        const liveBh = blackHoles.get(hoveredBh.key);
         if (!liveBh || liveBh.dissolvingAtSec !== null) {
           setHoveredBh(null);
           document.body.style.cursor = 'auto';
         } else if (liveBh.absorbedPackets !== hoveredBh.absorbedPackets) {
           setHoveredBh((prev) =>
-            prev && prev.ip === liveBh.ip
+            prev && prev.key === hoveredBh.key
               ? { ...prev, absorbedPackets: liveBh.absorbedPackets }
               : prev,
           );
         }
       }
-      if (selectedRemoteIp) {
-        const selBh = blackHoles.get(selectedRemoteIp);
+      if (selectedRemoteKey) {
+        const selBh = blackHoles.get(selectedRemoteKey);
         if (selBh && selBh.absorbedPackets !== liveAbsorbedCount) {
           setLiveAbsorbedCount(selBh.absorbedPackets);
         }
@@ -814,7 +814,7 @@ export function BlackHoleField(): JSX.Element {
   const hoveredAbsorbedDisplay = hoveredBh
     ? Math.max(
         hoveredBh.absorbedPackets,
-        blockedIps[hoveredBh.ip]?.absorbedPackets ?? 0,
+        hoveredBh.hostId === activeHostId ? (blockedIps[hoveredBh.ip]?.absorbedPackets ?? 0) : 0,
       )
     : 0;
 
@@ -836,23 +836,30 @@ export function BlackHoleField(): JSX.Element {
         onClick={(e) => {
           e.stopPropagation();
           if (e.instanceId === undefined) return;
-          const ip = instanceIpsRef.current[e.instanceId];
-          if (ip) {
-            usePrismStore.getState().selectNode({ kind: 'remote', id: ip });
+          const key = instanceKeysRef.current[e.instanceId];
+          const bh = key ? sceneBuffer.blackHoles.get(key) : undefined;
+          if (bh) {
+            usePrismStore.getState().selectNode({
+              kind: 'remote',
+              id: bh.ip,
+              hostId: bh.hostId,
+            });
           }
         }}
         onPointerMove={(e) => {
           e.stopPropagation();
           if (e.instanceId === undefined) return;
-          const ip = instanceIpsRef.current[e.instanceId];
-          if (!ip) return;
-          if (hoveredBh?.ip === ip) return;
-          const bh = sceneBuffer.blackHoles.get(ip);
+          const key = instanceKeysRef.current[e.instanceId];
+          if (!key) return;
+          if (hoveredBh?.key === key) return;
+          const bh = sceneBuffer.blackHoles.get(key);
           if (!bh || bh.dissolvingAtSec !== null) return;
-          const resolvedHost = sceneBuffer.hostnames.get(ip) ?? bh.hostname;
+          const resolvedHost = sceneBuffer.hostnames.get(bh.ip) ?? bh.hostname;
           document.body.style.cursor = 'pointer';
           setHoveredBh({
-            ip,
+            key,
+            hostId: bh.hostId,
+            ip: bh.ip,
             hostname: resolvedHost,
             absorbedPackets: bh.absorbedPackets,
             simulated: bh.simulated,
@@ -942,7 +949,7 @@ export function BlackHoleField(): JSX.Element {
       )}
 
       {/* Hover Tooltip for Unselected Black Hole */}
-      {hoveredBh && hoveredBh.ip !== selectedBlackHoleInfo?.ip && (
+      {hoveredBh && hoveredBh.key !== selectedBlackHoleInfo?.key && (
         <Html
           position={[hoveredBh.x, hoveredBh.y + 3.5, hoveredBh.z]}
           center

@@ -1,7 +1,9 @@
 pub mod aggregator;
 pub mod capture;
 pub mod commands;
+pub mod control;
 pub mod firewall;
+pub mod hub;
 pub mod mapper;
 pub mod models;
 
@@ -25,6 +27,7 @@ pub fn run() {
                 base_data_dir.join("webview-standard")
             };
             let _ = std::fs::create_dir_all(&webview_data_dir);
+            let hosts_json_path = base_data_dir.join("hosts.json");
 
             let title = if elevated {
                 "Network Prism (Administrator)"
@@ -45,7 +48,7 @@ pub fn run() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<AppState>();
-                state.ensure_started();
+                state.init_hosts_and_start(hosts_json_path).await;
             });
             Ok(())
         })
@@ -67,6 +70,12 @@ pub fn run() {
             commands::unblock_remote_ip,
             commands::clear_all_blocked_ips,
             commands::get_blocked_ips,
+            commands::list_hosts,
+            commands::register_host,
+            commands::remove_host,
+            commands::connect_host,
+            commands::disconnect_host,
+            commands::set_multi_galaxy_demo,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Network Prism Tauri application");

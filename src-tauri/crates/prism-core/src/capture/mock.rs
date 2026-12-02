@@ -6,7 +6,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -14,9 +14,9 @@ use tokio::sync::mpsc;
 const LOCAL_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 42);
 
 #[derive(Clone, Copy)]
-struct MockProcess {
-    pid: u32,
-    name: &'static str,
+pub struct MockProcess {
+    pub pid: u32,
+    pub name: &'static str,
 }
 
 const PROC_CHROME: MockProcess = MockProcess { pid: 14280, name: "chrome.exe" };
@@ -90,6 +90,12 @@ pub fn lookup_mock_hostname(ip: Ipv4Addr) -> Option<String> {
             return Some(ep.hostname.to_string());
         }
     }
+    if ip == Ipv4Addr::new(10, 42, 0, 15) {
+        return Some("prod-linux.internal".to_string());
+    }
+    if ip == Ipv4Addr::new(10, 42, 0, 22) {
+        return Some("win-build-01.internal".to_string());
+    }
     None
 }
 
@@ -97,6 +103,7 @@ pub struct MockTrafficSource {
     preset: Arc<AtomicU8>,
     killed_pids: Arc<RwLock<HashSet<u32>>>,
     blocked_ips: BlockedIpMap,
+    demo_cross_traffic: Arc<AtomicBool>,
 }
 
 impl MockTrafficSource {
@@ -109,7 +116,16 @@ impl MockTrafficSource {
             preset: Arc::new(AtomicU8::new(initial_preset.to_u8())),
             killed_pids: Arc::new(RwLock::new(HashSet::new())),
             blocked_ips,
+            demo_cross_traffic: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn set_demo_cross_traffic(&self, enabled: bool) {
+        self.demo_cross_traffic.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn is_demo_cross_traffic_enabled(&self) -> bool {
+        self.demo_cross_traffic.load(Ordering::Relaxed)
     }
 
     pub fn kill_pid(&self, pid: u32) {
@@ -146,12 +162,11 @@ impl MockTrafficSource {
         out.clear();
         match preset {
             SimulationPreset::IdleOrbit => {
-                // ~10 pkt/s => ~0-1 pkt per 25ms tick
                 if tick_index % 4 == 0 {
                     let ep = if tick_index % 12 == 0 {
-                        &BROWSE_ENDPOINTS[16] // 1.1.1.1 DNS
+                        &BROWSE_ENDPOINTS[16]
                     } else {
-                        &BROWSE_ENDPOINTS[8] // discord gateway
+                        &BROWSE_ENDPOINTS[8]
                     };
                     let proc = if ep.protocol == ProtocolKind::Dns {
                         PROC_SVCHOST
@@ -168,7 +183,6 @@ impl MockTrafficSource {
                 }
             }
             SimulationPreset::DailyBrowsing => {
-                // ~4-6 packets per 25ms tick (~200 pkt/s)
                 let count = rng.gen_range(3..=7);
                 for _ in 0..count {
                     let ep = &BROWSE_ENDPOINTS[rng.gen_range(0..BROWSE_ENDPOINTS.len())];
@@ -199,7 +213,6 @@ impl MockTrafficSource {
                 }
             }
             SimulationPreset::WarpDownload => {
-                // High-density MTU inbound streams + periodic small outbound ACKs
                 let count = rng.gen_range(32..=48);
                 for i in 0..count {
                     let ep = &CDN_ENDPOINTS[i % CDN_ENDPOINTS.len()];
@@ -214,7 +227,6 @@ impl MockTrafficSource {
                 }
             }
             SimulationPreset::RadarSweep => {
-                // Radial bursts of SYN / ICMP / small UDP probes + mild background traffic
                 let sweep_count = if tick_index % 3 == 0 { 8 } else { 3 };
                 let procs = [PROC_SVCHOST, PROC_CHROME, PROC_CODE, PROC_DISCORD, PROC_STEAM];
                 for i in 0..sweep_count {
@@ -240,7 +252,6 @@ impl MockTrafficSource {
                         rng,
                     ));
                 }
-                // Occasional outbound RST/ICMP reply
                 if tick_index % 2 == 0 {
                     out.push(make_meta(
                         PROC_SVCHOST,
@@ -255,7 +266,6 @@ impl MockTrafficSource {
                 }
             }
             SimulationPreset::SupernovaStress => {
-                // >10,000 pkt/s (~280 packets per 25ms tick) across 220+ /16-clustered IPs
                 const CLUSTERS: &[(u8, u8)] = &[
                     (104, 16),
                     (142, 250),
@@ -393,6 +403,7 @@ impl PacketSource for MockTrafficSource {
         let preset_atomic = Arc::clone(&self.preset);
         let killed_pids = Arc::clone(&self.killed_pids);
         let blocked_ips = Arc::clone(&self.blocked_ips);
+        let demo_cross = Arc::clone(&self.demo_cross_traffic);
         let mut cancel_rx = cancel.subscribe();
 
         tokio::spawn(async move {
@@ -415,6 +426,35 @@ impl PacketSource for MockTrafficSource {
                         let preset = SimulationPreset::from_u8(preset_atomic.load(Ordering::Relaxed));
                         let ts = now_epoch_ms();
                         Self::generate_tick_packets(preset, tick_index, &mut rng, ts, &mut batch);
+                        if demo_cross.load(Ordering::Relaxed) && tick_index % 2 == 0 {
+                            let dir_linux = if rng.gen_bool(0.5) {
+                                PacketDirection::Outbound
+                            } else {
+                                PacketDirection::Inbound
+                            };
+                            batch.push(make_meta(
+                                PROC_CODE,
+                                Ipv4Addr::new(10, 42, 0, 15),
+                                ProtocolKind::Https,
+                                443,
+                                dir_linux,
+                                rng.gen_range(180..=920),
+                                ts,
+                                &mut rng,
+                            ));
+                            if tick_index % 4 == 0 {
+                                batch.push(make_meta(
+                                    PROC_CHROME,
+                                    Ipv4Addr::new(10, 42, 0, 22),
+                                    ProtocolKind::Tcp,
+                                    8080,
+                                    PacketDirection::Outbound,
+                                    rng.gen_range(120..=480),
+                                    ts,
+                                    &mut rng,
+                                ));
+                            }
+                        }
                         tick_index = tick_index.wrapping_add(1);
 
                         let blocked_snapshot: Vec<(Ipv4Addr, ProtocolKind)> = {
@@ -448,8 +488,6 @@ impl PacketSource for MockTrafficSource {
                                 }
                             }
 
-                            // Emit occasional (~20% per tick) outbound attempt packets toward
-                            // blocked mock IPs so they visibly spiral into the black hole.
                             for (blocked_ip, proto) in blocked_snapshot {
                                 if rng.gen_bool(0.20) {
                                     if let Some(proc) = pick_mock_process_for_ip(blocked_ip, &killed, &mut rng) {
@@ -493,26 +531,21 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(42);
         let mut buf = Vec::new();
 
-        // IdleOrbit: emits on tick % 4 == 0
         MockTrafficSource::generate_tick_packets(SimulationPreset::IdleOrbit, 0, &mut rng, 1000, &mut buf);
         assert!(!buf.is_empty());
         assert!(buf.iter().all(|p| p.bytes <= 200));
 
-        // DailyBrowsing: multiple realistic processes
         MockTrafficSource::generate_tick_packets(SimulationPreset::DailyBrowsing, 1, &mut rng, 1000, &mut buf);
         assert!((3..=7).contains(&buf.len()));
 
-        // WarpDownload: high density MTU inbound + small outbound ACKs
         MockTrafficSource::generate_tick_packets(SimulationPreset::WarpDownload, 2, &mut rng, 1000, &mut buf);
         assert!(buf.len() >= 32);
         assert!(buf.iter().any(|p| p.direction == PacketDirection::Inbound && p.bytes >= 1400));
         assert!(buf.iter().any(|p| p.direction == PacketDirection::Outbound && p.bytes <= 64));
 
-        // RadarSweep: scanner radial packets
         MockTrafficSource::generate_tick_packets(SimulationPreset::RadarSweep, 3, &mut rng, 1000, &mut buf);
         assert!(buf.len() >= 8);
 
-        // SupernovaStress: 280 packets per tick across many unique IPs
         let mut unique_ips = HashSet::new();
         for tick in 0..5 {
             MockTrafficSource::generate_tick_packets(SimulationPreset::SupernovaStress, tick, &mut rng, 1000 + tick * 25, &mut buf);
@@ -602,7 +635,6 @@ mod tests {
         }
         cancel.cancel();
 
-        // All packets to the blocked IP must be outbound connection attempts (never inbound replies)
         assert!(
             blocked_packets
                 .iter()

@@ -3,14 +3,17 @@ import { useFrame, useThree } from '@react-three/fiber';
 import { OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
 import type { ComponentRef } from 'react';
-import { sceneBuffer } from '../store/ringBuffer';
+import { LOCAL_HOST_ID } from '../types/network';
+import { satKey, sceneBuffer, starKey } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
 import { computeSatellitePosition } from './prismPalette';
 
-const DEFAULT_CAMERA_POS = new THREE.Vector3(0, 36, 78);
+const UNIVERSE_CAMERA_POS = new THREE.Vector3(0, 310, 520);
 const ORIGIN = new THREE.Vector3(0, 0, 0);
 
 // Pre-allocated scratch vectors for Zero-GC useFrame camera tracking
+const _galaxyOrigin = new THREE.Vector3();
+const _nodeOrigin = new THREE.Vector3();
 const _targetPos = new THREE.Vector3();
 const _desiredCamPos = new THREE.Vector3();
 const _offsetDir = new THREE.Vector3();
@@ -20,26 +23,32 @@ const _appliedShakeOffset = new THREE.Vector3();
 const SHAKE_DECAY_WINDOW_SEC = 0.42;
 
 /**
- * OrbitControls rig with smooth damping and camera warp/tracking
- * when `selectedNode` changes or resets to `(0, 0, 0)`.
+ * OrbitControls rig (`maxDistance = 950`) with smooth damping and camera warp/tracking
+ * across Universe View, active Galaxy origin, and selected node world positions.
  */
 export function CameraRig(): JSX.Element {
   const controlsRef = useRef<ComponentRef<typeof OrbitControls>>(null);
   const { camera } = useThree();
 
   const selectedNode = usePrismStore((s) => s.selectedNode);
-  const prevSelectionKeyRef = useRef<string>('none');
+  const activeHostId = usePrismStore((s) => s.activeHostId);
+  const viewMode = usePrismStore((s) => s.viewMode);
+
+  const selectionKey = selectedNode
+    ? `${selectedNode.kind}:${selectedNode.hostId ?? activeHostId}:${selectedNode.id}`
+    : 'none';
+  const warpTriggerKey = `${viewMode}|${activeHostId}|${selectionKey}`;
+
+  const prevWarpKeyRef = useRef<string>(warpTriggerKey);
   const flyActiveRef = useRef(false);
   const userInteractingRef = useRef(false);
 
-  const selectionKey = selectedNode ? `${selectedNode.kind}:${selectedNode.id}` : 'none';
-
   useEffect(() => {
-    if (prevSelectionKeyRef.current !== selectionKey) {
-      prevSelectionKeyRef.current = selectionKey;
+    if (prevWarpKeyRef.current !== warpTriggerKey) {
+      prevWarpKeyRef.current = warpTriggerKey;
       flyActiveRef.current = true;
     }
-  }, [selectionKey]);
+  }, [warpTriggerKey]);
 
   useFrame((state, delta) => {
     const controls = controlsRef.current;
@@ -54,34 +63,63 @@ export function CameraRig(): JSX.Element {
 
     const dt = Math.min(delta, 0.05);
     const elapsedSec = state.clock.elapsedTime;
-    const currentSelected = usePrismStore.getState().selectedNode;
+    const storeState = usePrismStore.getState();
+    const currentSelected = storeState.selectedNode;
+    const curActiveHostId = storeState.activeHostId || LOCAL_HOST_ID;
+    const curViewMode = storeState.viewMode;
+
+    const activeOriginTuple = sceneBuffer.galaxyOrigins.get(curActiveHostId);
+    if (activeOriginTuple) {
+      _galaxyOrigin.set(activeOriginTuple[0], activeOriginTuple[1], activeOriginTuple[2]);
+    } else {
+      _galaxyOrigin.copy(ORIGIN);
+    }
 
     // 1. Resolve target position in 3D space (Zero-GC)
     let hasValidTarget = false;
     let desiredDistance = 78;
 
     if (currentSelected === null) {
-      _targetPos.copy(ORIGIN);
+      if (curViewMode === 'universe') {
+        _targetPos.copy(ORIGIN);
+      } else {
+        _targetPos.copy(_galaxyOrigin);
+      }
       hasValidTarget = true;
-      desiredDistance = 78;
     } else if (currentSelected.kind === 'core') {
-      _targetPos.copy(ORIGIN);
+      const coreHostId = currentSelected.hostId ?? currentSelected.id ?? curActiveHostId;
+      const coreOrigin = sceneBuffer.galaxyOrigins.get(coreHostId);
+      if (coreOrigin) {
+        _targetPos.set(coreOrigin[0], coreOrigin[1], coreOrigin[2]);
+      } else {
+        _targetPos.copy(_galaxyOrigin);
+      }
       hasValidTarget = true;
       desiredDistance = 36;
     } else if (currentSelected.kind === 'process') {
       const pid = Number(currentSelected.id);
-      const sat = sceneBuffer.satellites.get(pid);
+      const hostId = currentSelected.hostId ?? curActiveHostId;
+      const sat = sceneBuffer.satellites.get(satKey(hostId, pid));
       if (sat) {
         computeSatellitePosition(sat, sceneBuffer.cosmosTimeSec, _satPos);
         _targetPos.copy(_satPos);
+        _nodeOrigin.set(sat.galaxyOrigin[0], sat.galaxyOrigin[1], sat.galaxyOrigin[2]);
         hasValidTarget = true;
         desiredDistance = 16;
       } else {
-        _targetPos.copy(ORIGIN);
+        _targetPos.copy(_galaxyOrigin);
       }
     } else if (currentSelected.kind === 'remote') {
-      const bh = sceneBuffer.blackHoles.get(currentSelected.id);
-      const star = sceneBuffer.remoteStars.get(currentSelected.id);
+      const hostId = currentSelected.hostId ?? curActiveHostId;
+      const key = starKey(hostId, currentSelected.id);
+      const bh = sceneBuffer.blackHoles.get(key);
+      const star = sceneBuffer.remoteStars.get(key);
+      const hostOrigin = sceneBuffer.galaxyOrigins.get(hostId);
+      if (hostOrigin) {
+        _nodeOrigin.set(hostOrigin[0], hostOrigin[1], hostOrigin[2]);
+      } else {
+        _nodeOrigin.copy(_galaxyOrigin);
+      }
       if (bh && bh.dissolvingAtSec === null) {
         _targetPos.set(bh.x, bh.y, bh.z);
         hasValidTarget = true;
@@ -95,29 +133,27 @@ export function CameraRig(): JSX.Element {
         hasValidTarget = true;
         desiredDistance = 18;
       } else {
-        _targetPos.copy(ORIGIN);
+        _targetPos.copy(_nodeOrigin);
       }
     }
 
-    // 2. Smoothly damp OrbitControls target toward selected node (or origin)
+    // 2. Smoothly damp OrbitControls target toward selected node or galaxy/universe origin
     const targetLerp = 1 - Math.exp(-dt * 5.5);
     controls.target.lerp(_targetPos, targetLerp);
 
-    // 3. Smooth fly-to camera position only after selection change until user orbits or arrival
+    // 3. Smooth warp fly-to camera position when selection, activeHostId, or viewMode changes
     if (flyActiveRef.current && !userInteractingRef.current && hasValidTarget) {
       if (currentSelected === null) {
-        // Gently return to home overview angle if camera was zoomed way in
-        if (camera.position.distanceTo(ORIGIN) < 42) {
-          _desiredCamPos.copy(DEFAULT_CAMERA_POS);
-          camera.position.lerp(_desiredCamPos, 1 - Math.exp(-dt * 3.8));
-          if (camera.position.distanceTo(_desiredCamPos) < 0.75) {
-            flyActiveRef.current = false;
-          }
+        if (curViewMode === 'universe') {
+          _desiredCamPos.copy(UNIVERSE_CAMERA_POS);
         } else {
+          _desiredCamPos.set(_galaxyOrigin.x, _galaxyOrigin.y + 36, _galaxyOrigin.z + 78);
+        }
+        camera.position.lerp(_desiredCamPos, 1 - Math.exp(-dt * 4.2));
+        if (camera.position.distanceTo(_desiredCamPos) < 0.75) {
           flyActiveRef.current = false;
         }
       } else {
-        // Approach from a clean outward/elevated angle
         if (currentSelected.kind === 'core') {
           _offsetDir.copy(camera.position).sub(_targetPos);
           if (_offsetDir.lengthSq() < 0.001) {
@@ -125,7 +161,7 @@ export function CameraRig(): JSX.Element {
           }
           _offsetDir.normalize();
         } else {
-          _offsetDir.copy(_targetPos);
+          _offsetDir.copy(_targetPos).sub(_nodeOrigin);
           if (_offsetDir.lengthSq() < 0.001) {
             _offsetDir.set(0, 0.35, 1);
           } else {
@@ -170,7 +206,7 @@ export function CameraRig(): JSX.Element {
       enableDamping
       dampingFactor={0.05}
       minDistance={6}
-      maxDistance={220}
+      maxDistance={950}
       rotateSpeed={0.65}
       zoomSpeed={0.9}
       onStart={() => {

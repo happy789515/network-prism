@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { ProtocolKind } from '../types/network';
+import { LOCAL_HOST_ID, type ProtocolKind } from '../types/network';
 import type { SatelliteRuntime } from '../store/ringBuffer';
 
 /** Base hex palette per protocol for 3D materials and HUD alignment. */
@@ -57,22 +57,27 @@ export function computeSatellitePosition(
   out: THREE.Vector3,
 ): THREE.Vector3 {
   const angle = sat.orbitAngle + elapsedSec * sat.orbitSpeed;
-  const x = Math.cos(angle) * sat.orbitRadius;
+  const x = Math.cos(angle) * sat.orbitRadius + sat.galaxyOrigin[0];
   const zFlat = Math.sin(angle) * sat.orbitRadius;
-  const y = zFlat * Math.sin(sat.inclination);
-  const z = zFlat * Math.cos(sat.inclination);
+  const y = zFlat * Math.sin(sat.inclination) + sat.galaxyOrigin[1];
+  const z = zFlat * Math.cos(sat.inclination) + sat.galaxyOrigin[2];
   return out.set(x, y, z);
 }
 
 /**
- * Lightweight recent-link tracker (`pid|remoteIp -> lastSeenMs`) so node selection
+ * Lightweight recent-link tracker (`hostId|pid|remoteIp -> lastSeenMs`) so node selection
  * can highlight all active peers across ProcessSatellites and OuterGalaxyStars.
  */
 const activeLinkTimestamps = new Map<string, number>();
 let lastPruneMs = 0;
 
-export function recordLinkActivity(pid: number, remoteIp: string, nowMs: number): void {
-  activeLinkTimestamps.set(`${pid}|${remoteIp}`, nowMs);
+export function recordLinkActivity(
+  pid: number,
+  remoteIp: string,
+  nowMs: number,
+  hostId = LOCAL_HOST_ID,
+): void {
+  activeLinkTimestamps.set(`${hostId}|${pid}|${remoteIp}`, nowMs);
   if (nowMs - lastPruneMs > 2500) {
     lastPruneMs = nowMs;
     const cutoff = nowMs - 26_000;
@@ -84,15 +89,24 @@ export function recordLinkActivity(pid: number, remoteIp: string, nowMs: number)
   }
 }
 
-export function hasRecentLink(pid: number, remoteIp: string, nowMs: number): boolean {
-  const seenMs = activeLinkTimestamps.get(`${pid}|${remoteIp}`);
+export function hasRecentLink(
+  pid: number,
+  remoteIp: string,
+  nowMs: number,
+  hostId = LOCAL_HOST_ID,
+): boolean {
+  const seenMs = activeLinkTimestamps.get(`${hostId}|${pid}|${remoteIp}`);
   if (seenMs === undefined) return false;
   const diff = nowMs - seenMs;
   return diff >= 0 && diff <= 26_000;
 }
 
-export function hasAnyLinkForProcess(pid: number, nowMs: number): boolean {
-  const prefix = `${pid}|`;
+export function hasAnyLinkForProcess(
+  pid: number,
+  nowMs: number,
+  hostId = LOCAL_HOST_ID,
+): boolean {
+  const prefix = `${hostId}|${pid}|`;
   for (const [key, seenMs] of activeLinkTimestamps) {
     if (key.startsWith(prefix)) {
       const diff = nowMs - seenMs;
@@ -104,7 +118,16 @@ export function hasAnyLinkForProcess(pid: number, nowMs: number): boolean {
   return false;
 }
 
-export function clearLinkActivity(): void {
-  activeLinkTimestamps.clear();
-  lastPruneMs = 0;
+export function clearLinkActivity(hostId?: string): void {
+  if (!hostId) {
+    activeLinkTimestamps.clear();
+    lastPruneMs = 0;
+    return;
+  }
+  const prefix = `${hostId}|`;
+  for (const key of activeLinkTimestamps.keys()) {
+    if (key.startsWith(prefix)) {
+      activeLinkTimestamps.delete(key);
+    }
+  }
 }

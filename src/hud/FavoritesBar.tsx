@@ -1,5 +1,5 @@
 import { Cpu, Disc3, Globe, Star, X } from 'lucide-react';
-import { sceneBuffer } from '../store/ringBuffer';
+import { sceneBuffer, starKey } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
 import { formatBytesPerSec } from './hudUtils';
 
@@ -9,6 +9,7 @@ export function FavoritesBar(): JSX.Element | null {
   const processes = usePrismStore((s) => s.processes);
   const remoteStars = usePrismStore((s) => s.remoteStars);
   const blockedIps = usePrismStore((s) => s.blockedIps);
+  const activeHostId = usePrismStore((s) => s.activeHostId);
   const selectedNode = usePrismStore((s) => s.selectedNode);
   const selectNode = usePrismStore((s) => s.selectNode);
   const toggleFavoriteProcess = usePrismStore((s) => s.toggleFavoriteProcess);
@@ -52,6 +53,7 @@ export function FavoritesBar(): JSX.Element | null {
           const isSelected =
             primaryProc !== null &&
             selectedNode?.kind === 'process' &&
+            (selectedNode.hostId ?? activeHostId) === activeHostId &&
             selectedNode.id === String(primaryProc.pid);
 
           return (
@@ -70,7 +72,11 @@ export function FavoritesBar(): JSX.Element | null {
                 disabled={!primaryProc}
                 onClick={() => {
                   if (primaryProc) {
-                    selectNode({ kind: 'process', id: String(primaryProc.pid) });
+                    selectNode({
+                      kind: 'process',
+                      id: String(primaryProc.pid),
+                      hostId: activeHostId,
+                    });
                   }
                 }}
                 title={
@@ -115,14 +121,16 @@ export function FavoritesBar(): JSX.Element | null {
           const blocked = blockedIps[ip];
           const star =
             remoteStars.find((s) => s.ip === ip) ??
-            sceneBuffer.remoteStars.get(ip);
+            sceneBuffer.remoteStars.get(starKey(activeHostId, ip));
           const hostname =
             blocked?.hostname ??
             star?.hostname ??
             sceneBuffer.hostnames.get(ip) ??
             null;
           const isSelected =
-            selectedNode?.kind === 'remote' && selectedNode.id === ip;
+            selectedNode?.kind === 'remote' &&
+            (selectedNode.hostId ?? activeHostId) === activeHostId &&
+            selectedNode.id === ip;
 
           return (
             <div
@@ -141,7 +149,9 @@ export function FavoritesBar(): JSX.Element | null {
             >
               <button
                 type="button"
-                onClick={() => selectNode({ kind: 'remote', id: ip })}
+                onClick={() =>
+                  selectNode({ kind: 'remote', id: ip, hostId: activeHostId })
+                }
                 title={
                   blocked
                     ? `블랙홀 ${hostname ?? ip}로 워프`
@@ -151,7 +161,10 @@ export function FavoritesBar(): JSX.Element | null {
               >
                 <Star className="h-3 w-3 text-amber-300 fill-amber-400 shrink-0" />
                 {blocked ? (
-                  <Disc3 className="h-3 w-3 text-amber-400 shrink-0 animate-spin" style={{ animationDuration: '6s' }} />
+                  <Disc3
+                    className="h-3 w-3 text-amber-400 shrink-0 animate-spin"
+                    style={{ animationDuration: '6s' }}
+                  />
                 ) : (
                   <Globe className="h-3 w-3 text-amber-300 shrink-0" />
                 )}

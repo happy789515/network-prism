@@ -17,7 +17,8 @@ import {
   Star,
   X,
 } from 'lucide-react';
-import { sceneBuffer } from '../store/ringBuffer';
+import { LOCAL_HOST_ID } from '../types/network';
+import { satKey, sceneBuffer, starKey } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
 import {
   classifyIpProtection,
@@ -32,6 +33,8 @@ import {
 export function NodeInspector(): JSX.Element | null {
   const selectedNode = usePrismStore((s) => s.selectedNode);
   const selectNode = usePrismStore((s) => s.selectNode);
+  const hosts = usePrismStore((s) => s.hosts);
+  const activeHostId = usePrismStore((s) => s.activeHostId);
   const status = usePrismStore((s) => s.status);
   const summary = usePrismStore((s) => s.summary);
   const processes = usePrismStore((s) => s.processes);
@@ -58,8 +61,18 @@ export function NodeInspector(): JSX.Element | null {
   const [nowTickMs, setNowTickMs] = useState(() => Date.now());
 
   const isOpen = selectedNode !== null;
+  const targetHostId =
+    selectedNode?.hostId ??
+    (selectedNode?.kind === 'core' && selectedNode.id !== 'core'
+      ? selectedNode.id
+      : activeHostId || LOCAL_HOST_ID);
+  const targetHost = hosts.find((h) => h.hostId === targetHostId);
+  const isLocalHost = targetHostId === LOCAL_HOST_ID;
+
   const isSelectedBlockedRemote =
-    selectedNode?.kind === 'remote' && Boolean(blockedIps[selectedNode.id]);
+    selectedNode?.kind === 'remote' &&
+    (Boolean(targetHostId === activeHostId && blockedIps[selectedNode.id]) ||
+      sceneBuffer.blackHoles.has(starKey(targetHostId, selectedNode.id)));
 
   useEffect(() => {
     if (!isOpen) {
@@ -73,7 +86,7 @@ export function NodeInspector(): JSX.Element | null {
   useEffect(() => {
     setArmedPid(null);
     setArmedIp(null);
-  }, [selectedNode?.kind, selectedNode?.id]);
+  }, [selectedNode?.kind, selectedNode?.id, selectedNode?.hostId]);
 
   useEffect(() => {
     if (armedPid === null) return;
@@ -104,6 +117,13 @@ export function NodeInspector(): JSX.Element | null {
     return null;
   }
 
+  const hostOsLabel = (targetHost?.os ?? 'windows') === 'linux' ? 'LINUX' : 'WIN';
+  const hostOsBadgeClass =
+    (targetHost?.os ?? 'windows') === 'linux'
+      ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
+      : 'border-sky-400/40 bg-sky-500/15 text-sky-300';
+  const canControlHost = isLocalHost || Boolean(targetHost?.allowControl);
+
   const renderReplaySafetyCard = () => (
     <div className="rounded-xl border border-violet-400/35 bg-violet-950/30 p-3 space-y-2.5">
       <div className="flex items-start gap-2 text-[11px] leading-relaxed text-violet-100/90">
@@ -125,17 +145,46 @@ export function NodeInspector(): JSX.Element | null {
 
   const renderBody = () => {
     if (selectedNode.kind === 'core') {
-      const totalRate = summary.bytesInPerSec + summary.bytesOutPerSec;
+      const coreSummary =
+        sceneBuffer.hostSummaries.get(targetHostId) ??
+        (isLocalHost
+          ? summary
+          : {
+              timestampMs: 0,
+              packetsPerSec: 0,
+              bytesInPerSec: 0,
+              bytesOutPerSec: 0,
+              activeProcesses: 0,
+              activeRemoteStars: 0,
+            });
+      const totalRate = coreSummary.bytesInPerSec + coreSummary.bytesOutPerSec;
+      const origin = targetHost?.galaxyOrigin ?? [0, 0, 0];
+
       return (
         <div className="space-y-3">
           <div className="flex items-center gap-2.5">
-            <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-cyan-400/50 bg-cyan-500/20 text-cyan-200 shadow-[0_0_16px_rgba(0,240,255,0.24)]">
+            <span
+              className={`flex h-9 w-9 items-center justify-center rounded-xl border ${
+                !isLocalHost && targetHost?.os === 'linux'
+                  ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200 shadow-[0_0_16px_rgba(16,185,129,0.24)]'
+                  : 'border-cyan-400/50 bg-cyan-500/20 text-cyan-200 shadow-[0_0_16px_rgba(0,240,255,0.24)]'
+              }`}
+            >
               <Sparkles className="h-4 w-4" />
             </span>
-            <div>
-              <div className="text-sm font-bold text-cyan-100">My PC</div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate text-sm font-bold text-cyan-100">
+                  {targetHost?.label ?? 'My PC'}
+                </span>
+                <span
+                  className={`rounded border px-1.5 py-0 font-mono text-[9px] font-bold ${hostOsBadgeClass}`}
+                >
+                  {hostOsLabel}
+                </span>
+              </div>
               <div className="font-mono text-[11px] text-cyan-300/80">
-                중심 항성 · Origin (0, 0, 0)
+                중심 항성 · ({origin[0].toFixed(0)}, {origin[1].toFixed(0)}, {origin[2].toFixed(0)})
               </div>
             </div>
           </div>
@@ -154,7 +203,7 @@ export function NodeInspector(): JSX.Element | null {
                 초당 패킷
               </div>
               <div className="font-mono text-sm font-semibold tabular-nums text-cyan-100 mt-0.5">
-                {formatPps(summary.packetsPerSec)} PPS
+                {formatPps(coreSummary.packetsPerSec)} PPS
               </div>
             </div>
             <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-2.5">
@@ -162,7 +211,7 @@ export function NodeInspector(): JSX.Element | null {
                 Inbound
               </div>
               <div className="font-mono text-xs font-semibold tabular-nums text-emerald-300 mt-0.5">
-                {formatBytesPerSec(summary.bytesInPerSec)}
+                {formatBytesPerSec(coreSummary.bytesInPerSec)}
               </div>
             </div>
             <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-2.5">
@@ -170,43 +219,68 @@ export function NodeInspector(): JSX.Element | null {
                 Outbound
               </div>
               <div className="font-mono text-xs font-semibold tabular-nums text-fuchsia-300 mt-0.5">
-                {formatBytesPerSec(summary.bytesOutPerSec)}
+                {formatBytesPerSec(coreSummary.bytesOutPerSec)}
               </div>
             </div>
           </div>
 
           <div className="rounded-lg border border-slate-800/90 bg-slate-900/45 p-2.5 space-y-1.5 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="text-slate-400">캡처 엔진</span>
-              <span className="font-mono text-slate-200">
-                {status.mode === 'live'
-                  ? 'Windows Raw Socket / ETW'
-                  : `Mock (${status.preset})`}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-slate-400">바인딩 인터페이스</span>
-              <span className="font-mono text-slate-200">
-                {status.boundInterfaceIp ?? 'Virtual Loopback'}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-slate-400">실행 권한</span>
-              <span className="inline-flex items-center gap-1 font-mono text-slate-200">
-                {status.isAdmin ? (
-                  <>
-                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-                    Administrator
-                  </>
-                ) : (
-                  'Standard User'
-                )}
-              </span>
-            </div>
+            {isLocalHost ? (
+              <>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">캡처 엔진</span>
+                  <span className="font-mono text-slate-200">
+                    {status.mode === 'live'
+                      ? 'Windows Raw Socket / ETW'
+                      : `Mock (${status.preset})`}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">바인딩 인터페이스</span>
+                  <span className="font-mono text-slate-200">
+                    {status.boundInterfaceIp ?? 'Virtual Loopback'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">실행 권한</span>
+                  <span className="inline-flex items-center gap-1 font-mono text-slate-200">
+                    {status.isAdmin ? (
+                      <>
+                        <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                        Administrator
+                      </>
+                    ) : (
+                      'Standard User'
+                    )}
+                  </span>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">전송 방식</span>
+                  <span className="font-mono text-slate-200 uppercase">
+                    {targetHost?.simulated ? 'Demo Simulation' : targetHost?.transport}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400 shrink-0">호스트 IP</span>
+                  <span className="font-mono text-slate-200 truncate">
+                    {targetHost?.hostIps.join(', ') || '—'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">원격 제어</span>
+                  <span className="font-mono text-slate-200">
+                    {canControlHost ? 'Enabled' : 'Read-Only'}
+                  </span>
+                </div>
+              </>
+            )}
             <div className="flex items-center justify-between">
               <span className="text-slate-400">활성 궤도 노드</span>
               <span className="font-mono tabular-nums text-slate-200">
-                {summary.activeProcesses} 위성 / {summary.activeRemoteStars} 별
+                {coreSummary.activeProcesses} 위성 / {coreSummary.activeRemoteStars} 별
               </span>
             </div>
           </div>
@@ -217,8 +291,9 @@ export function NodeInspector(): JSX.Element | null {
     if (selectedNode.kind === 'process') {
       const pidNum = Number(selectedNode.id);
       const proc =
-        processes.find((p) => String(p.pid) === selectedNode.id) ??
-        sceneBuffer.satellites.get(pidNum);
+        (targetHostId === activeHostId
+          ? processes.find((p) => String(p.pid) === selectedNode.id)
+          : undefined) ?? sceneBuffer.satellites.get(satKey(targetHostId, pidNum));
 
       if (!proc) {
         if (lastKillResult && lastKillResult.pid === pidNum && lastKillResult.success) {
@@ -242,10 +317,13 @@ export function NodeInspector(): JSX.Element | null {
 
       const totalRate = Math.max(1, proc.bytesInPerSec + proc.bytesOutPerSec);
       const inboundPct = Math.round((proc.bytesInPerSec / totalRate) * 100);
-      const killingPhase = killingPids[proc.pid];
+      const killingPhase = targetHostId === activeHostId ? killingPids[proc.pid] : undefined;
       const isKilling = killingPhase === 'incoming' || killingPhase === 'impacting';
-      const isProtectedPid = proc.pid === 0 || proc.pid === 4;
-      const isArmed = armedPid === proc.pid && !isKilling && !isProtectedPid;
+      const isProtectedPid =
+        (targetHost?.os ?? 'windows') === 'windows'
+          ? proc.pid === 0 || proc.pid === 4
+          : proc.pid <= 1;
+      const isArmed = armedPid === proc.pid && !isKilling && !isProtectedPid && canControlHost;
       const isFavProc = isFavoriteProcessName(favoriteProcesses, proc.name);
 
       return (
@@ -259,8 +337,10 @@ export function NodeInspector(): JSX.Element | null {
                 <div className="truncate text-sm font-bold text-slate-100">
                   {proc.name}
                 </div>
-                <div className="font-mono text-[11px] text-blue-300/90 tabular-nums">
-                  내궤도 위성 · PID {proc.pid}
+                <div className="flex items-center gap-1.5 font-mono text-[11px] text-blue-300/90 tabular-nums">
+                  <span>PID {proc.pid}</span>
+                  <span>·</span>
+                  <span className="truncate">{targetHost?.label ?? targetHostId}</span>
                 </div>
               </div>
             </div>
@@ -331,15 +411,24 @@ export function NodeInspector(): JSX.Element | null {
           </div>
 
           {/* 2-Step Armed Planet Collision Termination */}
-          {isReplay ? (
+          {isReplay && isLocalHost ? (
             renderReplaySafetyCard()
           ) : (
             <div className="rounded-xl border border-rose-500/25 bg-rose-950/20 p-2.5 space-y-2">
-              {isProtectedPid ? (
+              {!canControlHost ? (
                 <button
                   type="button"
                   disabled
-                  title="시스템 핵심 프로세스 (PID 0/4)는 종료할 수 없습니다."
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700/70 bg-slate-900/70 px-3 py-2 text-xs font-semibold text-slate-500 cursor-not-allowed"
+                >
+                  <ShieldAlert className="h-3.5 w-3.5" />
+                  <span>원격 제어 비활성화됨 (--disable-control)</span>
+                </button>
+              ) : isProtectedPid ? (
+                <button
+                  type="button"
+                  disabled
+                  title="시스템 핵심 프로세스는 종료할 수 없습니다."
                   className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700/70 bg-slate-900/70 px-3 py-2 text-xs font-semibold text-slate-500 cursor-not-allowed"
                 >
                   <ShieldAlert className="h-3.5 w-3.5" />
@@ -364,7 +453,7 @@ export function NodeInspector(): JSX.Element | null {
                     type="button"
                     onClick={() => {
                       setArmedPid(null);
-                      void killProcess(proc.pid, proc.name);
+                      void killProcess(proc.pid, proc.name, targetHostId);
                     }}
                     className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-400/80 bg-rose-600/35 px-3 py-2 text-xs font-bold text-rose-50 shadow-[0_0_18px_rgba(244,63,94,0.45)] transition hover:bg-rose-600/55 animate-pulse"
                   >
@@ -392,10 +481,14 @@ export function NodeInspector(): JSX.Element | null {
 
               <p className="text-[10px] leading-snug text-slate-400">
                 {isProtectedPid
-                  ? 'Windows 커널/시스템 프로세스(PID 0/4)는 안전을 위해 비활성화됩니다.'
-                  : status.mode === 'live'
-                    ? `실시간 모드: 실제 Windows 프로세스(PID ${proc.pid})에 종료 신호를 보냅니다.`
-                    : '시뮬레이션 모드: 가상 위성만 행성 충돌로 소멸되며 실제 PC 프로세스에는 영향이 없습니다.'}
+                  ? 'OS 커널/초기화 핵심 프로세스는 안전을 위해 비활성화됩니다.'
+                  : !isLocalHost
+                    ? targetHost?.simulated
+                      ? `데모 은하(${targetHost.label}): 가상 위성만 소멸됩니다.`
+                      : `원격 은하(${targetHost?.label ?? targetHostId}): 에이전트에 PID ${proc.pid} 종료를 요청합니다.`
+                    : status.mode === 'live'
+                      ? `실시간 모드: 실제 Windows 프로세스(PID ${proc.pid})에 종료 신호를 보냅니다.`
+                      : '시뮬레이션 모드: 가상 위성만 행성 충돌로 소멸되며 실제 PC 프로세스에는 영향이 없습니다.'}
               </p>
             </div>
           )}
@@ -405,11 +498,13 @@ export function NodeInspector(): JSX.Element | null {
 
     // Remote star / Black Hole inspector
     const remoteIp = selectedNode.id;
-    const blockedEntry = blockedIps[remoteIp];
-    const bhRuntime = sceneBuffer.blackHoles.get(remoteIp);
+    const key = starKey(targetHostId, remoteIp);
+    const blockedEntry = targetHostId === activeHostId ? blockedIps[remoteIp] : undefined;
+    const bhRuntime = sceneBuffer.blackHoles.get(key);
     const star =
-      remoteStars.find((s) => s.ip === remoteIp) ??
-      sceneBuffer.remoteStars.get(remoteIp);
+      (targetHostId === activeHostId
+        ? remoteStars.find((s) => s.ip === remoteIp)
+        : undefined) ?? sceneBuffer.remoteStars.get(key);
     const cachedHostname = sceneBuffer.hostnames.get(remoteIp) ?? null;
     const isFavRemote = favoriteRemotes.includes(remoteIp);
 
@@ -432,7 +527,8 @@ export function NodeInspector(): JSX.Element | null {
         blockedEntry?.blockedAtMs ?? bhRuntime?.blockedAtMs ?? nowTickMs;
       const isSimulated =
         blockedEntry?.simulated ?? bhRuntime?.simulated ?? status.mode === 'simulation';
-      const isDissolving = blockingIps[remoteIp] === 'dissolving';
+      const isDissolving =
+        targetHostId === activeHostId && blockingIps[remoteIp] === 'dissolving';
 
       return (
         <div className="space-y-3">
@@ -505,20 +601,22 @@ export function NodeInspector(): JSX.Element | null {
               </div>
             </div>
 
-            {isReplay ? (
+            {isReplay && isLocalHost ? (
               renderReplaySafetyCard()
             ) : (
               <>
                 <button
                   type="button"
-                  disabled={isDissolving}
+                  disabled={isDissolving || !canControlHost}
                   onClick={() => {
-                    void unblockRemoteIp(remoteIp);
+                    void unblockRemoteIp(remoteIp, targetHostId);
                   }}
                   className={`w-full inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
                     isDissolving
                       ? 'border-cyan-400/50 bg-cyan-500/20 text-cyan-200 cursor-wait animate-pulse'
-                      : 'border-cyan-400/55 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300/85 hover:bg-cyan-500/25 hover:shadow-[0_0_16px_rgba(34,211,238,0.28)]'
+                      : !canControlHost
+                        ? 'border-slate-700/70 bg-slate-900/70 text-slate-500 cursor-not-allowed'
+                        : 'border-cyan-400/55 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300/85 hover:bg-cyan-500/25 hover:shadow-[0_0_16px_rgba(34,211,238,0.28)]'
                   }`}
                 >
                   <ShieldOff className="h-3.5 w-3.5" />
@@ -532,7 +630,7 @@ export function NodeInspector(): JSX.Element | null {
                 <p className="text-[10px] leading-snug text-slate-400">
                   {isSimulated
                     ? '시뮬레이션 모드: 해제 시 화이트홀 복원 펄스와 함께 정상 항성 궤도로 복귀합니다.'
-                    : '실시간 모드: 해제 시 Windows 방화벽 인/아웃바운드 차단 규칙이 즉시 제거됩니다.'}
+                    : '실시간 모드: 해제 시 호스트 방화벽 차단 규칙이 즉시 제거됩니다.'}
                 </p>
               </>
             )}
@@ -600,11 +698,16 @@ export function NodeInspector(): JSX.Element | null {
 
     const hostname = star.hostname ?? cachedHostname;
     const protoMeta = PROTOCOL_META[star.primaryProtocol];
-    const ipProtection = classifyIpProtection(star.ip, status.boundInterfaceIp);
+    const ipProtection = classifyIpProtection(
+      star.ip,
+      isLocalHost ? status.boundInterfaceIp : targetHost?.hostIps[0],
+    );
     const isProtectedIp = ipProtection.level === 'protected';
     const isWarningIp = ipProtection.level === 'warning';
-    const isCollapsing = blockingIps[star.ip] === 'collapsing';
-    const isBlockArmed = armedIp === star.ip && !isCollapsing && !isProtectedIp;
+    const isCollapsing =
+      targetHostId === activeHostId && blockingIps[star.ip] === 'collapsing';
+    const isBlockArmed =
+      armedIp === star.ip && !isCollapsing && !isProtectedIp && canControlHost;
 
     return (
       <div className="space-y-3">
@@ -691,7 +794,7 @@ export function NodeInspector(): JSX.Element | null {
         </div>
 
         {/* 2-Step Armed Black Hole IP Block */}
-        {isReplay ? (
+        {isReplay && isLocalHost ? (
           renderReplaySafetyCard()
         ) : (
           <div className="rounded-xl border border-amber-500/30 bg-violet-950/20 p-2.5 space-y-2">
@@ -702,7 +805,16 @@ export function NodeInspector(): JSX.Element | null {
               </div>
             )}
 
-            {isProtectedIp ? (
+            {!canControlHost ? (
+              <button
+                type="button"
+                disabled
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700/70 bg-slate-900/70 px-3 py-2 text-xs font-semibold text-slate-500 cursor-not-allowed"
+              >
+                <ShieldAlert className="h-3.5 w-3.5" />
+                <span>원격 제어 비활성화됨 (--disable-control)</span>
+              </button>
+            ) : isProtectedIp ? (
               <button
                 type="button"
                 disabled
@@ -731,6 +843,7 @@ export function NodeInspector(): JSX.Element | null {
                       hostname,
                       subnetGroup: star.subnetGroup,
                       primaryProtocol: star.primaryProtocol,
+                      hostId: targetHostId,
                     });
                   }}
                   className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-400/80 bg-gradient-to-r from-violet-600/45 to-amber-600/45 px-3 py-2 text-xs font-bold text-amber-50 shadow-[0_0_18px_rgba(249,115,22,0.45)] transition hover:from-violet-600/65 hover:to-amber-600/65 animate-pulse"
@@ -760,11 +873,15 @@ export function NodeInspector(): JSX.Element | null {
             <p className="text-[10px] leading-snug text-slate-400">
               {isProtectedIp
                 ? ipProtection.reason
-                : status.mode === 'live'
-                  ? status.isAdmin
-                    ? '실시간 모드: Windows 방화벽 인/아웃바운드 규칙으로 차단하며 앱 종료 시 자동 원복됩니다.'
-                    : '실시간 모드: Windows 방화벽 차단에는 관리자 권한이 필요합니다. (차단 규칙은 앱 종료 시 자동 원복)'
-                  : '시뮬레이션 모드: 실제 Windows 방화벽은 변경하지 않으며, 가상 블랙홀을 생성해 패킷 흡수를 시뮬레이션합니다.'}
+                : !isLocalHost
+                  ? targetHost?.simulated
+                    ? `데모 은하(${targetHost.label}): 가상 블랙홀로 패킷 흡수를 시뮬레이션합니다.`
+                    : `원격 은하(${targetHost?.label ?? targetHostId}): 에이전트에 방화벽 차단을 요청합니다.`
+                  : status.mode === 'live'
+                    ? status.isAdmin
+                      ? '실시간 모드: Windows 방화벽 인/아웃바운드 규칙으로 차단하며 앱 종료 시 자동 원복됩니다.'
+                      : '실시간 모드: Windows 방화벽 차단에는 관리자 권한이 필요합니다. (차단 규칙은 앱 종료 시 자동 원복)'
+                    : '시뮬레이션 모드: 실제 Windows 방화벽은 변경하지 않으며, 가상 블랙홀을 생성해 패킷 흡수를 시뮬레이션합니다.'}
             </p>
           </div>
         )}
@@ -784,7 +901,14 @@ export function NodeInspector(): JSX.Element | null {
           <span className="font-mono text-xs font-semibold tracking-wider uppercase text-cyan-100 truncate">
             노드 인스펙터
           </span>
-          {isReplay && (
+          {targetHost && (
+            <span
+              className={`shrink-0 rounded border px-1.5 py-0.2 font-mono text-[9px] font-bold ${hostOsBadgeClass}`}
+            >
+              {targetHost.label} · {hostOsLabel}
+            </span>
+          )}
+          {isReplay && isLocalHost && (
             <span className="shrink-0 rounded-full border border-violet-400/50 bg-violet-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-violet-200">
               REPLAY 스냅샷
             </span>
@@ -802,17 +926,6 @@ export function NodeInspector(): JSX.Element | null {
 
       <div className="flex-1 min-h-0 overflow-y-auto cosmos-scrollbar p-3.5">
         {renderBody()}
-      </div>
-
-      <div className="p-3 border-t border-cyan-500/15 bg-slate-950/60">
-        <button
-          type="button"
-          onClick={() => selectNode(null)}
-          className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-cyan-400/40 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-100 transition hover:bg-cyan-500/25"
-        >
-          <RotateCcw className="h-3.5 w-3.5" />
-          <span>포커스 해제 (중심 복귀)</span>
-        </button>
       </div>
     </aside>
   );

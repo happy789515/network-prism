@@ -2,17 +2,21 @@ use crate::aggregator::spawn_aggregator_loop;
 use crate::capture::mock::{lookup_mock_hostname, lookup_mock_process_name, MockTrafficSource};
 use crate::capture::raw_socket::{is_process_elevated, RawSocketSource};
 use crate::capture::{CancelSignal, CaptureStartError, PacketSource};
+use crate::control::{is_protected_pid, kill_os_process};
 use crate::firewall::{
     add_windows_firewall_block, cleanup_stale_network_prism_rules, new_blocked_ip_map,
     remove_windows_firewall_block, validate_blockable_ip, BlockedIpEntry, BlockedIpMap,
 };
+use crate::hub::HostHub;
 use crate::mapper::{HostResolver, ProcessMapper};
 use crate::models::{
     now_epoch_ms, BlockIpResultDto, BlockedIpDto, CaptureHealth, CaptureMode, CaptureStatusDto,
-    KillProcessResultDto, PacketTickBatch, ProtocolKind, RawPacketMeta, SimulationPreset,
+    HostInfoDto, KillProcessResultDto, PacketTickBatch, ProtocolKind, RawPacketMeta,
+    RegisterHostRequestDto, SimulationPreset, LOCAL_HOST_ID,
 };
 use parking_lot::{Mutex, RwLock};
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::ipc::Channel;
@@ -33,6 +37,15 @@ pub struct AppState {
     mapper: Arc<ProcessMapper>,
     status: RwLock<CaptureStatusDto>,
     started: AtomicBool,
+    hosts_loaded: AtomicBool,
+    pub hub: Arc<HostHub>,
+}
+
+fn resolve_target_host_id(host_id: Option<String>) -> String {
+    host_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| LOCAL_HOST_ID.to_string())
 }
 
 impl AppState {
@@ -41,11 +54,13 @@ impl AppState {
         let initial_preset = SimulationPreset::DailyBrowsing;
         let is_admin = is_process_elevated();
         let blocked_ips = new_blocked_ip_map();
+        let channel_slot = Arc::new(RwLock::new(None));
+        let hub = Arc::new(HostHub::new(Arc::clone(&channel_slot)));
 
         Self {
             packet_tx,
             packet_rx: Mutex::new(Some(packet_rx)),
-            channel_slot: Arc::new(RwLock::new(None)),
+            channel_slot,
             reset_signal: Arc::new(Notify::new()),
             evict_queue: Arc::new(Mutex::new(Vec::new())),
             evict_ip_queue: Arc::new(Mutex::new(Vec::new())),
@@ -66,7 +81,23 @@ impl AppState {
                 message: Some("Simulation mode active".to_string()),
             }),
             started: AtomicBool::new(false),
+            hosts_loaded: AtomicBool::new(false),
+            hub,
         }
+    }
+
+    pub async fn init_hosts_and_start(&self, hosts_path: PathBuf) {
+        if self
+            .hosts_loaded
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let auto_connect_ids = self.hub.init_persistence(hosts_path);
+            for id in auto_connect_ids {
+                let _ = self.hub.connect_host(&id, None).await;
+            }
+        }
+        self.ensure_started();
     }
 
     pub fn ensure_started(&self) {
@@ -106,6 +137,7 @@ impl AppState {
     }
 
     pub fn shutdown(&self) {
+        self.hub.shutdown_sync();
         if let Some(cancel) = self.active_cancel.lock().take() {
             cancel.cancel();
         }
@@ -146,8 +178,10 @@ impl AppState {
         st.health = health;
         st.preset = self.mock_source.current_preset();
         st.is_admin = is_process_elevated();
-        st.bound_interface_ip = info.bound_interface_ip;
-        st.message = message;
+        st.bound_interface_ip = info.bound_interface_ip.clone();
+        st.message = message.clone();
+        self.hub
+            .update_local_host_status(true, st.bound_interface_ip.as_deref(), message);
         Ok(st.clone())
     }
 
@@ -162,8 +196,13 @@ impl AppState {
                 st.mode = CaptureMode::Live;
                 st.health = CaptureHealth::Running;
                 st.is_admin = is_process_elevated();
-                st.bound_interface_ip = info.bound_interface_ip;
-                st.message = info.detail;
+                st.bound_interface_ip = info.bound_interface_ip.clone();
+                st.message = info.detail.clone();
+                self.hub.update_local_host_status(
+                    false,
+                    st.bound_interface_ip.as_deref(),
+                    info.detail,
+                );
                 Ok(st.clone())
             }
             Err(CaptureStartError::ElevationRequired(msg)) => self.start_simulation_internal(
@@ -233,6 +272,7 @@ impl AppState {
             Ok(addr) => addr,
             Err(_) => {
                 return BlockIpResultDto {
+                    host_id: LOCAL_HOST_ID.to_string(),
                     ip: trimmed_ip,
                     hostname: clean_hostname,
                     success: false,
@@ -248,6 +288,7 @@ impl AppState {
             .and_then(|s| s.parse::<Ipv4Addr>().ok());
         if let Err(reason) = validate_blockable_ip(parsed_ip, bound_ip) {
             return BlockIpResultDto {
+                host_id: LOCAL_HOST_ID.to_string(),
                 ip: parsed_ip.to_string(),
                 hostname: clean_hostname,
                 success: false,
@@ -259,6 +300,7 @@ impl AppState {
 
         if let Some(existing) = self.blocked_ips.read().get(&parsed_ip) {
             return BlockIpResultDto {
+                host_id: LOCAL_HOST_ID.to_string(),
                 ip: parsed_ip.to_string(),
                 hostname: existing.hostname.clone().or(clean_hostname),
                 success: true,
@@ -290,6 +332,7 @@ impl AppState {
             );
             self.evict_ip_queue.lock().push(parsed_ip);
             return BlockIpResultDto {
+                host_id: LOCAL_HOST_ID.to_string(),
                 ip: parsed_ip.to_string(),
                 hostname: resolved_hostname,
                 success: true,
@@ -301,6 +344,7 @@ impl AppState {
 
         if !is_process_elevated() {
             return BlockIpResultDto {
+                host_id: LOCAL_HOST_ID.to_string(),
                 ip: parsed_ip.to_string(),
                 hostname: resolved_hostname,
                 success: false,
@@ -325,6 +369,7 @@ impl AppState {
                 );
                 self.evict_ip_queue.lock().push(parsed_ip);
                 BlockIpResultDto {
+                    host_id: LOCAL_HOST_ID.to_string(),
                     ip: parsed_ip.to_string(),
                     hostname: resolved_hostname,
                     success: true,
@@ -335,6 +380,7 @@ impl AppState {
                 }
             }
             Err(err) => BlockIpResultDto {
+                host_id: LOCAL_HOST_ID.to_string(),
                 ip: parsed_ip.to_string(),
                 hostname: resolved_hostname,
                 success: false,
@@ -352,6 +398,7 @@ impl AppState {
             Ok(addr) => addr,
             Err(_) => {
                 return BlockIpResultDto {
+                    host_id: LOCAL_HOST_ID.to_string(),
                     ip: trimmed_ip,
                     hostname: None,
                     success: false,
@@ -365,6 +412,7 @@ impl AppState {
         let existing = self.blocked_ips.read().get(&parsed_ip).cloned();
         let Some(entry) = existing else {
             return BlockIpResultDto {
+                host_id: LOCAL_HOST_ID.to_string(),
                 ip: parsed_ip.to_string(),
                 hostname: None,
                 success: true,
@@ -377,6 +425,7 @@ impl AppState {
         if entry.simulated {
             self.blocked_ips.write().remove(&parsed_ip);
             return BlockIpResultDto {
+                host_id: LOCAL_HOST_ID.to_string(),
                 ip: parsed_ip.to_string(),
                 hostname: entry.hostname,
                 success: true,
@@ -388,6 +437,7 @@ impl AppState {
 
         if !is_process_elevated() {
             return BlockIpResultDto {
+                host_id: LOCAL_HOST_ID.to_string(),
                 ip: parsed_ip.to_string(),
                 hostname: entry.hostname,
                 success: false,
@@ -402,6 +452,7 @@ impl AppState {
             Ok(()) => {
                 self.blocked_ips.write().remove(&parsed_ip);
                 BlockIpResultDto {
+                    host_id: LOCAL_HOST_ID.to_string(),
                     ip: parsed_ip.to_string(),
                     hostname: entry.hostname,
                     success: true,
@@ -411,6 +462,7 @@ impl AppState {
                 }
             }
             Err(err) => BlockIpResultDto {
+                host_id: LOCAL_HOST_ID.to_string(),
                 ip: parsed_ip.to_string(),
                 hostname: entry.hostname,
                 success: false,
@@ -432,6 +484,7 @@ impl AppState {
             if entry.simulated {
                 self.blocked_ips.write().remove(&entry.ip);
                 results.push(BlockIpResultDto {
+                    host_id: LOCAL_HOST_ID.to_string(),
                     ip: entry.ip.to_string(),
                     hostname: entry.hostname,
                     success: true,
@@ -441,6 +494,7 @@ impl AppState {
                 });
             } else if !is_process_elevated() {
                 results.push(BlockIpResultDto {
+                    host_id: LOCAL_HOST_ID.to_string(),
                     ip: entry.ip.to_string(),
                     hostname: entry.hostname,
                     success: false,
@@ -454,6 +508,7 @@ impl AppState {
                     Ok(()) => {
                         self.blocked_ips.write().remove(&entry.ip);
                         results.push(BlockIpResultDto {
+                            host_id: LOCAL_HOST_ID.to_string(),
                             ip: entry.ip.to_string(),
                             hostname: entry.hostname,
                             success: true,
@@ -465,6 +520,7 @@ impl AppState {
                     }
                     Err(err) => {
                         results.push(BlockIpResultDto {
+                            host_id: LOCAL_HOST_ID.to_string(),
                             ip: entry.ip.to_string(),
                             hostname: entry.hostname,
                             success: false,
@@ -481,15 +537,11 @@ impl AppState {
 
     pub fn kill_process(&self, pid: u32) -> KillProcessResultDto {
         let mode = self.status.read().mode;
-        if pid == 0 || pid == 4 || pid == std::process::id() {
-            let process_name = match pid {
-                0 => Some("System Idle Process".to_string()),
-                4 => Some("System".to_string()),
-                _ => Some("network-prism".to_string()),
-            };
+        if let Some(name) = is_protected_pid(pid) {
             return KillProcessResultDto {
+                host_id: LOCAL_HOST_ID.to_string(),
                 pid,
-                process_name,
+                process_name: Some(name),
                 success: false,
                 simulated: mode == CaptureMode::Simulation,
                 message: "시스템 핵심 프로세스 또는 Network Prism 자체는 종료할 수 없습니다."
@@ -502,6 +554,7 @@ impl AppState {
                 self.mock_source.kill_pid(pid);
                 self.evict_queue.lock().push(pid);
                 KillProcessResultDto {
+                    host_id: LOCAL_HOST_ID.to_string(),
                     pid,
                     process_name: lookup_mock_process_name(pid),
                     success: true,
@@ -509,120 +562,8 @@ impl AppState {
                     message: "시뮬레이션 프로세스가 행성 충돌로 소멸되었습니다.".to_string(),
                 }
             }
-            CaptureMode::Live => {
-                #[cfg(windows)]
-                {
-                    terminate_windows_process(pid, &self.evict_queue)
-                }
-                #[cfg(not(windows))]
-                {
-                    KillProcessResultDto {
-                        pid,
-                        process_name: None,
-                        success: false,
-                        simulated: false,
-                        message: "실제 프로세스 종료는 Windows 환경에서만 지원됩니다."
-                            .to_string(),
-                    }
-                }
-            }
+            CaptureMode::Live => kill_os_process(LOCAL_HOST_ID, pid, &self.evict_queue),
         }
-    }
-}
-
-#[cfg(windows)]
-fn query_windows_process_name(pid: u32) -> Option<String> {
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-        PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
-    let mut buf = vec![0u16; 512];
-    let mut len = buf.len() as u32;
-    let ok = unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-    };
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    ok.ok()?;
-    let full = String::from_utf16_lossy(&buf[..len as usize]);
-    let basename = full.rsplit(['\\', '/']).next().unwrap_or(&full);
-    if basename.is_empty() {
-        None
-    } else {
-        Some(basename.to_string())
-    }
-}
-
-#[cfg(windows)]
-fn terminate_windows_process(pid: u32, evict_queue: &Mutex<Vec<u32>>) -> KillProcessResultDto {
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
-    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-
-    let process_name = query_windows_process_name(pid);
-    match unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
-        Ok(handle) => {
-            let term_res = unsafe { TerminateProcess(handle, 1) };
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
-            match term_res {
-                Ok(()) => {
-                    evict_queue.lock().push(pid);
-                    KillProcessResultDto {
-                        pid,
-                        process_name,
-                        success: true,
-                        simulated: false,
-                        message: "실제 프로세스가 종료되었습니다.".to_string(),
-                    }
-                }
-                Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => KillProcessResultDto {
-                    pid,
-                    process_name,
-                    success: false,
-                    simulated: false,
-                    message: "접근이 거부되었습니다. 관리자 권한으로 실행하거나 보호된 시스템 프로세스인지 확인하세요.".to_string(),
-                },
-                Err(err) => KillProcessResultDto {
-                    pid,
-                    process_name,
-                    success: false,
-                    simulated: false,
-                    message: format!("프로세스 종료에 실패했습니다: {}", err.message()),
-                },
-            }
-        }
-        Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => KillProcessResultDto {
-            pid,
-            process_name,
-            success: false,
-            simulated: false,
-            message: "접근이 거부되었습니다. 관리자 권한으로 실행하거나 보호된 시스템 프로세스인지 확인하세요.".to_string(),
-        },
-        Err(err) if err.code() == ERROR_INVALID_PARAMETER.to_hresult() => KillProcessResultDto {
-            pid,
-            process_name,
-            success: false,
-            simulated: false,
-            message: "해당 프로세스를 찾을 수 없거나 이미 종료되었습니다.".to_string(),
-        },
-        Err(err) => KillProcessResultDto {
-            pid,
-            process_name,
-            success: false,
-            simulated: false,
-            message: format!("프로세스를 열 수 없습니다: {}", err.message()),
-        },
     }
 }
 
@@ -667,9 +608,15 @@ pub async fn set_simulation_preset(
 #[tauri::command]
 pub async fn kill_process(
     pid: u32,
+    host_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<KillProcessResultDto, String> {
-    Ok(state.kill_process(pid))
+    let target = resolve_target_host_id(host_id);
+    if target == LOCAL_HOST_ID {
+        Ok(state.kill_process(pid))
+    } else {
+        Ok(state.hub.kill_remote_process(&target, pid).await)
+    }
 }
 
 #[tauri::command]
@@ -683,8 +630,17 @@ pub async fn block_remote_ip(
     ip: String,
     hostname: Option<String>,
     primary_protocol: Option<ProtocolKind>,
+    host_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<BlockIpResultDto, String> {
+    let target = resolve_target_host_id(host_id);
+    if target != LOCAL_HOST_ID {
+        return Ok(state
+            .hub
+            .block_remote_ip(&target, ip, hostname, primary_protocol)
+            .await);
+    }
+
     let mode = state.status.read().mode;
     if mode == CaptureMode::Simulation {
         return Ok(state.block_remote_ip_sync(ip, hostname, primary_protocol));
@@ -700,6 +656,7 @@ pub async fn block_remote_ip(
         Ok(addr) => addr,
         Err(_) => {
             return Ok(BlockIpResultDto {
+                host_id: LOCAL_HOST_ID.to_string(),
                 ip: trimmed_ip,
                 hostname: clean_hostname,
                 success: false,
@@ -715,6 +672,7 @@ pub async fn block_remote_ip(
         .and_then(|s| s.parse::<Ipv4Addr>().ok());
     if let Err(reason) = validate_blockable_ip(parsed_ip, bound_ip) {
         return Ok(BlockIpResultDto {
+            host_id: LOCAL_HOST_ID.to_string(),
             ip: parsed_ip.to_string(),
             hostname: clean_hostname,
             success: false,
@@ -726,6 +684,7 @@ pub async fn block_remote_ip(
 
     if let Some(existing) = state.blocked_ips.read().get(&parsed_ip) {
         return Ok(BlockIpResultDto {
+            host_id: LOCAL_HOST_ID.to_string(),
             ip: parsed_ip.to_string(),
             hostname: existing.hostname.clone().or(clean_hostname),
             success: true,
@@ -737,6 +696,7 @@ pub async fn block_remote_ip(
 
     if !is_process_elevated() {
         return Ok(BlockIpResultDto {
+            host_id: LOCAL_HOST_ID.to_string(),
             ip: parsed_ip.to_string(),
             hostname: clean_hostname,
             success: false,
@@ -766,6 +726,7 @@ pub async fn block_remote_ip(
             );
             state.evict_ip_queue.lock().push(parsed_ip);
             Ok(BlockIpResultDto {
+                host_id: LOCAL_HOST_ID.to_string(),
                 ip: parsed_ip.to_string(),
                 hostname: clean_hostname,
                 success: true,
@@ -776,6 +737,7 @@ pub async fn block_remote_ip(
             })
         }
         Err(err) => Ok(BlockIpResultDto {
+            host_id: LOCAL_HOST_ID.to_string(),
             ip: parsed_ip.to_string(),
             hostname: clean_hostname,
             success: false,
@@ -789,14 +751,21 @@ pub async fn block_remote_ip(
 #[tauri::command]
 pub async fn unblock_remote_ip(
     ip: String,
+    host_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<BlockIpResultDto, String> {
+    let target = resolve_target_host_id(host_id);
+    if target != LOCAL_HOST_ID {
+        return Ok(state.hub.unblock_remote_ip(&target, ip).await);
+    }
+
     let trimmed_ip = ip.trim().to_string();
     let parsed_ip = match trimmed_ip.parse::<Ipv4Addr>() {
         Ok(addr) => addr,
         Err(_) => {
             let simulated = state.status.read().mode == CaptureMode::Simulation;
             return Ok(BlockIpResultDto {
+                host_id: LOCAL_HOST_ID.to_string(),
                 ip: trimmed_ip,
                 hostname: None,
                 success: false,
@@ -811,6 +780,7 @@ pub async fn unblock_remote_ip(
     let Some(entry) = existing else {
         let simulated = state.status.read().mode == CaptureMode::Simulation;
         return Ok(BlockIpResultDto {
+            host_id: LOCAL_HOST_ID.to_string(),
             ip: parsed_ip.to_string(),
             hostname: None,
             success: true,
@@ -823,6 +793,7 @@ pub async fn unblock_remote_ip(
     if entry.simulated {
         state.blocked_ips.write().remove(&parsed_ip);
         return Ok(BlockIpResultDto {
+            host_id: LOCAL_HOST_ID.to_string(),
             ip: parsed_ip.to_string(),
             hostname: entry.hostname,
             success: true,
@@ -834,6 +805,7 @@ pub async fn unblock_remote_ip(
 
     if !is_process_elevated() {
         return Ok(BlockIpResultDto {
+            host_id: LOCAL_HOST_ID.to_string(),
             ip: parsed_ip.to_string(),
             hostname: entry.hostname,
             success: false,
@@ -851,6 +823,7 @@ pub async fn unblock_remote_ip(
         Ok(()) => {
             state.blocked_ips.write().remove(&parsed_ip);
             Ok(BlockIpResultDto {
+                host_id: LOCAL_HOST_ID.to_string(),
                 ip: parsed_ip.to_string(),
                 hostname: entry.hostname,
                 success: true,
@@ -860,6 +833,7 @@ pub async fn unblock_remote_ip(
             })
         }
         Err(err) => Ok(BlockIpResultDto {
+            host_id: LOCAL_HOST_ID.to_string(),
             ip: parsed_ip.to_string(),
             hostname: entry.hostname,
             success: false,
@@ -872,8 +846,14 @@ pub async fn unblock_remote_ip(
 
 #[tauri::command]
 pub async fn clear_all_blocked_ips(
+    host_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<BlockIpResultDto>, String> {
+    let target = resolve_target_host_id(host_id);
+    if target != LOCAL_HOST_ID {
+        return Ok(state.hub.clear_remote_blocked_ips(&target).await);
+    }
+
     let entries: Vec<BlockedIpEntry> = state.blocked_ips.read().values().cloned().collect();
     if entries.is_empty() {
         return Ok(Vec::new());
@@ -885,6 +865,7 @@ pub async fn clear_all_blocked_ips(
         if entry.simulated {
             state.blocked_ips.write().remove(&entry.ip);
             results.push(BlockIpResultDto {
+                host_id: LOCAL_HOST_ID.to_string(),
                 ip: entry.ip.to_string(),
                 hostname: entry.hostname,
                 success: true,
@@ -901,6 +882,7 @@ pub async fn clear_all_blocked_ips(
         if !is_process_elevated() {
             for entry in live_entries {
                 results.push(BlockIpResultDto {
+                    host_id: LOCAL_HOST_ID.to_string(),
                     ip: entry.ip.to_string(),
                     hostname: entry.hostname,
                     success: false,
@@ -919,6 +901,7 @@ pub async fn clear_all_blocked_ips(
                         Ok(()) => {
                             blocked_ips.write().remove(&entry.ip);
                             out.push(BlockIpResultDto {
+                                host_id: LOCAL_HOST_ID.to_string(),
                                 ip: entry.ip.to_string(),
                                 hostname: entry.hostname,
                                 success: true,
@@ -930,6 +913,7 @@ pub async fn clear_all_blocked_ips(
                         }
                         Err(err) => {
                             out.push(BlockIpResultDto {
+                                host_id: LOCAL_HOST_ID.to_string(),
                                 ip: entry.ip.to_string(),
                                 hostname: entry.hostname,
                                 success: false,
@@ -954,8 +938,69 @@ pub async fn clear_all_blocked_ips(
 }
 
 #[tauri::command]
-pub fn get_blocked_ips(state: State<'_, AppState>) -> Vec<BlockedIpDto> {
-    state.get_blocked_ips()
+pub fn get_blocked_ips(
+    host_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Vec<BlockedIpDto> {
+    let target = resolve_target_host_id(host_id);
+    if target == LOCAL_HOST_ID {
+        state.get_blocked_ips()
+    } else {
+        state.hub.get_remote_blocked_ips(&target)
+    }
+}
+
+#[tauri::command]
+pub fn list_hosts(state: State<'_, AppState>) -> Vec<HostInfoDto> {
+    state.hub.list_hosts()
+}
+
+#[tauri::command]
+pub async fn register_host(
+    req: RegisterHostRequestDto,
+    state: State<'_, AppState>,
+) -> Result<HostInfoDto, String> {
+    let auto_connect = req.auto_connect;
+    let info = state.hub.register_host(req)?;
+    if auto_connect {
+        return state.hub.connect_host(&info.host_id, None).await;
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn remove_host(
+    host_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<HostInfoDto>, String> {
+    state.hub.remove_host(&host_id).await
+}
+
+#[tauri::command]
+pub async fn connect_host(
+    host_id: String,
+    ssh_password: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<HostInfoDto, String> {
+    state.hub.connect_host(&host_id, ssh_password).await
+}
+
+#[tauri::command]
+pub async fn disconnect_host(
+    host_id: String,
+    state: State<'_, AppState>,
+) -> Result<HostInfoDto, String> {
+    state.hub.disconnect_host(&host_id).await
+}
+
+#[tauri::command]
+pub async fn set_multi_galaxy_demo(
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<Vec<HostInfoDto>, String> {
+    state.ensure_started();
+    state.mock_source.set_demo_cross_traffic(enabled);
+    Ok(state.hub.set_multi_galaxy_demo(enabled))
 }
 
 #[tauri::command]
@@ -1023,6 +1068,7 @@ mod tests {
         let res = state.kill_process(14280);
         assert!(res.success);
         assert!(res.simulated);
+        assert_eq!(res.host_id, LOCAL_HOST_ID);
         assert_eq!(res.process_name.as_deref(), Some("chrome.exe"));
         assert_eq!(res.message, "시뮬레이션 프로세스가 행성 충돌로 소멸되었습니다.");
         assert!(state.mock_source.is_killed(14280));
@@ -1042,7 +1088,7 @@ mod tests {
             "224.0.0.1",
             "255.255.255.255",
             "169.254.1.10",
-            "192.168.1.42", // bound simulation interface IP
+            "192.168.1.42",
         ] {
             let res = state.block_remote_ip_sync(bad_ip.to_string(), None, None);
             assert!(!res.success, "expected refusal for {bad_ip}");
@@ -1063,13 +1109,13 @@ mod tests {
         assert!(r1.success);
         assert!(r1.simulated);
         assert!(r1.blocked);
+        assert_eq!(r1.host_id, LOCAL_HOST_ID);
         assert_eq!(r1.hostname.as_deref(), Some("edge.cloudflare.net"));
         assert!(state
             .evict_ip_queue
             .lock()
             .contains(&Ipv4Addr::new(104, 16, 132, 229)));
 
-        // Public DNS & private LAN IP (different from bound interface) are allowed
         let r2 = state.block_remote_ip_sync("1.1.1.1".to_string(), None, Some(ProtocolKind::Dns));
         assert!(r2.success);
         assert!(r2.blocked);
@@ -1077,17 +1123,14 @@ mod tests {
 
         assert_eq!(state.get_blocked_ips().len(), 2);
 
-        // Unblock one
         let u1 = state.unblock_remote_ip_sync("104.16.132.229".to_string());
         assert!(u1.success);
         assert!(!u1.blocked);
         assert_eq!(state.get_blocked_ips().len(), 1);
 
-        // Switching preset clears remaining blocked IPs
         state.switch_preset(SimulationPreset::WarpDownload);
         assert!(state.get_blocked_ips().is_empty());
 
-        // Block again and test clear_all_blocked_ips_sync
         let r3 = state.block_remote_ip_sync("8.8.8.8".to_string(), None, None);
         assert!(r3.success && r3.blocked);
         let cleared = state.clear_all_blocked_ips_sync();

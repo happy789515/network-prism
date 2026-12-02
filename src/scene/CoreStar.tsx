@@ -2,8 +2,15 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFrame } from '@react-three/fiber';
 import { Html } from '@react-three/drei';
 import * as THREE from 'three';
+import {
+  LOCAL_HOST_ID,
+  type HostConnectionHealth,
+  type HostInfoDto,
+} from '../types/network';
 import { sceneBuffer } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
+
+const REFERENCE_ORBIT_RADII = [8, 12, 16] as const;
 
 const CORE_VERTEX_SHADER = /* glsl */ `
   varying vec3 vNormal;
@@ -23,6 +30,9 @@ const CORE_FRAGMENT_SHADER = /* glsl */ `
   uniform float uTime;
   uniform float uPulse;
   uniform float uHighlight;
+  uniform vec3 uTintInner;
+  uniform vec3 uTintCore;
+  uniform vec3 uTintRim;
 
   varying vec3 vNormal;
   varying vec3 vViewDir;
@@ -41,12 +51,8 @@ const CORE_FRAGMENT_SHADER = /* glsl */ `
     float waveB = sin((vLocalPos.x + vLocalPos.y) * 5.2 - uTime * 2.4) * 0.5 + 0.5;
     float plasma = clamp(0.5 + 0.35 * waveA + 0.25 * waveB, 0.0, 1.0);
 
-    vec3 innerCore = vec3(1.15, 1.85, 2.45);
-    vec3 solarCyan = vec3(0.05, 1.45, 2.25);
-    vec3 rimViolet = vec3(0.45, 0.85, 2.55);
-
-    vec3 baseColor = mix(solarCyan, innerCore, plasma * 0.7 + ndotv * 0.3);
-    vec3 finalColor = mix(baseColor, rimViolet, fresnel * 0.65);
+    vec3 baseColor = mix(uTintCore, uTintInner, plasma * 0.7 + ndotv * 0.3);
+    vec3 finalColor = mix(baseColor, uTintRim, fresnel * 0.65);
 
     float intensity = (0.95 + uPulse * 0.45 + fresnel * 0.55) * uHighlight;
     gl_FragColor = vec4(finalColor * intensity, 1.0);
@@ -69,6 +75,7 @@ const CORONA_FRAGMENT_SHADER = /* glsl */ `
   uniform float uTime;
   uniform float uPulse;
   uniform float uHighlight;
+  uniform vec3 uCoronaColor;
 
   varying vec3 vNormal;
   varying vec3 vViewDir;
@@ -80,9 +87,8 @@ const CORONA_FRAGMENT_SHADER = /* glsl */ `
     float aura = pow(clamp(rim, 0.0, 1.0), 3.0);
     float shimmer = 0.9 + 0.1 * sin(uTime * 2.8);
 
-    vec3 coronaColor = vec3(0.08, 1.35, 2.15);
     float alpha = aura * (0.42 + uPulse * 0.24) * shimmer * uHighlight;
-    gl_FragColor = vec4(coronaColor * (1.2 + uPulse * 0.4), clamp(alpha, 0.0, 0.85));
+    gl_FragColor = vec4(uCoronaColor * (1.2 + uPulse * 0.4), clamp(alpha, 0.0, 0.85));
   }
 `;
 
@@ -184,13 +190,109 @@ const CHRONO_INNER_FRAGMENT_SHADER = /* glsl */ `
   }
 `;
 
-/**
- * Central glowing `My PC` star at `(0, 0, 0)` with animated plasma & Fresnel corona,
- * plus a Holographic Chrono-Ring during DVR replay/time-freeze.
- * Clickable to select `{ kind: 'core', id: 'core' }`.
- */
-export function CoreStar(): JSX.Element {
-  const groupRef = useRef<THREE.Group>(null);
+interface GalaxyTheme {
+  inner: [number, number, number];
+  core: [number, number, number];
+  rim: [number, number, number];
+  corona: [number, number, number];
+  ringColor: string;
+  reticleSelected: string;
+  reticleHover: string;
+  dimmed: boolean;
+}
+
+function getGalaxyTheme(host: HostInfoDto): GalaxyTheme {
+  const isOffline =
+    host.health === 'disconnected' ||
+    host.health === 'error' ||
+    host.health === 'auth-failed';
+
+  if (isOffline) {
+    return {
+      inner: [0.55, 0.65, 0.82],
+      core: [0.28, 0.36, 0.48],
+      rim: [0.4, 0.5, 0.66],
+      corona: [0.25, 0.34, 0.46],
+      ringColor: '#475569',
+      reticleSelected: '#94a3b8',
+      reticleHover: '#64748b',
+      dimmed: true,
+    };
+  }
+
+  if (host.hostId === LOCAL_HOST_ID) {
+    return {
+      inner: [1.15, 1.85, 2.45],
+      core: [0.05, 1.45, 2.25],
+      rim: [0.45, 0.85, 2.55],
+      corona: [0.08, 1.35, 2.15],
+      ringColor: '#38bdf8',
+      reticleSelected: '#00F0FF',
+      reticleHover: '#7dd3fc',
+      dimmed: false,
+    };
+  }
+
+  if (host.os === 'linux') {
+    return {
+      inner: [1.15, 2.35, 1.75],
+      core: [0.08, 1.95, 1.22],
+      rim: [0.25, 2.35, 1.65],
+      corona: [0.12, 1.85, 1.15],
+      ringColor: '#34d399',
+      reticleSelected: '#10b981',
+      reticleHover: '#6ee7b7',
+      dimmed: false,
+    };
+  }
+
+  // Remote Windows -> Electric Sky
+  return {
+    inner: [1.25, 1.85, 2.55],
+    core: [0.18, 1.18, 2.45],
+    rim: [0.42, 0.72, 2.55],
+    corona: [0.22, 1.15, 2.35],
+    ringColor: '#60a5fa',
+    reticleSelected: '#38bdf8',
+    reticleHover: '#93c5fd',
+    dimmed: false,
+  };
+}
+
+function getHealthDotClass(health: HostConnectionHealth): string {
+  switch (health) {
+    case 'connected':
+      return 'bg-emerald-400 shadow-[0_0_6px_#34d399]';
+    case 'simulated':
+      return 'bg-cyan-400 shadow-[0_0_6px_#22d3ee]';
+    case 'connecting':
+      return 'bg-amber-400 shadow-[0_0_6px_#fbbf24] animate-pulse';
+    case 'auth-failed':
+    case 'error':
+      return 'bg-rose-400 shadow-[0_0_6px_#fb7185]';
+    case 'disconnected':
+    default:
+      return 'bg-slate-500';
+  }
+}
+
+interface GalaxyCoreStarProps {
+  host: HostInfoDto;
+  sphereGeometry: THREE.SphereGeometry;
+  coronaGeometry: THREE.SphereGeometry;
+  reticleGeometry: THREE.RingGeometry;
+  referenceRingGeometries: THREE.TorusGeometry[];
+}
+
+function GalaxyCoreStar({
+  host,
+  sphereGeometry,
+  coronaGeometry,
+  reticleGeometry,
+  referenceRingGeometries,
+}: GalaxyCoreStarProps): JSX.Element {
+  const isLocal = host.hostId === LOCAL_HOST_ID;
+
   const coronaMeshRef = useRef<THREE.Mesh>(null);
   const ringRef = useRef<THREE.Mesh>(null);
   const chronoGroupRef = useRef<THREE.Group>(null);
@@ -202,15 +304,27 @@ export function CoreStar(): JSX.Element {
   const [hovered, setHovered] = useState(false);
 
   const selectedNode = usePrismStore((s) => s.selectedNode);
-  const isSelected = selectedNode?.kind === 'core';
+  const activeHostId = usePrismStore((s) => s.activeHostId);
+  const viewMode = usePrismStore((s) => s.viewMode);
+
+  const isSelected =
+    selectedNode?.kind === 'core' &&
+    (selectedNode.hostId ?? selectedNode.id) === host.hostId;
   const hasOtherSelection = selectedNode !== null && !isSelected;
+  const isActiveGalaxy = activeHostId === host.hostId && viewMode === 'galaxy';
+
+  const theme = useMemo(() => getGalaxyTheme(host), [host]);
 
   const coreUniforms = useMemo(
     () => ({
       uTime: { value: 0 },
       uPulse: { value: 0.2 },
       uHighlight: { value: 1.0 },
+      uTintInner: { value: new THREE.Vector3(...theme.inner) },
+      uTintCore: { value: new THREE.Vector3(...theme.core) },
+      uTintRim: { value: new THREE.Vector3(...theme.rim) },
     }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
@@ -219,11 +333,22 @@ export function CoreStar(): JSX.Element {
       uTime: { value: 0 },
       uPulse: { value: 0.2 },
       uHighlight: { value: 1.0 },
+      uCoronaColor: { value: new THREE.Vector3(...theme.corona) },
     }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
+  useEffect(() => {
+    coreUniforms.uTintInner.value.set(...theme.inner);
+    coreUniforms.uTintCore.value.set(...theme.core);
+    coreUniforms.uTintRim.value.set(...theme.rim);
+    coronaUniforms.uCoronaColor.value.set(...theme.corona);
+  }, [theme, coreUniforms, coronaUniforms]);
+
   const chronoAssets = useMemo(() => {
+    if (!isLocal) return null;
+
     const outerGeo = new THREE.RingGeometry(3.95, 4.55, 96);
     const outerUniforms = {
       uTime: { value: 0 },
@@ -267,40 +392,54 @@ export function CoreStar(): JSX.Element {
       innerMat,
       innerUniforms,
     };
-  }, []);
+  }, [isLocal]);
 
   useEffect(() => {
     return () => {
       document.body.style.cursor = 'auto';
-      chronoAssets.outerGeo.dispose();
-      chronoAssets.outerMat.dispose();
-      chronoAssets.innerGeo.dispose();
-      chronoAssets.innerMat.dispose();
+      if (chronoAssets) {
+        chronoAssets.outerGeo.dispose();
+        chronoAssets.outerMat.dispose();
+        chronoAssets.innerGeo.dispose();
+        chronoAssets.innerMat.dispose();
+      }
     };
   }, [chronoAssets]);
 
   useFrame((_, delta) => {
     const dt = Math.min(delta, 0.05);
-    const timeScale = sceneBuffer.replayMode
-      ? sceneBuffer.replayPaused
-        ? 0.12
-        : sceneBuffer.playbackSpeed
-      : 1.0;
+    const timeScale =
+      isLocal && sceneBuffer.replayMode
+        ? sceneBuffer.replayPaused
+          ? 0.12
+          : sceneBuffer.playbackSpeed
+        : 1.0;
     coreTimeRef.current += dt * timeScale;
     const coreTime = coreTimeRef.current;
 
-    const summary = sceneBuffer.latestSummary;
-    const totalRate = summary.bytesInPerSec + summary.bytesOutPerSec;
+    const summary =
+      sceneBuffer.hostSummaries.get(host.hostId) ??
+      (isLocal ? sceneBuffer.latestSummary : undefined);
+    const totalRate = summary ? summary.bytesInPerSec + summary.bytesOutPerSec : 0;
     const normalizedRate = Math.min(Math.log10(1 + totalRate) / 7.5, 1.25);
 
     smoothPulseRef.current = THREE.MathUtils.lerp(
       smoothPulseRef.current,
-      0.15 + normalizedRate * 0.85,
+      theme.dimmed ? 0.05 : 0.15 + normalizedRate * 0.85,
       1 - Math.exp(-dt * 4.5),
     );
 
     const pulse = smoothPulseRef.current;
-    const highlightTarget = isSelected ? 1.22 : hasOtherSelection ? 0.68 : hovered ? 1.12 : 1.0;
+    const baseHighlight = isSelected
+      ? 1.24
+      : hasOtherSelection
+        ? 0.68
+        : hovered
+          ? 1.14
+          : isActiveGalaxy
+            ? 1.04
+            : 0.96;
+    const highlightTarget = theme.dimmed ? baseHighlight * 0.58 : baseHighlight;
 
     coreUniforms.uTime.value = coreTime;
     coreUniforms.uPulse.value = pulse;
@@ -323,48 +462,76 @@ export function CoreStar(): JSX.Element {
       ringRef.current.rotation.z = coreTime * 0.35;
     }
 
-    const mixTarget = sceneBuffer.replayMode ? 1 : 0;
-    chronoMixRef.current = THREE.MathUtils.lerp(
-      chronoMixRef.current,
-      mixTarget,
-      1 - Math.exp(-dt * 8),
-    );
-    const pausedTarget = sceneBuffer.replayPaused ? 1 : 0;
-    chronoPausedRef.current = THREE.MathUtils.lerp(
-      chronoPausedRef.current,
-      pausedTarget,
-      1 - Math.exp(-dt * 10),
-    );
+    if (chronoAssets) {
+      const mixTarget = sceneBuffer.replayMode ? 1 : 0;
+      chronoMixRef.current = THREE.MathUtils.lerp(
+        chronoMixRef.current,
+        mixTarget,
+        1 - Math.exp(-dt * 8),
+      );
+      const pausedTarget = sceneBuffer.replayPaused ? 1 : 0;
+      chronoPausedRef.current = THREE.MathUtils.lerp(
+        chronoPausedRef.current,
+        pausedTarget,
+        1 - Math.exp(-dt * 10),
+      );
 
-    const pulseAgeSec = performance.now() / 1000 - sceneBuffer.temporalPulseSec;
-    const seekPulse =
-      pulseAgeSec >= 0 && pulseAgeSec < 0.85 ? 1.0 - pulseAgeSec / 0.85 : 0.0;
+      const pulseAgeSec = performance.now() / 1000 - sceneBuffer.temporalPulseSec;
+      const seekPulse =
+        pulseAgeSec >= 0 && pulseAgeSec < 0.85 ? 1.0 - pulseAgeSec / 0.85 : 0.0;
 
-    if (chronoGroupRef.current) {
-      chronoGroupRef.current.visible = chronoMixRef.current > 0.01;
-    }
+      if (chronoGroupRef.current) {
+        chronoGroupRef.current.visible = chronoMixRef.current > 0.01;
+      }
 
-    chronoAssets.outerUniforms.uTime.value = coreTime;
-    chronoAssets.outerUniforms.uMix.value = chronoMixRef.current;
-    chronoAssets.outerUniforms.uPaused.value = chronoPausedRef.current;
-    chronoAssets.outerUniforms.uSeekPulse.value = seekPulse;
+      chronoAssets.outerUniforms.uTime.value = coreTime;
+      chronoAssets.outerUniforms.uMix.value = chronoMixRef.current;
+      chronoAssets.outerUniforms.uPaused.value = chronoPausedRef.current;
+      chronoAssets.outerUniforms.uSeekPulse.value = seekPulse;
 
-    chronoAssets.innerUniforms.uTime.value = coreTime;
-    chronoAssets.innerUniforms.uMix.value = chronoMixRef.current;
-    chronoAssets.innerUniforms.uPaused.value = chronoPausedRef.current;
+      chronoAssets.innerUniforms.uTime.value = coreTime;
+      chronoAssets.innerUniforms.uMix.value = chronoMixRef.current;
+      chronoAssets.innerUniforms.uPaused.value = chronoPausedRef.current;
 
-    if (innerChronoRef.current) {
-      innerChronoRef.current.rotation.z = -coreTime * 0.55;
+      if (innerChronoRef.current) {
+        innerChronoRef.current.rotation.z = -coreTime * 0.55;
+      }
     }
   });
 
+  const osLabel = host.os === 'linux' ? 'LINUX' : 'WIN';
+  const ringOpacity = theme.dimmed ? 0.05 : isActiveGalaxy ? 0.13 : 0.08;
+
   return (
-    <group ref={groupRef} position={[0, 0, 0]}>
-      {/* Central photosphere core */}
+    <group position={host.galaxyOrigin}>
+      {/* 3 concentric ecliptic reference orbit rings (r = 8, 12, 16) per galaxy */}
+      <group name={`reference-orbit-rings-${host.hostId}`}>
+        {referenceRingGeometries.map((geo, i) => (
+          <mesh
+            key={REFERENCE_ORBIT_RADII[i]}
+            geometry={geo}
+            rotation={[Math.PI / 2, 0, 0]}
+            raycast={() => null}
+          >
+            <meshBasicMaterial
+              color={theme.ringColor}
+              transparent
+              opacity={ringOpacity}
+              depthWrite={false}
+              toneMapped={false}
+            />
+          </mesh>
+        ))}
+      </group>
+
+      {/* Photosphere core */}
       <mesh
+        geometry={sphereGeometry}
         onClick={(e) => {
           e.stopPropagation();
-          usePrismStore.getState().selectNode({ kind: 'core', id: 'core' });
+          const store = usePrismStore.getState();
+          store.selectNode({ kind: 'core', id: host.hostId, hostId: host.hostId });
+          store.focusGalaxy(host.hostId);
         }}
         onPointerOver={(e) => {
           e.stopPropagation();
@@ -376,7 +543,6 @@ export function CoreStar(): JSX.Element {
           document.body.style.cursor = 'auto';
         }}
       >
-        <sphereGeometry args={[2.05, 48, 48]} />
         <shaderMaterial
           vertexShader={CORE_VERTEX_SHADER}
           fragmentShader={CORE_FRAGMENT_SHADER}
@@ -386,8 +552,7 @@ export function CoreStar(): JSX.Element {
       </mesh>
 
       {/* Outer Fresnel corona aura */}
-      <mesh ref={coronaMeshRef} raycast={() => null}>
-        <sphereGeometry args={[3.15, 32, 32]} />
+      <mesh ref={coronaMeshRef} geometry={coronaGeometry} raycast={() => null}>
         <shaderMaterial
           vertexShader={CORONA_VERTEX_SHADER}
           fragmentShader={CORONA_FRAGMENT_SHADER}
@@ -402,10 +567,14 @@ export function CoreStar(): JSX.Element {
 
       {/* Selection / hover orbital reticle */}
       {(isSelected || hovered) && (
-        <mesh ref={ringRef} rotation={[Math.PI / 2, 0, 0]} raycast={() => null}>
-          <ringGeometry args={[3.45, 3.62, 64]} />
+        <mesh
+          ref={ringRef}
+          geometry={reticleGeometry}
+          rotation={[Math.PI / 2, 0, 0]}
+          raycast={() => null}
+        >
           <meshBasicMaterial
-            color={isSelected ? '#00F0FF' : '#7dd3fc'}
+            color={isSelected ? theme.reticleSelected : theme.reticleHover}
             transparent
             opacity={isSelected ? 0.85 : 0.45}
             side={THREE.DoubleSide}
@@ -415,35 +584,100 @@ export function CoreStar(): JSX.Element {
         </mesh>
       )}
 
-      {/* Holographic Chrono-Ring VFX (visible during DVR replay / time-freeze) */}
-      <group ref={chronoGroupRef} visible={false}>
-        <mesh
-          geometry={chronoAssets.outerGeo}
-          material={chronoAssets.outerMat}
-          rotation={[Math.PI / 2, 0, 0]}
-          raycast={() => null}
-        />
-        <mesh
-          ref={innerChronoRef}
-          geometry={chronoAssets.innerGeo}
-          material={chronoAssets.innerMat}
-          rotation={[Math.PI / 2 + 0.22, 0.14, 0]}
-          raycast={() => null}
-        />
-      </group>
+      {/* Holographic Chrono-Ring VFX (ONLY on 'local' during DVR replay / time-freeze) */}
+      {chronoAssets && (
+        <group ref={chronoGroupRef} visible={false}>
+          <mesh
+            geometry={chronoAssets.outerGeo}
+            material={chronoAssets.outerMat}
+            rotation={[Math.PI / 2, 0, 0]}
+            raycast={() => null}
+          />
+          <mesh
+            ref={innerChronoRef}
+            geometry={chronoAssets.innerGeo}
+            material={chronoAssets.innerMat}
+            rotation={[Math.PI / 2 + 0.22, 0.14, 0]}
+            raycast={() => null}
+          />
+        </group>
+      )}
 
-      {/* Crisp screen-space label */}
-      <Html position={[0, -3.2, 0]} center zIndexRange={[5, 0]} style={{ pointerEvents: 'none' }}>
+      {/* Crisp screen-space galaxy core label with OS badge & health dot */}
+      <Html position={[0, -3.3, 0]} center zIndexRange={[5, 0]} style={{ pointerEvents: 'none' }}>
         <div
-          className={`px-2 py-0.5 rounded font-mono text-[10px] tracking-[0.18em] whitespace-nowrap border transition-colors ${
+          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded font-mono text-[10px] tracking-[0.12em] whitespace-nowrap border transition-colors ${
             isSelected
-              ? 'bg-cyan-950/85 text-cyan-200 border-cyan-400/70 shadow-[0_0_12px_rgba(0,240,255,0.45)]'
-              : 'bg-slate-950/65 text-cyan-300/80 border-cyan-500/25'
+              ? 'bg-cyan-950/90 text-cyan-100 border-cyan-400/75 shadow-[0_0_12px_rgba(0,240,255,0.45)]'
+              : theme.dimmed
+                ? 'bg-slate-950/65 text-slate-400 border-slate-700/50'
+                : host.os === 'linux' && !isLocal
+                  ? 'bg-slate-950/75 text-emerald-200/90 border-emerald-500/35'
+                  : 'bg-slate-950/75 text-cyan-200/90 border-cyan-500/30'
           }`}
         >
-          MY PC
+          <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${getHealthDotClass(host.health)}`} />
+          <span className="font-semibold">{host.label}</span>
+          <span
+            className={`rounded px-1 py-0 text-[8px] font-bold tracking-wider border ${
+              host.os === 'linux'
+                ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
+                : 'border-sky-400/40 bg-sky-500/15 text-sky-300'
+            }`}
+          >
+            {osLabel}
+          </span>
         </div>
       </Html>
+    </group>
+  );
+}
+
+/**
+ * Multi-galaxy core stars rendered at each host's `galaxyOrigin` with OS shader tints,
+ * 3 ecliptic reference rings per galaxy, and Holographic Chrono-Ring DVR VFX on `'local'`.
+ */
+export function CoreStar(): JSX.Element {
+  const hosts = usePrismStore((s) => s.hosts);
+
+  const sharedAssets = useMemo(() => {
+    const sphereGeometry = new THREE.SphereGeometry(2.05, 48, 48);
+    const coronaGeometry = new THREE.SphereGeometry(3.15, 32, 32);
+    const reticleGeometry = new THREE.RingGeometry(3.45, 3.62, 64);
+    const referenceRingGeometries = REFERENCE_ORBIT_RADII.map(
+      (r) => new THREE.TorusGeometry(r, 0.018, 6, 128),
+    );
+    return {
+      sphereGeometry,
+      coronaGeometry,
+      reticleGeometry,
+      referenceRingGeometries,
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      sharedAssets.sphereGeometry.dispose();
+      sharedAssets.coronaGeometry.dispose();
+      sharedAssets.reticleGeometry.dispose();
+      for (let i = 0; i < sharedAssets.referenceRingGeometries.length; i += 1) {
+        sharedAssets.referenceRingGeometries[i].dispose();
+      }
+    };
+  }, [sharedAssets]);
+
+  return (
+    <group name="galaxy-core-stars">
+      {hosts.map((host) => (
+        <GalaxyCoreStar
+          key={host.hostId}
+          host={host}
+          sphereGeometry={sharedAssets.sphereGeometry}
+          coronaGeometry={sharedAssets.coronaGeometry}
+          reticleGeometry={sharedAssets.reticleGeometry}
+          referenceRingGeometries={sharedAssets.referenceRingGeometries}
+        />
+      ))}
     </group>
   );
 }

@@ -1,16 +1,18 @@
 use crate::capture::{CancelSignal, CaptureStartError, CaptureStartInfo, PacketSource};
-use crate::models::{now_epoch_ms, PacketDirection, ProtocolKind, RawPacketMeta};
+#[cfg(windows)]
+use crate::models::now_epoch_ms;
+use crate::models::{PacketDirection, ProtocolKind, RawPacketMeta};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use tokio::sync::mpsc;
 
 pub const SIO_RCVALL: u32 = 0x9800_0001;
 pub const RCVALL_ON: u32 = 1;
 
-/// Safe, zero-panic, header-only IPv4 + L4 (TCP/UDP/ICMP) parser.
+/// Safe, zero-panic, header-only IPv4 + L4 (TCP/UDP/ICMP) parser for one or more local IPs.
 /// Strictly inspects ONLY L3/L4 header fields and never reads application payload bytes (Rule 3).
-pub fn parse_ipv4_packet(
+pub fn parse_ipv4_packet_for_ips(
     buf: &[u8],
-    local_ip: Ipv4Addr,
+    local_ips: &[Ipv4Addr],
     timestamp_ms: u64,
 ) -> Option<RawPacketMeta> {
     let v_ihl = *buf.first()?;
@@ -38,10 +40,15 @@ pub fn parse_ipv4_packet(
         *buf.get(19)?,
     );
 
-    let direction = if src_ip == local_ip {
+    let src_is_local = local_ips.contains(&src_ip);
+    let dst_is_local = local_ips.contains(&dst_ip);
+
+    let direction = if src_is_local && !dst_is_local {
         PacketDirection::Outbound
-    } else if dst_ip == local_ip || dst_ip.is_multicast() || dst_ip.is_broadcast() {
+    } else if dst_is_local || dst_ip.is_multicast() || dst_ip.is_broadcast() {
         PacketDirection::Inbound
+    } else if src_is_local {
+        PacketDirection::Outbound
     } else {
         return None;
     };
@@ -90,6 +97,15 @@ pub fn parse_ipv4_packet(
     })
 }
 
+/// Safe, zero-panic, header-only IPv4 + L4 (TCP/UDP/ICMP) parser for a single bound local IP.
+pub fn parse_ipv4_packet(
+    buf: &[u8],
+    local_ip: Ipv4Addr,
+    timestamp_ms: u64,
+) -> Option<RawPacketMeta> {
+    parse_ipv4_packet_for_ips(buf, &[local_ip], timestamp_ms)
+}
+
 pub fn detect_active_local_ipv4() -> Option<Ipv4Addr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("1.1.1.1:80").ok()?;
@@ -99,12 +115,30 @@ pub fn detect_active_local_ipv4() -> Option<Ipv4Addr> {
     }
 }
 
+pub fn detect_local_ipv4s() -> Vec<Ipv4Addr> {
+    let mut ips = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        ips.extend(crate::capture::linux_raw::detect_linux_ipv4s());
+    }
+    if let Some(primary) = detect_active_local_ipv4() {
+        if !ips.contains(&primary) {
+            ips.insert(0, primary);
+        }
+    }
+    ips
+}
+
 pub fn is_process_elevated() -> bool {
     #[cfg(windows)]
     {
         unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         false
     }
@@ -255,7 +289,6 @@ mod win_impl {
             )));
         }
 
-        // Configure 100ms receive timeout so cancellation checks run promptly
         let timeout_ms: u32 = 100;
         let _ = unsafe {
             setsockopt(
@@ -266,7 +299,6 @@ mod win_impl {
             )
         };
 
-        // Larger receive buffer to prevent drops during bursts
         let rcv_buf_size: i32 = 1024 * 1024;
         let _ = unsafe {
             setsockopt(
@@ -309,8 +341,6 @@ mod win_impl {
             .name("np-raw-socket".to_string())
             .spawn(move || {
                 let _guard = sock_guard;
-                // Only need enough bytes to read IPv4 (<=60B) + L4 header (<=20B).
-                // Note: WinSock SOCK_RAW returns full IP datagrams; we only inspect header slices.
                 let mut buf = vec![0u8; 2048];
                 while !cancel.is_cancelled() {
                     let n = unsafe { recv(_guard.0, &mut buf, SEND_RECV_FLAGS(0)) };
@@ -358,7 +388,7 @@ mod tests {
         let mut hdr = vec![0u8; (ihl_words as usize) * 4];
         hdr[0] = (4 << 4) | (ihl_words & 0x0f);
         hdr[2..4].copy_from_slice(&total_len.to_be_bytes());
-        hdr[8] = 64; // TTL
+        hdr[8] = 64;
         hdr[9] = proto;
         hdr[12..16].copy_from_slice(&src);
         hdr[16..20].copy_from_slice(&dst);
@@ -404,9 +434,8 @@ mod tests {
     #[test]
     fn parses_icmp_with_ipv4_options() {
         let local = Ipv4Addr::new(172, 16, 0, 5);
-        // IHL = 6 (24 bytes IPv4 header)
         let mut pkt = build_ipv4_header(6, 64, 1, [8, 8, 8, 8], [172, 16, 0, 5]);
-        pkt.extend_from_slice(&[8, 0, 0, 0, 0, 1, 0, 1]); // 8B ICMP
+        pkt.extend_from_slice(&[8, 0, 0, 0, 0, 1, 0, 1]);
 
         let meta = parse_ipv4_packet(&pkt, local, 3000).expect("valid icmp packet");
         assert_eq!(meta.protocol, ProtocolKind::Icmp);
@@ -421,22 +450,18 @@ mod tests {
         assert!(parse_ipv4_packet(&[], local, 0).is_none());
         assert!(parse_ipv4_packet(&[0x45; 10], local, 0).is_none());
 
-        // IPv6 version nibble
         let mut v6 = vec![0u8; 40];
         v6[0] = 0x60;
         assert!(parse_ipv4_packet(&v6, local, 0).is_none());
 
-        // Invalid IHL < 5
         let mut bad_ihl = vec![0u8; 40];
         bad_ihl[0] = 0x42;
         assert!(parse_ipv4_packet(&bad_ihl, local, 0).is_none());
 
-        // Truncated TCP (<20B L4)
         let mut trunc_tcp = build_ipv4_header(5, 30, 6, [192, 168, 1, 10], [1, 1, 1, 1]);
         trunc_tcp.extend_from_slice(&[0u8; 10]);
         assert!(parse_ipv4_packet(&trunc_tcp, local, 0).is_none());
 
-        // Truncated UDP (<8B L4)
         let mut trunc_udp = build_ipv4_header(5, 24, 17, [192, 168, 1, 10], [1, 1, 1, 1]);
         trunc_udp.extend_from_slice(&[0u8; 4]);
         assert!(parse_ipv4_packet(&trunc_udp, local, 0).is_none());
