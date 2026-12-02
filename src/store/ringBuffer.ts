@@ -6,6 +6,12 @@ import type {
   RemoteStarDto,
   TickSummaryDto,
 } from '../types/network';
+import { clearLinkActivity } from '../scene/prismPalette';
+
+export interface PendingPhotonEntry extends PhotonSpawnDto {
+  ageOffsetSec?: number;
+  spawnSimTimeSec?: number;
+}
 
 export interface SelectedNodeRef {
   kind: 'core' | 'process' | 'remote';
@@ -72,7 +78,7 @@ export interface PlanetCollisionEvent {
 }
 
 export interface PrismSceneBuffer {
-  pendingPhotons: PhotonSpawnDto[];
+  pendingPhotons: PendingPhotonEntry[];
   satellites: Map<number, SatelliteRuntime>;
   remoteStars: Map<string, RemoteStarRuntime>;
   blackHoles: Map<string, BlackHoleRuntime>;
@@ -82,6 +88,13 @@ export interface PrismSceneBuffer {
   destroyedPids: Map<number, number>;
   cameraShakeUntilSec: number;
   cameraShakeIntensity: number;
+  cosmosTimeSec: number;
+  liveCosmosTimeSec: number;
+  replayMode: boolean;
+  replayPaused: boolean;
+  playbackSpeed: number;
+  photonPoolResetSeq: number;
+  temporalPulseSec: number;
 }
 
 export const sceneBuffer: PrismSceneBuffer = {
@@ -102,6 +115,13 @@ export const sceneBuffer: PrismSceneBuffer = {
   destroyedPids: new Map(),
   cameraShakeUntilSec: 0,
   cameraShakeIntensity: 0,
+  cosmosTimeSec: 0,
+  liveCosmosTimeSec: 0,
+  replayMode: false,
+  replayPaused: false,
+  playbackSpeed: 1,
+  photonPoolResetSeq: 0,
+  temporalPulseSec: -999,
 };
 
 let nextCollisionSeq = 1;
@@ -272,6 +292,20 @@ export function clearAllBlackHoles(instant = false): void {
 
 let nextSatelliteSlot = 0;
 
+interface SatelliteOrbitParams {
+  orbitRadius: number;
+  orbitAngle: number;
+  orbitSpeed: number;
+  inclination: number;
+}
+
+const satelliteOrbitCache = new Map<number, SatelliteOrbitParams>();
+
+export function clearSatelliteOrbitCache(): void {
+  satelliteOrbitCache.clear();
+  nextSatelliteSlot = 0;
+}
+
 function hashFnv1a(input: string, seed = 0x811c9dc5): number {
   let hash = seed >>> 0;
   for (let i = 0; i < input.length; i += 1) {
@@ -315,23 +349,171 @@ export function computeStarPosition(ip: string, subnetGroup: string): [number, n
 }
 
 function createSatelliteRuntime(proc: ProcessNodeDto, nowMs: number): SatelliteRuntime {
-  const slot = nextSatelliteSlot;
-  nextSatelliteSlot += 1;
+  let orbit = satelliteOrbitCache.get(proc.pid);
+  if (!orbit) {
+    const slot = nextSatelliteSlot;
+    nextSatelliteSlot += 1;
 
-  const radialUnit = (slot * GOLDEN_RATIO_CONJUGATE) % 1;
-  const orbitRadius = 8 + radialUnit * 8;
-  const orbitAngle = (slot * GOLDEN_ANGLE) % (Math.PI * 2);
-  const orbitSpeed = 0.14 + (1 - radialUnit) * 0.18;
-  const inclination = (((slot * PLASTIC_CONSTANT_INV) % 1) - 0.5) * 0.32;
+    const radialUnit = (slot * GOLDEN_RATIO_CONJUGATE) % 1;
+    orbit = {
+      orbitRadius: 8 + radialUnit * 8,
+      orbitAngle: (slot * GOLDEN_ANGLE) % (Math.PI * 2),
+      orbitSpeed: 0.14 + (1 - radialUnit) * 0.18,
+      inclination: (((slot * PLASTIC_CONSTANT_INV) % 1) - 0.5) * 0.32,
+    };
+    satelliteOrbitCache.set(proc.pid, orbit);
+  }
 
   return {
     ...proc,
-    orbitRadius,
-    orbitAngle,
-    orbitSpeed,
-    inclination,
+    orbitRadius: orbit.orbitRadius,
+    orbitAngle: orbit.orbitAngle,
+    orbitSpeed: orbit.orbitSpeed,
+    inclination: orbit.inclination,
     lastSeenMs: nowMs,
   };
+}
+
+/**
+ * Replaces satellites, remoteStars, summary, cosmos clock, and pre-warmed photons
+ * for a DVR snapshot or live return without touching live blackHoles.
+ */
+export function applyReplaySnapshot(params: {
+  targetMs: number;
+  targetSimTimeSec: number;
+  summary: TickSummaryDto;
+  processes: ProcessNodeDto[];
+  remoteStars: RemoteStarDto[];
+  prewarmPhotons: PendingPhotonEntry[];
+}): void {
+  const { targetMs, targetSimTimeSec, summary, processes, remoteStars, prewarmPhotons } = params;
+
+  sceneBuffer.satellites.clear();
+  for (let i = 0; i < processes.length; i += 1) {
+    const proc = processes[i];
+    sceneBuffer.satellites.set(proc.pid, createSatelliteRuntime(proc, targetMs));
+  }
+
+  sceneBuffer.remoteStars.clear();
+  for (let i = 0; i < remoteStars.length; i += 1) {
+    const star = remoteStars[i];
+    const resolvedHostname = star.hostname ?? sceneBuffer.hostnames.get(star.ip) ?? null;
+    if (resolvedHostname) {
+      sceneBuffer.hostnames.set(star.ip, resolvedHostname);
+    }
+    const activeBh = sceneBuffer.blackHoles.get(star.ip);
+    if (activeBh && activeBh.dissolvingAtSec === null && !sceneBuffer.replayMode) {
+      if (resolvedHostname) {
+        activeBh.hostname = resolvedHostname;
+      }
+      continue;
+    }
+    const [x, y, z] = computeStarPosition(star.ip, star.subnetGroup);
+    sceneBuffer.remoteStars.set(star.ip, {
+      ...star,
+      hostname: resolvedHostname,
+      x,
+      y,
+      z,
+      lastSeenMs: targetMs,
+    });
+  }
+
+  sceneBuffer.latestSummary = summary;
+  sceneBuffer.cosmosTimeSec = targetSimTimeSec;
+  clearLinkActivity();
+  sceneBuffer.pendingPhotons = prewarmPhotons
+    .slice(0, MAX_PHOTON_QUEUE)
+    .map((p) => ({ ...p }));
+  sceneBuffer.photonPoolResetSeq += 1;
+}
+
+/**
+ * Ingests a single historical DVR frame during replay playback without touching blackHoles.
+ */
+export function ingestReplayFrame(params: {
+  targetMs: number;
+  targetSimTimeSec: number;
+  summary: TickSummaryDto;
+  photons: PhotonSpawnDto[];
+  keyProcesses: ProcessNodeDto[] | null;
+  keyRemoteStars: RemoteStarDto[] | null;
+}): void {
+  const { targetMs, targetSimTimeSec, summary, photons, keyProcesses, keyRemoteStars } = params;
+
+  sceneBuffer.latestSummary = summary;
+
+  if (keyProcesses !== null) {
+    const activePids = new Set<number>();
+    for (let i = 0; i < keyProcesses.length; i += 1) {
+      const proc = keyProcesses[i];
+      activePids.add(proc.pid);
+      const existing = sceneBuffer.satellites.get(proc.pid);
+      if (existing) {
+        existing.name = proc.name;
+        existing.bytesInPerSec = proc.bytesInPerSec;
+        existing.bytesOutPerSec = proc.bytesOutPerSec;
+        existing.totalBytes = proc.totalBytes;
+        existing.activeConnections = proc.activeConnections;
+        existing.lastSeenMs = targetMs;
+      } else {
+        sceneBuffer.satellites.set(proc.pid, createSatelliteRuntime(proc, targetMs));
+      }
+    }
+    for (const pid of sceneBuffer.satellites.keys()) {
+      if (!activePids.has(pid)) {
+        sceneBuffer.satellites.delete(pid);
+      }
+    }
+  }
+
+  if (keyRemoteStars !== null) {
+    const activeIps = new Set<string>();
+    for (let i = 0; i < keyRemoteStars.length; i += 1) {
+      const star = keyRemoteStars[i];
+      activeIps.add(star.ip);
+      const resolvedHostname = star.hostname ?? sceneBuffer.hostnames.get(star.ip) ?? null;
+      if (resolvedHostname) {
+        sceneBuffer.hostnames.set(star.ip, resolvedHostname);
+      }
+      const existing = sceneBuffer.remoteStars.get(star.ip);
+      if (existing) {
+        existing.hostname = resolvedHostname;
+        existing.subnetGroup = star.subnetGroup;
+        existing.primaryProtocol = star.primaryProtocol;
+        existing.bytesPerSec = star.bytesPerSec;
+        existing.totalBytes = star.totalBytes;
+        existing.packetCount = star.packetCount;
+        existing.lastSeenMs = targetMs;
+      } else {
+        const [x, y, z] = computeStarPosition(star.ip, star.subnetGroup);
+        sceneBuffer.remoteStars.set(star.ip, {
+          ...star,
+          hostname: resolvedHostname,
+          x,
+          y,
+          z,
+          lastSeenMs: targetMs,
+        });
+      }
+    }
+    for (const ip of sceneBuffer.remoteStars.keys()) {
+      if (!activeIps.has(ip)) {
+        sceneBuffer.remoteStars.delete(ip);
+      }
+    }
+  }
+
+  const queue = sceneBuffer.pendingPhotons;
+  for (let i = 0; i < photons.length; i += 1) {
+    queue.push({
+      ...photons[i],
+      spawnSimTimeSec: targetSimTimeSec,
+    });
+  }
+  if (queue.length > MAX_PHOTON_QUEUE) {
+    queue.splice(0, queue.length - MAX_PHOTON_QUEUE);
+  }
 }
 
 /**

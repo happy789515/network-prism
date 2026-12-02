@@ -86,15 +86,25 @@ export function recordLinkActivity(pid: number, remoteIp: string, nowMs: number)
 
 export function hasRecentLink(pid: number, remoteIp: string, nowMs: number): boolean {
   const seenMs = activeLinkTimestamps.get(`${pid}|${remoteIp}`);
-  return seenMs !== undefined && nowMs - seenMs <= 26_000;
+  if (seenMs === undefined) return false;
+  const diff = nowMs - seenMs;
+  return diff >= 0 && diff <= 26_000;
 }
 
 export function hasAnyLinkForProcess(pid: number, nowMs: number): boolean {
   const prefix = `${pid}|`;
   for (const [key, seenMs] of activeLinkTimestamps) {
-    if (key.startsWith(prefix) && nowMs - seenMs <= 26_000) {
-      return true;
+    if (key.startsWith(prefix)) {
+      const diff = nowMs - seenMs;
+      if (diff >= 0 && diff <= 26_000) {
+        return true;
+      }
     }
   }
   return false;
+}
+
+export function clearLinkActivity(): void {
+  activeLinkTimestamps.clear();
+  lastPruneMs = 0;
 }

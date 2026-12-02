@@ -17,8 +17,18 @@ import type {
   TickSummaryDto,
 } from '../types/network';
 import {
+  DVR_MAX_BOOKMARKS,
+  type DvrBookmark,
+  type DvrHudSnapshot,
+  type DvrMode,
+  type DvrPlaybackSpeed,
+} from '../types/dvr';
+import { clearLinkActivity } from '../scene/prismPalette';
+import {
+  applyReplaySnapshot,
   clearAllBlackHoles,
   clearDestroyedProcesses,
+  clearSatelliteOrbitCache,
   dissolveBlackHole,
   ingestTickBatch,
   isProcessDestroyed,
@@ -29,6 +39,7 @@ import {
   unmarkProcessDestroyed,
   type SelectedNodeRef,
 } from './ringBuffer';
+import { dvrBuffer, EMPTY_DVR_HUD_SNAPSHOT } from './dvrBuffer';
 
 export interface ProtocolFilterState {
   HTTPS: boolean;
@@ -55,6 +66,11 @@ export interface PrismStoreState {
   lastBlockResult: BlockIpResultDto | null;
   favoriteProcesses: string[];
   favoriteRemotes: string[];
+  dvrMode: DvrMode;
+  dvrSpeed: DvrPlaybackSpeed;
+  dvrSnapshot: DvrHudSnapshot;
+  dvrBookmarks: DvrBookmark[];
+  dvrExpanded: boolean;
   startStream: () => Promise<void>;
   setMode: (mode: CaptureMode) => Promise<void>;
   setPreset: (preset: SimulationPreset) => Promise<void>;
@@ -62,6 +78,21 @@ export interface PrismStoreState {
   setProcessSearch: (query: string) => void;
   selectNode: (node: SelectedNodeRef | null) => void;
   setPaused: (paused: boolean) => void;
+  setDvrExpanded: (expanded: boolean) => void;
+  seekDvr: (targetMs: number, options?: { pause?: boolean }) => void;
+  stepDvr: (deltaMs: number) => void;
+  toggleDvrPlay: () => void;
+  setDvrSpeed: (speed: DvrPlaybackSpeed) => void;
+  returnToLive: () => void;
+  addDvrBookmark: (label?: string) => void;
+  removeDvrBookmark: (id: string) => void;
+  jumpToDvrBookmark: (id: string) => void;
+  syncReplayHud: (
+    summary: TickSummaryDto,
+    processes: ProcessNodeDto[],
+    remoteStars: RemoteStarDto[],
+    playheadMs: number,
+  ) => void;
   requestElevation: () => Promise<void>;
   killProcess: (pid: number, processName?: string) => Promise<void>;
   clearKillResult: () => void;
@@ -644,67 +675,115 @@ function isCaptureStatusDto(value: unknown): value is CaptureStatusDto {
   return typeof value === 'object' && value !== null && 'mode' in value && 'health' in value;
 }
 
+function pruneBookmarksBefore(
+  bookmarks: DvrBookmark[],
+  oldestMs: number,
+): DvrBookmark[] | null {
+  if (oldestMs <= 0 || bookmarks.length === 0) {
+    return null;
+  }
+  const hasExpired = bookmarks.some((b) => b.timestampMs < oldestMs);
+  if (!hasExpired) {
+    return null;
+  }
+  return bookmarks.filter((b) => b.timestampMs >= oldestMs);
+}
+
+function resetDvrAndSceneBuffers(): void {
+  dvrBuffer.clear();
+  clearSatelliteOrbitCache();
+  clearLinkActivity();
+  sceneBuffer.replayMode = false;
+  sceneBuffer.replayPaused = false;
+  sceneBuffer.playbackSpeed = 1;
+  sceneBuffer.cosmosTimeSec = 0;
+  sceneBuffer.liveCosmosTimeSec = 0;
+  sceneBuffer.temporalPulseSec = -999;
+  sceneBuffer.pendingPhotons = [];
+  sceneBuffer.satellites.clear();
+  sceneBuffer.remoteStars.clear();
+  sceneBuffer.photonPoolResetSeq += 1;
+}
+
 export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<PrismStoreState>(
   (set, get) => {
     const initialFavorites = loadFavoritesFromStorage();
 
     const handleTickBatch = (batch: PacketTickBatch) => {
-      if (get().paused) {
+      dvrBuffer.recordLiveBatch(batch, sceneBuffer.liveCosmosTimeSec);
+      const latestRecorded = dvrBuffer.getLatestFrame();
+      const batchTs = latestRecorded
+        ? latestRecorded.frame.timestampMs
+        : batch.summary.timestampMs > 0
+          ? batch.summary.timestampMs
+          : Date.now();
+      const normalizedSummary = latestRecorded ? latestRecorded.frame.summary : batch.summary;
+
+      const state = get();
+      const now = performance.now();
+
+      if (state.dvrMode === 'live' && !state.paused) {
+        ingestTickBatch(batch);
+        dvrBuffer.setDvrPlayheadMs(batchTs);
+
+        if (now - lastUiUpdateMs >= UI_THROTTLE_MS) {
+          lastUiUpdateMs = now;
+          const visibleProcesses =
+            sceneBuffer.destroyedPids.size > 0
+              ? batch.processes.filter((p) => !isProcessDestroyed(p.pid, batchTs))
+              : batch.processes;
+
+          const currentBlocked = state.blockedIps;
+          const blockedKeys = Object.keys(currentBlocked);
+          const visibleRemoteStars =
+            blockedKeys.length > 0
+              ? batch.remoteStars.filter((s) => !(s.ip in currentBlocked))
+              : batch.remoteStars;
+
+          let nextBlockedIps: Record<string, BlockedIpDto> | null = null;
+          if (blockedKeys.length > 0) {
+            for (const ip of blockedKeys) {
+              const dto = currentBlocked[ip];
+              const bh = sceneBuffer.blackHoles.get(ip);
+              if (!bh) continue;
+              const resolvedHost = bh.hostname ?? sceneBuffer.hostnames.get(ip) ?? dto.hostname;
+              if (bh.absorbedPackets !== dto.absorbedPackets || resolvedHost !== dto.hostname) {
+                if (!nextBlockedIps) {
+                  nextBlockedIps = { ...currentBlocked };
+                }
+                nextBlockedIps[ip] = {
+                  ...dto,
+                  hostname: resolvedHost,
+                  absorbedPackets: bh.absorbedPackets,
+                };
+              }
+            }
+          }
+
+          const dvrSnapshot = dvrBuffer.buildHudSnapshot(batchTs);
+          const prunedBookmarks = pruneBookmarksBefore(state.dvrBookmarks, dvrSnapshot.oldestMs);
+
+          set({
+            summary: normalizedSummary,
+            processes: visibleProcesses,
+            remoteStars: visibleRemoteStars,
+            dvrSnapshot,
+            ...(nextBlockedIps ? { blockedIps: nextBlockedIps } : {}),
+            ...(prunedBookmarks ? { dvrBookmarks: prunedBookmarks } : {}),
+          });
+        }
         return;
       }
 
-      ingestTickBatch(batch);
-
-      const now = performance.now();
       if (now - lastUiUpdateMs >= UI_THROTTLE_MS) {
         lastUiUpdateMs = now;
-        const nowMs = batch.summary.timestampMs > 0 ? batch.summary.timestampMs : Date.now();
-        const visibleProcesses =
-          sceneBuffer.destroyedPids.size > 0
-            ? batch.processes.filter((p) => !isProcessDestroyed(p.pid, nowMs))
-            : batch.processes;
-
-        const currentBlocked = get().blockedIps;
-        const blockedKeys = Object.keys(currentBlocked);
-        const visibleRemoteStars =
-          blockedKeys.length > 0
-            ? batch.remoteStars.filter((s) => !(s.ip in currentBlocked))
-            : batch.remoteStars;
-
-        let nextBlockedIps: Record<string, BlockedIpDto> | null = null;
-        if (blockedKeys.length > 0) {
-          for (const ip of blockedKeys) {
-            const dto = currentBlocked[ip];
-            const bh = sceneBuffer.blackHoles.get(ip);
-            if (!bh) continue;
-            const resolvedHost = bh.hostname ?? sceneBuffer.hostnames.get(ip) ?? dto.hostname;
-            if (bh.absorbedPackets !== dto.absorbedPackets || resolvedHost !== dto.hostname) {
-              if (!nextBlockedIps) {
-                nextBlockedIps = { ...currentBlocked };
-              }
-              nextBlockedIps[ip] = {
-                ...dto,
-                hostname: resolvedHost,
-                absorbedPackets: bh.absorbedPackets,
-              };
-            }
-          }
-        }
-
-        if (nextBlockedIps) {
-          set({
-            summary: batch.summary,
-            processes: visibleProcesses,
-            remoteStars: visibleRemoteStars,
-            blockedIps: nextBlockedIps,
-          });
-        } else {
-          set({
-            summary: batch.summary,
-            processes: visibleProcesses,
-            remoteStars: visibleRemoteStars,
-          });
-        }
+        const dvrSnapshot = dvrBuffer.buildHudSnapshot(dvrBuffer.getDvrPlayheadMs());
+        const prunedBookmarks = pruneBookmarksBefore(state.dvrBookmarks, dvrSnapshot.oldestMs);
+        set(
+          prunedBookmarks
+            ? { dvrSnapshot, dvrBookmarks: prunedBookmarks }
+            : { dvrSnapshot },
+        );
       }
     };
 
@@ -731,6 +810,11 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       lastBlockResult: null,
       favoriteProcesses: initialFavorites.processes,
       favoriteRemotes: initialFavorites.remotes,
+      dvrMode: 'live',
+      dvrSpeed: 1,
+      dvrSnapshot: EMPTY_DVR_HUD_SNAPSHOT,
+      dvrBookmarks: [],
+      dvrExpanded: true,
 
       startStream: async () => {
         if (streamStarted) {
@@ -791,13 +875,9 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
 
         const mockEngine = new BrowserMockTrafficEngine();
         activeMockEngine = mockEngine;
+        lastUiUpdateMs = -UI_THROTTLE_MS;
         const firstBatch = mockEngine.generateTick(get().status.preset);
-        ingestTickBatch(firstBatch);
-        set({
-          summary: firstBatch.summary,
-          processes: firstBatch.processes,
-          remoteStars: firstBatch.remoteStars,
-        });
+        handleTickBatch(firstBatch);
 
         mockTimerId = setInterval(() => {
           const batch = mockEngine.generateTick(get().status.preset);
@@ -810,7 +890,17 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
         clearAllBlackHoles(true);
         activeMockEngine?.clearKilledPids();
         activeMockEngine?.clearBlockedIps();
-        set({ killedMockCount: 0, blockedIps: {}, blockingIps: {} });
+        resetDvrAndSceneBuffers();
+        set({
+          killedMockCount: 0,
+          blockedIps: {},
+          blockingIps: {},
+          dvrMode: 'live',
+          paused: false,
+          dvrSpeed: 1,
+          dvrBookmarks: [],
+          dvrSnapshot: EMPTY_DVR_HUD_SNAPSHOT,
+        });
 
         if (isTauriRuntime()) {
           try {
@@ -858,10 +948,16 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
         clearAllBlackHoles(true);
         activeMockEngine?.clearKilledPids();
         activeMockEngine?.clearBlockedIps();
+        resetDvrAndSceneBuffers();
         set((state) => ({
           killedMockCount: 0,
           blockedIps: {},
           blockingIps: {},
+          dvrMode: 'live',
+          paused: false,
+          dvrSpeed: 1,
+          dvrBookmarks: [],
+          dvrSnapshot: EMPTY_DVR_HUD_SNAPSHOT,
           status: {
             ...state.status,
             preset,
@@ -904,7 +1000,246 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       },
 
       setPaused: (paused: boolean) => {
-        set({ paused });
+        const current = get();
+        if (paused) {
+          if (current.dvrMode === 'live') {
+            const latest = dvrBuffer.getLatestFrame();
+            const latestTs = latest ? latest.frame.timestampMs : Date.now();
+            sceneBuffer.replayMode = true;
+            sceneBuffer.replayPaused = true;
+            dvrBuffer.setDvrPlayheadMs(latestTs);
+            if (latest) {
+              dvrBuffer.setLastDeliveredKeyframeId(latest.keyframe.id);
+            }
+            const dvrSnapshot = dvrBuffer.buildHudSnapshot(latestTs);
+            set({
+              dvrMode: 'replay',
+              paused: true,
+              dvrSnapshot,
+            });
+          } else {
+            sceneBuffer.replayPaused = true;
+            set({ paused: true });
+          }
+          return;
+        }
+
+        const playheadMs = dvrBuffer.getDvrPlayheadMs();
+        const latest = dvrBuffer.getLatestFrame();
+        const newestMs = latest ? latest.frame.timestampMs : playheadMs;
+        sceneBuffer.replayPaused = false;
+        set({ paused: false });
+        if (current.dvrMode === 'replay' && newestMs - playheadMs < 80) {
+          get().returnToLive();
+        }
+      },
+
+      setDvrExpanded: (expanded: boolean) => {
+        set({ dvrExpanded: expanded });
+      },
+
+      seekDvr: (targetMs: number, options?: { pause?: boolean }) => {
+        const oldest = dvrBuffer.getOldestFrame();
+        const latest = dvrBuffer.getLatestFrame();
+        if (!oldest || !latest) {
+          return;
+        }
+
+        const clampedMs = Math.min(
+          latest.frame.timestampMs,
+          Math.max(oldest.frame.timestampMs, targetMs),
+        );
+        const hit = dvrBuffer.getFrameAtOrBefore(clampedMs);
+        if (!hit) {
+          return;
+        }
+
+        const prewarmPhotons = dvrBuffer.collectPrewarmPhotons(hit.frame.timestampMs, 1100);
+        const nextPaused = options?.pause !== undefined ? options.pause : get().paused;
+
+        sceneBuffer.replayMode = true;
+        sceneBuffer.replayPaused = nextPaused;
+        sceneBuffer.temporalPulseSec = performance.now() / 1000;
+
+        applyReplaySnapshot({
+          targetMs: hit.frame.timestampMs,
+          targetSimTimeSec: hit.frame.simTimeSec,
+          summary: hit.frame.summary,
+          processes: hit.keyframe.processes,
+          remoteStars: hit.keyframe.remoteStars,
+          prewarmPhotons,
+        });
+
+        dvrBuffer.setDvrPlayheadMs(hit.frame.timestampMs);
+        dvrBuffer.setLastDeliveredKeyframeId(hit.keyframe.id);
+        const dvrSnapshot = dvrBuffer.buildHudSnapshot(hit.frame.timestampMs);
+        const prunedBookmarks = pruneBookmarksBefore(get().dvrBookmarks, dvrSnapshot.oldestMs);
+
+        set({
+          dvrMode: 'replay',
+          paused: nextPaused,
+          summary: hit.frame.summary,
+          processes: hit.keyframe.processes,
+          remoteStars: hit.keyframe.remoteStars,
+          dvrSnapshot,
+          ...(prunedBookmarks ? { dvrBookmarks: prunedBookmarks } : {}),
+        });
+      },
+
+      stepDvr: (deltaMs: number) => {
+        const baseMs =
+          get().dvrMode === 'live'
+            ? (dvrBuffer.getLatestFrame()?.frame.timestampMs ?? Date.now())
+            : dvrBuffer.getDvrPlayheadMs();
+        get().seekDvr(baseMs + deltaMs);
+      },
+
+      toggleDvrPlay: () => {
+        get().setPaused(!get().paused);
+      },
+
+      setDvrSpeed: (speed: DvrPlaybackSpeed) => {
+        sceneBuffer.playbackSpeed = speed;
+        set({ dvrSpeed: speed });
+      },
+
+      returnToLive: () => {
+        const latest = dvrBuffer.getLatestFrame();
+        sceneBuffer.replayMode = false;
+        sceneBuffer.replayPaused = false;
+        sceneBuffer.playbackSpeed = 1;
+        sceneBuffer.temporalPulseSec = performance.now() / 1000;
+
+        if (!latest) {
+          set({
+            dvrMode: 'live',
+            paused: false,
+            dvrSpeed: 1,
+            dvrSnapshot: EMPTY_DVR_HUD_SNAPSHOT,
+          });
+          return;
+        }
+
+        const prewarmPhotons = dvrBuffer.collectPrewarmPhotons(latest.frame.timestampMs, 1100);
+        applyReplaySnapshot({
+          targetMs: latest.frame.timestampMs,
+          targetSimTimeSec: latest.frame.simTimeSec,
+          summary: latest.frame.summary,
+          processes: latest.keyframe.processes,
+          remoteStars: latest.keyframe.remoteStars,
+          prewarmPhotons,
+        });
+
+        sceneBuffer.liveCosmosTimeSec = latest.frame.simTimeSec;
+        dvrBuffer.setDvrPlayheadMs(latest.frame.timestampMs);
+        dvrBuffer.setLastDeliveredKeyframeId(latest.keyframe.id);
+
+        const dvrSnapshot = dvrBuffer.buildHudSnapshot(latest.frame.timestampMs);
+        const currentBlocked = get().blockedIps;
+        const blockedKeys = Object.keys(currentBlocked);
+        const visibleProcesses =
+          sceneBuffer.destroyedPids.size > 0
+            ? latest.keyframe.processes.filter((p) => !isProcessDestroyed(p.pid, latest.frame.timestampMs))
+            : latest.keyframe.processes;
+        const visibleRemoteStars =
+          blockedKeys.length > 0
+            ? latest.keyframe.remoteStars.filter((s) => !(s.ip in currentBlocked))
+            : latest.keyframe.remoteStars;
+        const prunedBookmarks = pruneBookmarksBefore(get().dvrBookmarks, dvrSnapshot.oldestMs);
+
+        set({
+          dvrMode: 'live',
+          paused: false,
+          dvrSpeed: 1,
+          summary: latest.frame.summary,
+          processes: visibleProcesses,
+          remoteStars: visibleRemoteStars,
+          dvrSnapshot,
+          ...(prunedBookmarks ? { dvrBookmarks: prunedBookmarks } : {}),
+        });
+      },
+
+      addDvrBookmark: (label?: string) => {
+        const current = get();
+        const targetTs =
+          current.dvrMode === 'live'
+            ? (dvrBuffer.getLatestFrame()?.frame.timestampMs ?? Date.now())
+            : dvrBuffer.getDvrPlayheadMs();
+        const hit = dvrBuffer.getFrameAtOrBefore(targetTs);
+        if (!hit) {
+          return;
+        }
+
+        const bookmarkTs = hit.frame.timestampMs;
+        const pps = hit.frame.summary.packetsPerSec;
+        const bytesPerSec = hit.frame.summary.bytesInPerSec + hit.frame.summary.bytesOutPerSec;
+        const trimmedLabel = label?.trim();
+        const resolvedLabel =
+          trimmedLabel && trimmedLabel.length > 0
+            ? trimmedLabel
+            : `BM ${new Date(bookmarkTs).toLocaleTimeString('en-GB', { hour12: false })}`;
+
+        const nextBookmarks = [...current.dvrBookmarks];
+        const nearIdx = nextBookmarks.findIndex(
+          (b) => Math.abs(b.timestampMs - bookmarkTs) < 500,
+        );
+        if (nearIdx >= 0) {
+          nextBookmarks[nearIdx] = {
+            ...nextBookmarks[nearIdx],
+            timestampMs: bookmarkTs,
+            label: trimmedLabel && trimmedLabel.length > 0 ? trimmedLabel : nextBookmarks[nearIdx].label,
+            pps,
+            bytesPerSec,
+          };
+        } else {
+          nextBookmarks.push({
+            id: `bm-${bookmarkTs}-${Math.random().toString(36).slice(2, 7)}`,
+            timestampMs: bookmarkTs,
+            label: resolvedLabel,
+            pps,
+            bytesPerSec,
+          });
+        }
+
+        nextBookmarks.sort((a, b) => a.timestampMs - b.timestampMs);
+        const capped =
+          nextBookmarks.length > DVR_MAX_BOOKMARKS
+            ? nextBookmarks.slice(nextBookmarks.length - DVR_MAX_BOOKMARKS)
+            : nextBookmarks;
+
+        set({ dvrBookmarks: capped });
+      },
+
+      removeDvrBookmark: (id: string) => {
+        set((state) => ({
+          dvrBookmarks: state.dvrBookmarks.filter((b) => b.id !== id),
+        }));
+      },
+
+      jumpToDvrBookmark: (id: string) => {
+        const bm = get().dvrBookmarks.find((b) => b.id === id);
+        if (!bm) {
+          return;
+        }
+        get().seekDvr(bm.timestampMs, { pause: true });
+      },
+
+      syncReplayHud: (
+        summary: TickSummaryDto,
+        processes: ProcessNodeDto[],
+        remoteStars: RemoteStarDto[],
+        playheadMs: number,
+      ) => {
+        dvrBuffer.setDvrPlayheadMs(playheadMs);
+        const dvrSnapshot = dvrBuffer.buildHudSnapshot(playheadMs);
+        const prunedBookmarks = pruneBookmarksBefore(get().dvrBookmarks, dvrSnapshot.oldestMs);
+        set({
+          summary,
+          processes,
+          remoteStars,
+          dvrSnapshot,
+          ...(prunedBookmarks ? { dvrBookmarks: prunedBookmarks } : {}),
+        });
       },
 
       requestElevation: async () => {
@@ -932,6 +1267,9 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       },
 
       killProcess: async (pid: number, processName?: string) => {
+        if (get().dvrMode === 'replay') {
+          return;
+        }
         if (get().killingPids[pid]) {
           return;
         }
@@ -1068,6 +1406,9 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           primaryProtocol?: ProtocolKind;
         },
       ) => {
+        if (get().dvrMode === 'replay') {
+          return;
+        }
         const trimmedIp = ip.trim();
         if (!trimmedIp) return;
         const current = get();
@@ -1197,6 +1538,9 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       },
 
       unblockRemoteIp: async (ip: string) => {
+        if (get().dvrMode === 'replay') {
+          return;
+        }
         const trimmedIp = ip.trim();
         if (!trimmedIp) return;
         const current = get();
