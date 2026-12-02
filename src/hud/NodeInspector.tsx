@@ -8,6 +8,7 @@ import {
   Disc3,
   Flame,
   Globe,
+  History,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
@@ -46,6 +47,10 @@ export function NodeInspector(): JSX.Element | null {
   const favoriteRemotes = usePrismStore((s) => s.favoriteRemotes);
   const toggleFavoriteProcess = usePrismStore((s) => s.toggleFavoriteProcess);
   const toggleFavoriteRemote = usePrismStore((s) => s.toggleFavoriteRemote);
+  const dvrMode = usePrismStore((s) => s.dvrMode);
+  const returnToLive = usePrismStore((s) => s.returnToLive);
+
+  const isReplay = dvrMode === 'replay';
 
   const [entered, setEntered] = useState(false);
   const [armedPid, setArmedPid] = useState<number | null>(null);
@@ -98,6 +103,25 @@ export function NodeInspector(): JSX.Element | null {
   if (!selectedNode) {
     return null;
   }
+
+  const renderReplaySafetyCard = () => (
+    <div className="rounded-xl border border-violet-400/35 bg-violet-950/30 p-3 space-y-2.5">
+      <div className="flex items-start gap-2 text-[11px] leading-relaxed text-violet-100/90">
+        <History className="h-4 w-4 text-violet-300 shrink-0 mt-0.5" />
+        <p>
+          읽기 전용 리플레이 모드 — 과거 시점의 PID 재사용 및 오차단을 방지하기 위해 프로세스 종료·방화벽 차단이 비활성화되어 있습니다.
+        </p>
+      </div>
+      <button
+        type="button"
+        onClick={returnToLive}
+        className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-400/55 bg-gradient-to-r from-violet-600/35 to-amber-500/35 px-3 py-2 text-xs font-semibold text-amber-100 transition hover:border-amber-300/80 hover:from-violet-600/50 hover:to-amber-500/50"
+      >
+        <RotateCcw className="h-3.5 w-3.5" />
+        <span>LIVE로 복귀하여 대응</span>
+      </button>
+    </div>
+  );
 
   const renderBody = () => {
     if (selectedNode.kind === 'core') {
@@ -307,70 +331,74 @@ export function NodeInspector(): JSX.Element | null {
           </div>
 
           {/* 2-Step Armed Planet Collision Termination */}
-          <div className="rounded-xl border border-rose-500/25 bg-rose-950/20 p-2.5 space-y-2">
-            {isProtectedPid ? (
-              <button
-                type="button"
-                disabled
-                title="시스템 핵심 프로세스 (PID 0/4)는 종료할 수 없습니다."
-                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700/70 bg-slate-900/70 px-3 py-2 text-xs font-semibold text-slate-500 cursor-not-allowed"
-              >
-                <ShieldAlert className="h-3.5 w-3.5" />
-                <span>시스템 보호 프로세스 (종료 불가)</span>
-              </button>
-            ) : isKilling ? (
-              <button
-                type="button"
-                disabled
-                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-orange-400/50 bg-orange-500/20 px-3 py-2 text-xs font-semibold text-orange-200 cursor-wait animate-pulse"
-              >
-                <Flame className="h-3.5 w-3.5" />
-                <span>
-                  {killingPhase === 'incoming'
-                    ? '킬러 행성 충돌 궤도 접근 중...'
-                    : '충돌 임팩트 및 프로세스 종료 중...'}
-                </span>
-              </button>
-            ) : isArmed ? (
-              <div className="flex items-center gap-1.5">
+          {isReplay ? (
+            renderReplaySafetyCard()
+          ) : (
+            <div className="rounded-xl border border-rose-500/25 bg-rose-950/20 p-2.5 space-y-2">
+              {isProtectedPid ? (
                 <button
                   type="button"
-                  onClick={() => {
-                    setArmedPid(null);
-                    void killProcess(proc.pid, proc.name);
-                  }}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-400/80 bg-rose-600/35 px-3 py-2 text-xs font-bold text-rose-50 shadow-[0_0_18px_rgba(244,63,94,0.45)] transition hover:bg-rose-600/55 animate-pulse"
+                  disabled
+                  title="시스템 핵심 프로세스 (PID 0/4)는 종료할 수 없습니다."
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700/70 bg-slate-900/70 px-3 py-2 text-xs font-semibold text-slate-500 cursor-not-allowed"
+                >
+                  <ShieldAlert className="h-3.5 w-3.5" />
+                  <span>시스템 보호 프로세스 (종료 불가)</span>
+                </button>
+              ) : isKilling ? (
+                <button
+                  type="button"
+                  disabled
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-orange-400/50 bg-orange-500/20 px-3 py-2 text-xs font-semibold text-orange-200 cursor-wait animate-pulse"
                 >
                   <Flame className="h-3.5 w-3.5" />
-                  <span>충돌 확인 — 행성 발사!</span>
+                  <span>
+                    {killingPhase === 'incoming'
+                      ? '킬러 행성 충돌 궤도 접근 중...'
+                      : '충돌 임팩트 및 프로세스 종료 중...'}
+                  </span>
                 </button>
+              ) : isArmed ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setArmedPid(null);
+                      void killProcess(proc.pid, proc.name);
+                    }}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-400/80 bg-rose-600/35 px-3 py-2 text-xs font-bold text-rose-50 shadow-[0_0_18px_rgba(244,63,94,0.45)] transition hover:bg-rose-600/55 animate-pulse"
+                  >
+                    <Flame className="h-3.5 w-3.5" />
+                    <span>충돌 확인 — 행성 발사!</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setArmedPid(null)}
+                    className="rounded-lg border border-slate-700/80 bg-slate-900/80 px-2.5 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-500 hover:text-slate-100"
+                  >
+                    취소
+                  </button>
+                </div>
+              ) : (
                 <button
                   type="button"
-                  onClick={() => setArmedPid(null)}
-                  className="rounded-lg border border-slate-700/80 bg-slate-900/80 px-2.5 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-500 hover:text-slate-100"
+                  onClick={() => setArmedPid(proc.pid)}
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-200 transition hover:border-rose-400/75 hover:bg-rose-500/25 hover:text-rose-100 hover:shadow-[0_0_14px_rgba(244,63,94,0.28)]"
                 >
-                  취소
+                  <Flame className="h-3.5 w-3.5" />
+                  <span>행성 충돌로 종료</span>
                 </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setArmedPid(proc.pid)}
-                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-200 transition hover:border-rose-400/75 hover:bg-rose-500/25 hover:text-rose-100 hover:shadow-[0_0_14px_rgba(244,63,94,0.28)]"
-              >
-                <Flame className="h-3.5 w-3.5" />
-                <span>행성 충돌로 종료</span>
-              </button>
-            )}
+              )}
 
-            <p className="text-[10px] leading-snug text-slate-400">
-              {isProtectedPid
-                ? 'Windows 커널/시스템 프로세스(PID 0/4)는 안전을 위해 비활성화됩니다.'
-                : status.mode === 'live'
-                  ? `실시간 모드: 실제 Windows 프로세스(PID ${proc.pid})에 종료 신호를 보냅니다.`
-                  : '시뮬레이션 모드: 가상 위성만 행성 충돌로 소멸되며 실제 PC 프로세스에는 영향이 없습니다.'}
-            </p>
-          </div>
+              <p className="text-[10px] leading-snug text-slate-400">
+                {isProtectedPid
+                  ? 'Windows 커널/시스템 프로세스(PID 0/4)는 안전을 위해 비활성화됩니다.'
+                  : status.mode === 'live'
+                    ? `실시간 모드: 실제 Windows 프로세스(PID ${proc.pid})에 종료 신호를 보냅니다.`
+                    : '시뮬레이션 모드: 가상 위성만 행성 충돌로 소멸되며 실제 PC 프로세스에는 영향이 없습니다.'}
+              </p>
+            </div>
+          )}
         </div>
       );
     }
@@ -477,31 +505,37 @@ export function NodeInspector(): JSX.Element | null {
               </div>
             </div>
 
-            <button
-              type="button"
-              disabled={isDissolving}
-              onClick={() => {
-                void unblockRemoteIp(remoteIp);
-              }}
-              className={`w-full inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
-                isDissolving
-                  ? 'border-cyan-400/50 bg-cyan-500/20 text-cyan-200 cursor-wait animate-pulse'
-                  : 'border-cyan-400/55 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300/85 hover:bg-cyan-500/25 hover:shadow-[0_0_16px_rgba(34,211,238,0.28)]'
-              }`}
-            >
-              <ShieldOff className="h-3.5 w-3.5" />
-              <span>
-                {isDissolving
-                  ? '블랙홀 소멸 및 복원 중...'
-                  : '블랙홀 소멸 (차단 해제)'}
-              </span>
-            </button>
+            {isReplay ? (
+              renderReplaySafetyCard()
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={isDissolving}
+                  onClick={() => {
+                    void unblockRemoteIp(remoteIp);
+                  }}
+                  className={`w-full inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+                    isDissolving
+                      ? 'border-cyan-400/50 bg-cyan-500/20 text-cyan-200 cursor-wait animate-pulse'
+                      : 'border-cyan-400/55 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300/85 hover:bg-cyan-500/25 hover:shadow-[0_0_16px_rgba(34,211,238,0.28)]'
+                  }`}
+                >
+                  <ShieldOff className="h-3.5 w-3.5" />
+                  <span>
+                    {isDissolving
+                      ? '블랙홀 소멸 및 복원 중...'
+                      : '블랙홀 소멸 (차단 해제)'}
+                  </span>
+                </button>
 
-            <p className="text-[10px] leading-snug text-slate-400">
-              {isSimulated
-                ? '시뮬레이션 모드: 해제 시 화이트홀 복원 펄스와 함께 정상 항성 궤도로 복귀합니다.'
-                : '실시간 모드: 해제 시 Windows 방화벽 인/아웃바운드 차단 규칙이 즉시 제거됩니다.'}
-            </p>
+                <p className="text-[10px] leading-snug text-slate-400">
+                  {isSimulated
+                    ? '시뮬레이션 모드: 해제 시 화이트홀 복원 펄스와 함께 정상 항성 궤도로 복귀합니다.'
+                    : '실시간 모드: 해제 시 Windows 방화벽 인/아웃바운드 차단 규칙이 즉시 제거됩니다.'}
+                </p>
+              </>
+            )}
           </div>
 
           <div className="rounded-lg border border-slate-800/90 bg-slate-900/45 p-2.5 space-y-1.5 text-xs">
@@ -657,79 +691,83 @@ export function NodeInspector(): JSX.Element | null {
         </div>
 
         {/* 2-Step Armed Black Hole IP Block */}
-        <div className="rounded-xl border border-amber-500/30 bg-violet-950/20 p-2.5 space-y-2">
-          {isWarningIp && ipProtection.reason && (
-            <div className="flex items-start gap-2 rounded-lg border border-amber-400/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-100">
-              <AlertTriangle className="h-3.5 w-3.5 text-amber-300 shrink-0 mt-0.5" />
-              <span className="leading-snug">{ipProtection.reason}</span>
-            </div>
-          )}
+        {isReplay ? (
+          renderReplaySafetyCard()
+        ) : (
+          <div className="rounded-xl border border-amber-500/30 bg-violet-950/20 p-2.5 space-y-2">
+            {isWarningIp && ipProtection.reason && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-400/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-100">
+                <AlertTriangle className="h-3.5 w-3.5 text-amber-300 shrink-0 mt-0.5" />
+                <span className="leading-snug">{ipProtection.reason}</span>
+              </div>
+            )}
 
-          {isProtectedIp ? (
-            <button
-              type="button"
-              disabled
-              title={ipProtection.reason ?? '보호된 IP는 차단할 수 없습니다.'}
-              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700/70 bg-slate-900/70 px-3 py-2 text-xs font-semibold text-slate-500 cursor-not-allowed"
-            >
-              <ShieldAlert className="h-3.5 w-3.5" />
-              <span>보호된 IP (차단 불가)</span>
-            </button>
-          ) : isCollapsing ? (
-            <button
-              type="button"
-              disabled
-              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-400/55 bg-amber-500/20 px-3 py-2 text-xs font-semibold text-amber-100 cursor-wait animate-pulse"
-            >
-              <Disc3 className="h-3.5 w-3.5 animate-spin" />
-              <span>중력 붕괴 — 블랙홀 생성 중...</span>
-            </button>
-          ) : isBlockArmed ? (
-            <div className="flex items-center gap-1.5">
+            {isProtectedIp ? (
               <button
                 type="button"
-                onClick={() => {
-                  setArmedIp(null);
-                  void blockRemoteIp(star.ip, {
-                    hostname,
-                    subnetGroup: star.subnetGroup,
-                    primaryProtocol: star.primaryProtocol,
-                  });
-                }}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-400/80 bg-gradient-to-r from-violet-600/45 to-amber-600/45 px-3 py-2 text-xs font-bold text-amber-50 shadow-[0_0_18px_rgba(249,115,22,0.45)] transition hover:from-violet-600/65 hover:to-amber-600/65 animate-pulse"
+                disabled
+                title={ipProtection.reason ?? '보호된 IP는 차단할 수 없습니다.'}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700/70 bg-slate-900/70 px-3 py-2 text-xs font-semibold text-slate-500 cursor-not-allowed"
+              >
+                <ShieldAlert className="h-3.5 w-3.5" />
+                <span>보호된 IP (차단 불가)</span>
+              </button>
+            ) : isCollapsing ? (
+              <button
+                type="button"
+                disabled
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-400/55 bg-amber-500/20 px-3 py-2 text-xs font-semibold text-amber-100 cursor-wait animate-pulse"
+              >
+                <Disc3 className="h-3.5 w-3.5 animate-spin" />
+                <span>중력 붕괴 — 블랙홀 생성 중...</span>
+              </button>
+            ) : isBlockArmed ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setArmedIp(null);
+                    void blockRemoteIp(star.ip, {
+                      hostname,
+                      subnetGroup: star.subnetGroup,
+                      primaryProtocol: star.primaryProtocol,
+                    });
+                  }}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-400/80 bg-gradient-to-r from-violet-600/45 to-amber-600/45 px-3 py-2 text-xs font-bold text-amber-50 shadow-[0_0_18px_rgba(249,115,22,0.45)] transition hover:from-violet-600/65 hover:to-amber-600/65 animate-pulse"
+                >
+                  <Disc3 className="h-3.5 w-3.5" />
+                  <span>차단 확인 — 블랙홀 생성!</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setArmedIp(null)}
+                  className="rounded-lg border border-slate-700/80 bg-slate-900/80 px-2.5 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-500 hover:text-slate-100"
+                >
+                  취소
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setArmedIp(star.ip)}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/45 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-100 transition hover:border-amber-400/80 hover:bg-amber-500/25 hover:text-amber-50 hover:shadow-[0_0_14px_rgba(249,115,22,0.28)]"
               >
                 <Disc3 className="h-3.5 w-3.5" />
-                <span>차단 확인 — 블랙홀 생성!</span>
+                <span>블랙홀로 IP 차단</span>
               </button>
-              <button
-                type="button"
-                onClick={() => setArmedIp(null)}
-                className="rounded-lg border border-slate-700/80 bg-slate-900/80 px-2.5 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-500 hover:text-slate-100"
-              >
-                취소
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setArmedIp(star.ip)}
-              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/45 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-100 transition hover:border-amber-400/80 hover:bg-amber-500/25 hover:text-amber-50 hover:shadow-[0_0_14px_rgba(249,115,22,0.28)]"
-            >
-              <Disc3 className="h-3.5 w-3.5" />
-              <span>블랙홀로 IP 차단</span>
-            </button>
-          )}
+            )}
 
-          <p className="text-[10px] leading-snug text-slate-400">
-            {isProtectedIp
-              ? ipProtection.reason
-              : status.mode === 'live'
-                ? status.isAdmin
-                  ? '실시간 모드: Windows 방화벽 인/아웃바운드 규칙으로 차단하며 앱 종료 시 자동 원복됩니다.'
-                  : '실시간 모드: Windows 방화벽 차단에는 관리자 권한이 필요합니다. (차단 규칙은 앱 종료 시 자동 원복)'
-                : '시뮬레이션 모드: 실제 Windows 방화벽은 변경하지 않으며, 가상 블랙홀을 생성해 패킷 흡수를 시뮬레이션합니다.'}
-          </p>
-        </div>
+            <p className="text-[10px] leading-snug text-slate-400">
+              {isProtectedIp
+                ? ipProtection.reason
+                : status.mode === 'live'
+                  ? status.isAdmin
+                    ? '실시간 모드: Windows 방화벽 인/아웃바운드 규칙으로 차단하며 앱 종료 시 자동 원복됩니다.'
+                    : '실시간 모드: Windows 방화벽 차단에는 관리자 권한이 필요합니다. (차단 규칙은 앱 종료 시 자동 원복)'
+                  : '시뮬레이션 모드: 실제 Windows 방화벽은 변경하지 않으며, 가상 블랙홀을 생성해 패킷 흡수를 시뮬레이션합니다.'}
+            </p>
+          </div>
+        )}
       </div>
     );
   };
@@ -741,11 +779,16 @@ export function NodeInspector(): JSX.Element | null {
       }`}
     >
       <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-cyan-500/15">
-        <div className="flex items-center gap-2">
-          <Compass className="h-3.5 w-3.5 text-cyan-300" />
-          <span className="font-mono text-xs font-semibold tracking-wider uppercase text-cyan-100">
+        <div className="flex items-center gap-2 min-w-0">
+          <Compass className="h-3.5 w-3.5 text-cyan-300 shrink-0" />
+          <span className="font-mono text-xs font-semibold tracking-wider uppercase text-cyan-100 truncate">
             노드 인스펙터
           </span>
+          {isReplay && (
+            <span className="shrink-0 rounded-full border border-violet-400/50 bg-violet-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-violet-200">
+              REPLAY 스냅샷
+            </span>
+          )}
         </div>
         <button
           type="button"

@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Cpu,
   Globe,
+  History,
   Pause,
   Play,
   ShieldCheck,
@@ -20,7 +21,9 @@ export function TopTelemetryBar(): JSX.Element {
   const status = usePrismStore((s) => s.status);
   const summary = usePrismStore((s) => s.summary);
   const paused = usePrismStore((s) => s.paused);
-  const setPaused = usePrismStore((s) => s.setPaused);
+  const dvrMode = usePrismStore((s) => s.dvrMode);
+  const toggleDvrPlay = usePrismStore((s) => s.toggleDvrPlay);
+  const returnToLive = usePrismStore((s) => s.returnToLive);
   const selectNode = usePrismStore((s) => s.selectNode);
 
   const healthBadge = getHealthBadgeInfo(status.health, status.mode);
@@ -68,6 +71,18 @@ export function TopTelemetryBar(): JSX.Element {
             </span>
           )}
         </div>
+
+        {dvrMode === 'replay' && (
+          <button
+            type="button"
+            onClick={returnToLive}
+            title="리플레이 모드 활성 — 클릭하여 실시간 LIVE로 복귀 (L)"
+            className="inline-flex items-center gap-1.5 rounded-full border border-violet-400/55 bg-violet-500/20 px-2.5 py-1 font-mono text-[11px] font-semibold text-violet-100 shadow-[0_0_14px_rgba(139,92,246,0.25)] transition hover:border-amber-300/70 hover:bg-amber-500/20 hover:text-amber-100"
+          >
+            <History className="h-3 w-3 text-violet-300" />
+            <span>REPLAY</span>
+          </button>
+        )}
       </div>
 
       {/* Live Numeric Telemetry Counters */}
@@ -136,7 +151,7 @@ export function TopTelemetryBar(): JSX.Element {
 
         <button
           type="button"
-          onClick={() => setPaused(!paused)}
+          onClick={toggleDvrPlay}
           className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition focus:outline-none ${
             paused
               ? 'border-amber-400/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30 shadow-[0_0_15px_rgba(251,191,36,0.2)]'

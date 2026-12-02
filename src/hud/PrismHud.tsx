@@ -1,11 +1,13 @@
 import { useEffect } from 'react';
-import { Disc3, RotateCcw, ShieldOff, X } from 'lucide-react';
+import { Disc3, History, RotateCcw, ShieldOff, X } from 'lucide-react';
 import { usePrismStore } from '../store/usePrismStore';
 import { ControlDock } from './ControlDock';
 import { ElevationBanner } from './ElevationBanner';
 import { FavoritesBar } from './FavoritesBar';
 import { FilterPanel } from './FilterPanel';
+import { formatReplayOffset } from './hudUtils';
 import { NodeInspector } from './NodeInspector';
+import { TimelineScrubberBar } from './TimelineScrubberBar';
 import { TopTelemetryBar } from './TopTelemetryBar';
 
 export function PrismHud(): JSX.Element {
@@ -18,8 +20,18 @@ export function PrismHud(): JSX.Element {
   const lastBlockResult = usePrismStore((s) => s.lastBlockResult);
   const clearBlockResult = usePrismStore((s) => s.clearBlockResult);
   const clearAllBlockedIps = usePrismStore((s) => s.clearAllBlockedIps);
+  const dvrMode = usePrismStore((s) => s.dvrMode);
+  const paused = usePrismStore((s) => s.paused);
+  const dvrSpeed = usePrismStore((s) => s.dvrSpeed);
+  const dvrSnapshot = usePrismStore((s) => s.dvrSnapshot);
 
   const blockedCount = Object.keys(blockedIps).length;
+  const isReplay = dvrMode === 'replay';
+  const replayOffsetMs =
+    dvrSnapshot.frameCount > 0
+      ? Math.max(0, dvrSnapshot.newestMs - dvrSnapshot.playheadMs)
+      : 0;
+  const replayOffsetLabel = formatReplayOffset(replayOffsetMs);
 
   useEffect(() => {
     if (!lastKillResult) return;
@@ -38,12 +50,52 @@ export function PrismHud(): JSX.Element {
   }, [lastBlockResult, clearBlockResult]);
 
   return (
-    <div className="pointer-events-none fixed inset-0 z-30 flex flex-col justify-between p-3 sm:p-4">
-      {/* Top Telemetry + Pinned Favorites Bar + Elevation Fallback Notice + Result Toasts */}
-      <div className="flex flex-col">
-        <TopTelemetryBar />
-        <FavoritesBar />
-        <ElevationBanner />
+    <>
+      {isReplay && (
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none fixed inset-0 z-20 transition-colors duration-300 ${
+            paused
+              ? 'ring-1 ring-inset ring-amber-400/40 shadow-[inset_0_0_70px_rgba(245,158,11,0.14)]'
+              : 'ring-1 ring-inset ring-violet-400/40 shadow-[inset_0_0_70px_rgba(139,92,246,0.16)]'
+          }`}
+          style={{
+            background: paused
+              ? 'radial-gradient(circle at 50% 50%, transparent 62%, rgba(245, 158, 11, 0.08) 100%)'
+              : 'radial-gradient(circle at 50% 50%, transparent 62%, rgba(139, 92, 246, 0.1) 100%)',
+          }}
+        />
+      )}
+
+      <div className="pointer-events-none fixed inset-0 z-30 flex flex-col justify-between p-3 sm:p-4">
+        {/* Top Telemetry + Pinned Favorites Bar + Elevation Fallback Notice + Temporal Chip + Result Toasts */}
+        <div className="flex flex-col">
+          <TopTelemetryBar />
+          <FavoritesBar />
+          <ElevationBanner />
+
+          {isReplay && (
+            <div className="pointer-events-none mx-auto mt-2 flex justify-center">
+              <div
+                className={`inline-flex items-center gap-2 rounded-full border backdrop-blur-md px-3 py-1 font-mono text-[11px] font-semibold tracking-wider tabular-nums shadow-lg ${
+                  paused
+                    ? 'border-amber-400/50 bg-slate-950/75 text-amber-200 shadow-[0_0_18px_rgba(245,158,11,0.22)]'
+                    : 'border-violet-400/50 bg-slate-950/75 text-violet-100 shadow-[0_0_18px_rgba(139,92,246,0.25)]'
+                }`}
+              >
+                <History
+                  className={`h-3.5 w-3.5 ${
+                    paused ? 'text-amber-300' : 'text-violet-300'
+                  }`}
+                />
+                <span>
+                  {paused
+                    ? `FROZEN IN TIME · ${replayOffsetLabel}`
+                    : `TIME TRAVEL · ${replayOffsetLabel} · ${dvrSpeed}x`}
+                </span>
+              </div>
+            </div>
+          )}
 
         {lastKillResult && (
           <div
@@ -191,8 +243,10 @@ export function PrismHud(): JSX.Element {
             )}
           </div>
         )}
+        <TimelineScrubberBar />
         <ControlDock />
       </div>
     </div>
+    </>
   );
 }

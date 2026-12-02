@@ -302,3 +302,35 @@ export function formatElapsedDuration(sinceMs: number, nowMs = Date.now()): stri
   const remMins = mins % 60;
   return `${hours}시간 ${remMins}분`;
 }
+
+export function formatReplayOffset(offsetMs: number): string {
+  if (!Number.isFinite(offsetMs) || offsetMs <= 50) {
+    return 'LIVE';
+  }
+  const mins = Math.floor(offsetMs / 60_000);
+  const remMs = offsetMs % 60_000;
+  const secs = Math.floor(remMs / 1000);
+  const tenths = Math.floor((remMs % 1000) / 100);
+  return `-${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`;
+}
+
+export function formatClockTime(timestampMs: number): string {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return '--:--:--';
+  }
+  const date = new Date(timestampMs);
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+export function formatDvrDuration(durationMs: number): string {
+  const totalSec =
+    Number.isFinite(durationMs) && durationMs > 0
+      ? Math.floor(durationMs / 1000)
+      : 0;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
