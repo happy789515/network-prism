@@ -13,11 +13,11 @@ export const PROTOCOL_HEX: Record<ProtocolKind, string> = {
 
 /** HDR emissive multipliers (> 1.0 triggers selective mipmap Bloom). */
 export const PROTOCOL_HDR_MULTIPLIER: Record<ProtocolKind, number> = {
-  HTTPS: 2.1,
-  TCP: 1.85,
-  UDP: 2.2,
-  DNS: 2.5,
-  ICMP: 2.2,
+  HTTPS: 2.45,
+  TCP: 2.2,
+  UDP: 2.55,
+  DNS: 2.8,
+  ICMP: 2.5,
 };
 
 /** Pre-allocated base (LDR) colors per protocol. */

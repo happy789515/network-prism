@@ -11,19 +11,40 @@ import {
 
 export const MAX_PHOTONS = 4096;
 
+const TRAIL_SEGMENTS = 14;
+const MAX_SPAWNS_PER_FRAME = 84;
+
 const PHOTON_VERTEX_SHADER = /* glsl */ `
+  attribute float aPart;
   attribute vec3 aStartPos;
   attribute vec3 aCtrlPos;
   attribute vec3 aEndPos;
   attribute vec2 aTiming;
   attribute vec3 aColor;
   attribute float aScale;
+  attribute vec2 aExtra;
 
   uniform float uTime;
 
   varying vec3 vColor;
-  varying float vProgress;
+  varying float vPart;
+  varying float vTrailU;
+  varying float vSide;
   varying float vLifeFade;
+  varying float vSeed;
+  varying vec2 vQuadUv;
+
+  vec3 evalBezier(vec3 p0, vec3 p1, vec3 p2, float s) {
+    float oms = 1.0 - s;
+    return (oms * oms) * p0 + (2.0 * oms * s) * p1 + (s * s) * p2;
+  }
+
+  vec3 evalBezierTangent(vec3 p0, vec3 p1, vec3 p2, float s) {
+    float oms = 1.0 - s;
+    vec3 d = 2.0 * oms * (p1 - p0) + 2.0 * s * (p2 - p1);
+    float len = length(d);
+    return len > 0.0001 ? d / len : vec3(0.0, 0.0, 1.0);
+  }
 
   void main() {
     float duration = max(aTiming.y, 0.001);
@@ -32,52 +53,136 @@ const PHOTON_VERTEX_SHADER = /* glsl */ `
     if (aScale <= 0.0 || t <= 0.0 || t >= 1.0) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       vColor = vec3(0.0);
-      vProgress = 0.0;
+      vPart = aPart;
+      vTrailU = 0.0;
+      vSide = 0.0;
       vLifeFade = 0.0;
+      vSeed = 0.0;
+      vQuadUv = vec2(0.0);
       return;
     }
 
-    float oneMinusT = 1.0 - t;
-    vec3 bezierPos = (oneMinusT * oneMinusT) * aStartPos
-                   + (2.0 * oneMinusT * t) * aCtrlPos
-                   + (t * t) * aEndPos;
-
-    vec3 tangent = 2.0 * oneMinusT * (aCtrlPos - aStartPos)
-                 + 2.0 * t * (aEndPos - aCtrlPos);
-    float tangentLen = length(tangent);
-    vec3 forward = tangentLen > 0.0001 ? tangent / tangentLen : vec3(0.0, 0.0, 1.0);
-
-    vec3 upRef = abs(forward.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-    vec3 right = normalize(cross(upRef, forward));
-    vec3 up = cross(forward, right);
-
-    float widthScale = aScale * 0.34;
-    float lengthScale = aScale * 1.1;
-
-    vec3 worldPos = bezierPos
-                  + right * (position.x * widthScale)
-                  + up * (position.y * widthScale)
-                  + forward * (position.z * lengthScale);
+    float launchFade = smoothstep(0.0, 0.06, t);
+    float arrivalFade = 1.0 - smoothstep(0.86, 1.0, t);
+    float lifeFade = launchFade * arrivalFade;
 
     vColor = aColor;
-    vProgress = clamp((position.z + 0.65) / 1.0, 0.0, 1.0);
-    vLifeFade = smoothstep(0.0, 0.08, t) * (1.0 - smoothstep(0.84, 1.0, t));
+    vPart = aPart;
+    vLifeFade = lifeFade;
+    vSeed = aExtra.y;
 
-    gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+    if (aPart < 0.5) {
+      // Part A: Curved 3D Quadratic Bezier meteor trail ribbon
+      float u = position.x;
+      float side = position.y;
+      float trailSpan = clamp(aExtra.x, 0.05, 0.5);
+
+      float launchSpanRatio = clamp(t / max(trailSpan, 0.001), 0.0, 1.0);
+      float arrivalSpanRatio = 1.0 - smoothstep(0.84, 1.0, t);
+      float effectiveTrailSpan = trailSpan * launchSpanRatio * arrivalSpanRatio;
+      float tSample = clamp(t - u * effectiveTrailSpan, 0.0, 1.0);
+
+      vec3 posSample = evalBezier(aStartPos, aCtrlPos, aEndPos, tSample);
+      vec3 tangent = evalBezierTangent(aStartPos, aCtrlPos, aEndPos, tSample);
+
+      vec3 toCam = cameraPosition - posSample;
+      float toCamLen = length(toCam);
+      vec3 viewDir = toCamLen > 0.0001 ? toCam / toCamLen : vec3(0.0, 0.0, 1.0);
+
+      vec3 sideCross = cross(tangent, viewDir);
+      float sideLen = length(sideCross);
+      vec3 sideDir = sideLen > 0.0001
+        ? sideCross / sideLen
+        : normalize(cross(tangent, abs(tangent.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+
+      float taper = pow(max(1.0 - u, 0.0001), 1.65) * (1.0 - u * 0.12);
+      float halfWidth = (0.24 + 0.14 * aExtra.y) * aScale * taper * (0.35 + 0.65 * launchSpanRatio);
+      vec3 worldPos = posSample + sideDir * (side * halfWidth);
+
+      vTrailU = u;
+      vSide = side;
+      vQuadUv = vec2(0.0);
+      gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+    } else {
+      // Part B: Camera-aligned starburst head quad extracted from viewMatrix rows [0] and [1]
+      vec3 headPos = evalBezier(aStartPos, aCtrlPos, aEndPos, t);
+      vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+      vec3 camUp = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+
+      float quadRadius = (0.88 + 0.50 * aExtra.y) * aScale;
+      vec3 worldPos = headPos
+                    + camRight * (position.x * quadRadius)
+                    + camUp * (position.y * quadRadius);
+
+      vTrailU = 0.0;
+      vSide = 0.0;
+      vQuadUv = position.xy;
+      gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+    }
   }
 `;
 
 const PHOTON_FRAGMENT_SHADER = /* glsl */ `
+  uniform float uTime;
+
   varying vec3 vColor;
-  varying float vProgress;
+  varying float vPart;
+  varying float vTrailU;
+  varying float vSide;
   varying float vLifeFade;
+  varying float vSeed;
+  varying vec2 vQuadUv;
 
   void main() {
-    if (vLifeFade <= 0.001) discard;
-    float headGlow = pow(vProgress, 1.45);
-    vec3 hdr = vColor * (0.35 + 1.45 * headGlow) * vLifeFade;
-    float alpha = clamp(vLifeFade * (0.28 + 0.72 * vProgress), 0.0, 1.0);
-    gl_FragColor = vec4(hdr, alpha);
+    if (vLifeFade <= 0.002) discard;
+
+    float intensityGain = clamp(max(vColor.r, max(vColor.g, vColor.b)) * 0.45, 0.12, 1.35);
+
+    if (vPart < 0.5) {
+      // Part A: Curved Bezier meteor trail ribbon
+      float absSide = clamp(abs(vSide), 0.0, 1.0);
+      float sideBase = max(1.0 - absSide, 0.0001);
+      float coreMask = pow(sideBase, 2.6);
+      float auraMask = pow(sideBase, 1.15) * smoothstep(1.0, 0.85, absSide);
+
+      float trailBase = max(1.0 - vTrailU, 0.0001);
+      float tailFade = pow(trailBase, 1.85) * smoothstep(1.0, 0.93, vTrailU);
+
+      float shimmerWave = 0.5 + 0.5 * sin(vTrailU * 26.0 - uTime * 18.0 + vSeed * 40.0);
+      float shimmer = 0.84 + 0.28 * shimmerWave * smoothstep(0.04, 0.42, vTrailU);
+
+      vec3 whiteCoreTint = mix(vColor, vec3(2.8, 2.8, 3.0) * intensityGain, 0.72 * (1.0 - 0.45 * vTrailU));
+      vec3 hdr = (vColor * 1.05 + whiteCoreTint * coreMask * 1.15) * shimmer;
+
+      float alpha = clamp(auraMask * tailFade * vLifeFade, 0.0, 1.0);
+      if (alpha <= 0.001) discard;
+      gl_FragColor = vec4(hdr, alpha);
+    } else {
+      // Part B: Brilliant shooting-star starburst head quad
+      float dist = length(vQuadUv);
+      if (dist >= 1.0) discard;
+
+      float core = exp(-dist * dist * 24.0);
+      float innerGlow = exp(-dist * dist * 8.5);
+      float edgeMask = smoothstep(1.0, 0.18, dist);
+      float halo = pow(max(1.0 - dist, 0.0001), 2.4) * edgeMask;
+
+      float ax = abs(vQuadUv.x);
+      float ay = abs(vQuadUv.y);
+      float spikeH = exp(-ay * 22.0) * exp(-ax * 3.8);
+      float spikeV = exp(-ax * 22.0) * exp(-ay * 3.8);
+      float spikes = (spikeH + spikeV) * smoothstep(1.0, 0.22, dist);
+
+      float coreIntensity = (3.8 * core + 1.35 * innerGlow) * intensityGain;
+      vec3 whiteCore = vec3(1.0, 0.99, 0.97) * coreIntensity + vColor * (0.45 * core);
+      vec3 radialHalo = vColor * (1.25 * halo);
+      vec3 spikeColor = mix(vColor, vec3(2.5) * intensityGain, 0.65) * (1.45 * spikes);
+
+      vec3 hdr = whiteCore + radialHalo + spikeColor;
+      float alpha = clamp((core + halo * 0.72 + spikes * 0.85) * vLifeFade, 0.0, 1.0);
+      if (alpha <= 0.001) discard;
+      gl_FragColor = vec4(hdr, alpha);
+    }
   }
 `;
 
@@ -94,44 +199,99 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
 const _fallbackAxis = new THREE.Vector3(1, 0, 0);
 const _color = new THREE.Color();
 
-/** Builds a lightweight 8-triangle 3D diamond comet oriented along +Z (tail -0.65, head +0.35). */
-function createCometBaseGeometry(): THREE.BufferGeometry {
-  const waist = 0.12;
-  const tail = -0.65;
-  const head = 0.35;
+/**
+ * Builds a single combined indexed base geometry containing:
+ * - Part A (`aPart = 0.0`): 14-segment curved trail ribbon (`u ∈ [0, 1]`, `side ∈ {-1, +1}`)
+ * - Part B (`aPart = 1.0`): camera-aligned starburst head quad (`[-1, 1] x [-1, 1]`)
+ */
+function createShootingStarBaseGeometry(): THREE.BufferGeometry {
+  const ringCount = TRAIL_SEGMENTS + 1;
+  const ribbonVertCount = ringCount * 2;
+  const totalVertCount = ribbonVertCount + 4;
 
-  // 8 triangles around Z axis
-  const positions = new Float32Array([
-    // Head pyramid (4 triangles)
-    0, 0, head,  waist, 0, 0,   0, waist, 0,
-    0, 0, head,  0, waist, 0,  -waist, 0, 0,
-    0, 0, head, -waist, 0, 0,   0, -waist, 0,
-    0, 0, head,  0, -waist, 0,  waist, 0, 0,
-    // Tail pyramid (4 triangles)
-    0, 0, tail,  0, waist, 0,   waist, 0, 0,
-    0, 0, tail, -waist, 0, 0,   0, waist, 0,
-    0, 0, tail,  0, -waist, 0, -waist, 0, 0,
-    0, 0, tail,  waist, 0, 0,   0, -waist, 0,
-  ]);
+  const positions = new Float32Array(totalVertCount * 3);
+  const parts = new Float32Array(totalVertCount);
+
+  // Part A: 14 longitudinal segments along u ∈ [0, 1]
+  for (let i = 0; i < ringCount; i++) {
+    const u = i / TRAIL_SEGMENTS;
+    const vLeft = i * 2;
+    const vRight = vLeft + 1;
+
+    positions[vLeft * 3] = u;
+    positions[vLeft * 3 + 1] = -1.0;
+    positions[vLeft * 3 + 2] = 0.0;
+    parts[vLeft] = 0.0;
+
+    positions[vRight * 3] = u;
+    positions[vRight * 3 + 1] = 1.0;
+    positions[vRight * 3 + 2] = 0.0;
+    parts[vRight] = 0.0;
+  }
+
+  // Part B: 4-vertex billboard quad
+  const quadBase = ribbonVertCount;
+  const quadCoords: readonly [number, number][] = [
+    [-1.0, -1.0],
+    [1.0, -1.0],
+    [1.0, 1.0],
+    [-1.0, 1.0],
+  ];
+  for (let q = 0; q < 4; q++) {
+    const vIdx = quadBase + q;
+    positions[vIdx * 3] = quadCoords[q][0];
+    positions[vIdx * 3 + 1] = quadCoords[q][1];
+    positions[vIdx * 3 + 2] = 0.0;
+    parts[vIdx] = 1.0;
+  }
+
+  // Indices: 14 * 2 triangles for Part A + 2 triangles for Part B
+  const indices = new Uint16Array(TRAIL_SEGMENTS * 6 + 6);
+  let ptr = 0;
+  for (let i = 0; i < TRAIL_SEGMENTS; i++) {
+    const v0 = i * 2;
+    const v1 = v0 + 1;
+    const v2 = v0 + 2;
+    const v3 = v0 + 3;
+
+    indices[ptr++] = v0;
+    indices[ptr++] = v1;
+    indices[ptr++] = v2;
+
+    indices[ptr++] = v1;
+    indices[ptr++] = v3;
+    indices[ptr++] = v2;
+  }
+
+  indices[ptr++] = quadBase;
+  indices[ptr++] = quadBase + 1;
+  indices[ptr++] = quadBase + 2;
+
+  indices[ptr++] = quadBase;
+  indices[ptr++] = quadBase + 2;
+  indices[ptr++] = quadBase + 3;
 
   const base = new THREE.BufferGeometry();
+  base.setIndex(new THREE.BufferAttribute(indices, 1));
   base.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  base.setAttribute('aPart', new THREE.BufferAttribute(parts, 1));
   return base;
 }
 
 /**
- * Fixed-capacity GPU-driven photon pool (`MAX_PHOTONS = 4096`) draining
- * `sceneBuffer.pendingPhotons` in `useFrame` with zero per-frame allocations.
+ * Fixed-capacity GPU-driven shooting-star photon pool (`MAX_PHOTONS = 4096`, 1 draw call)
+ * draining `sceneBuffer.pendingPhotons` in `useFrame` with zero per-frame allocations.
  */
 export function PacketPhotonPool(): JSX.Element {
   const simTimeRef = useRef(0);
   const cursorRef = useRef(0);
 
   const pool = useMemo(() => {
-    const base = createCometBaseGeometry();
+    const base = createShootingStarBaseGeometry();
     const geometry = new THREE.InstancedBufferGeometry();
     geometry.index = base.index;
     geometry.attributes.position = base.attributes.position;
+    geometry.attributes.aPart = base.attributes.aPart;
     geometry.instanceCount = MAX_PHOTONS;
 
     const startArr = new Float32Array(MAX_PHOTONS * 3);
@@ -140,6 +300,7 @@ export function PacketPhotonPool(): JSX.Element {
     const timingArr = new Float32Array(MAX_PHOTONS * 2);
     const colorArr = new Float32Array(MAX_PHOTONS * 3);
     const scaleArr = new Float32Array(MAX_PHOTONS);
+    const extraArr = new Float32Array(MAX_PHOTONS * 2);
 
     const aStartPos = new THREE.InstancedBufferAttribute(startArr, 3);
     const aCtrlPos = new THREE.InstancedBufferAttribute(ctrlArr, 3);
@@ -147,6 +308,7 @@ export function PacketPhotonPool(): JSX.Element {
     const aTiming = new THREE.InstancedBufferAttribute(timingArr, 2);
     const aColor = new THREE.InstancedBufferAttribute(colorArr, 3);
     const aScale = new THREE.InstancedBufferAttribute(scaleArr, 1);
+    const aExtra = new THREE.InstancedBufferAttribute(extraArr, 2);
 
     aStartPos.setUsage(THREE.DynamicDrawUsage);
     aCtrlPos.setUsage(THREE.DynamicDrawUsage);
@@ -154,6 +316,7 @@ export function PacketPhotonPool(): JSX.Element {
     aTiming.setUsage(THREE.DynamicDrawUsage);
     aColor.setUsage(THREE.DynamicDrawUsage);
     aScale.setUsage(THREE.DynamicDrawUsage);
+    aExtra.setUsage(THREE.DynamicDrawUsage);
 
     geometry.setAttribute('aStartPos', aStartPos);
     geometry.setAttribute('aCtrlPos', aCtrlPos);
@@ -161,6 +324,7 @@ export function PacketPhotonPool(): JSX.Element {
     geometry.setAttribute('aTiming', aTiming);
     geometry.setAttribute('aColor', aColor);
     geometry.setAttribute('aScale', aScale);
+    geometry.setAttribute('aExtra', aExtra);
 
     const material = new THREE.ShaderMaterial({
       vertexShader: PHOTON_VERTEX_SHADER,
@@ -168,6 +332,7 @@ export function PacketPhotonPool(): JSX.Element {
       uniforms: {
         uTime: { value: 0 },
       },
+      side: THREE.DoubleSide,
       transparent: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
@@ -184,12 +349,14 @@ export function PacketPhotonPool(): JSX.Element {
       timingArr,
       colorArr,
       scaleArr,
+      extraArr,
       aStartPos,
       aCtrlPos,
       aEndPos,
       aTiming,
       aColor,
       aScale,
+      aExtra,
     };
   }, []);
 
@@ -215,7 +382,8 @@ export function PacketPhotonPool(): JSX.Element {
     const simTime = simTimeRef.current;
     pool.material.uniforms.uTime.value = simTime;
 
-    if (pending.length === 0) return;
+    const pendingCount = pending.length;
+    if (pendingCount === 0) return;
 
     const elapsedSec = state.clock.elapsedTime;
     const nowMs =
@@ -230,9 +398,22 @@ export function PacketPhotonPool(): JSX.Element {
     const selectedRemoteIp =
       selectedNode?.kind === 'remote' ? selectedNode.id : null;
 
+    // Gentle density damping under heavy burst traffic (e.g. supernova-stress)
+    // so additive blending stays a luminous meteor shower instead of solid whiteout.
+    const excessPending = pendingCount > 60 ? pendingCount - 60 : 0;
+    const densityBrightness =
+      excessPending > 0 ? Math.max(0.45, 1.0 - excessPending / 260) : 1.0;
+    const densityScale =
+      excessPending > 0 ? Math.max(0.76, 1.0 - excessPending / 520) : 1.0;
+    const keepRatio =
+      pendingCount > MAX_SPAWNS_PER_FRAME
+        ? MAX_SPAWNS_PER_FRAME / pendingCount
+        : 1.0;
+
+    let spawnBudget = 0.0;
     let spawnedCount = 0;
 
-    for (let i = 0; i < pending.length; i++) {
+    for (let i = 0; i < pendingCount; i++) {
       const photon = pending[i];
 
       if (!protocolFilter[photon.protocol]) continue;
@@ -249,6 +430,10 @@ export function PacketPhotonPool(): JSX.Element {
       if (!sat || !star) continue;
 
       recordLinkActivity(photon.pid, photon.remoteIp, nowMs);
+
+      spawnBudget += keepRatio;
+      if (spawnBudget < 1.0) continue;
+      spawnBudget -= 1.0;
 
       computeSatellitePosition(sat, elapsedSec, _satPos);
       _starPos.set(star.x, star.y, star.z);
@@ -277,8 +462,10 @@ export function PacketPhotonPool(): JSX.Element {
       const slot = cursorRef.current;
       cursorRef.current = (slot + 1) % MAX_PHOTONS;
 
-      // Deterministic slight arc variation per slot (zero Math.random GC overhead)
-      const jitter = ((slot * 2654435761) & 0xff) / 255 - 0.5;
+      // Deterministic slot hashes (zero Math.random GC overhead)
+      const hash1 = (((slot * 2654435761) >>> 0) & 0xffff) / 65535;
+      const hash2 = ((((slot + i * 17) * 2246822519) >>> 0) & 0xffff) / 65535;
+      const jitter = hash1 - 0.5;
       const arcLift = dist * (0.16 + Math.abs(jitter) * 0.14);
       const sideSign = isOutbound ? 1 : -1;
 
@@ -288,31 +475,37 @@ export function PacketPhotonPool(): JSX.Element {
         .addScaledVector(_upAxis, (isOutbound ? 0.55 : -0.35) * arcLift + jitter * 3.2);
 
       // Highlight flows connected to selectedNode, dim unrelated traffic
-      let brightnessMult = 1.0;
-      let scaleMult = 1.0;
+      let brightnessMult = densityBrightness;
+      let scaleMult = densityScale;
       if (selectedNode !== null && selectedNode.kind !== 'core') {
         const connected =
           (selectedPid !== null && photon.pid === selectedPid) ||
           (selectedRemoteIp !== null && photon.remoteIp === selectedRemoteIp);
         if (connected) {
-          brightnessMult = 1.35;
-          scaleMult = 1.3;
+          brightnessMult = Math.max(densityBrightness * 1.35, 1.15);
+          scaleMult = Math.max(densityScale * 1.25, 1.1);
         } else {
           brightnessMult = 0.16;
-          scaleMult = 0.72;
+          scaleMult = 0.7;
         }
       }
 
       _color.copy(PROTOCOL_HDR_COLORS[photon.protocol]).multiplyScalar(brightnessMult);
 
       const sizeWeight =
-        0.55 +
+        0.58 +
         Math.min(Math.log10(1 + photon.bytes) * 0.08, 0.35) +
         Math.min(Math.log2(Math.max(1, photon.weight)) * 0.1, 0.4);
-      const finalScale = Math.min(sizeWeight * scaleMult, 1.35);
+      const finalScale = Math.min(sizeWeight * scaleMult, 1.42);
 
-      const baseDuration = photon.protocol === 'DNS' ? 0.5 : 0.78;
-      const duration = baseDuration + (jitter + 0.5) * 0.34;
+      // Shooting-star flight durations: 0.65..0.85s for DNS, 0.95..1.45s standard
+      const duration =
+        photon.protocol === 'DNS'
+          ? 0.65 + hash1 * 0.2
+          : 0.95 + hash1 * 0.5;
+
+      const trailSpan = 0.2 + hash2 * 0.14;
+      const seed = hash1;
 
       const idx3 = slot * 3;
       const idx2 = slot * 2;
@@ -338,6 +531,9 @@ export function PacketPhotonPool(): JSX.Element {
 
       pool.scaleArr[slot] = finalScale;
 
+      pool.extraArr[idx2] = trailSpan;
+      pool.extraArr[idx2 + 1] = seed;
+
       spawnedCount++;
     }
 
@@ -351,6 +547,7 @@ export function PacketPhotonPool(): JSX.Element {
       pool.aTiming.needsUpdate = true;
       pool.aColor.needsUpdate = true;
       pool.aScale.needsUpdate = true;
+      pool.aExtra.needsUpdate = true;
     }
   });
 
