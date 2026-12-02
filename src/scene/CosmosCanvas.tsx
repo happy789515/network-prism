@@ -6,6 +6,7 @@ import { CoreStar } from './CoreStar';
 import { ProcessSatellites } from './ProcessSatellites';
 import { OuterGalaxyStars } from './OuterGalaxyStars';
 import { PacketPhotonPool } from './PacketPhotonPool';
+import { PlanetCollisionEffect } from './PlanetCollisionEffect';
 import { CameraRig } from './CameraRig';
 
 /**
@@ -37,10 +38,11 @@ export function CosmosCanvas(): JSX.Element {
       <ProcessSatellites />
       <OuterGalaxyStars />
       <PacketPhotonPool />
+      <PlanetCollisionEffect />
       <CameraRig />
 
       <EffectComposer multisampling={0}>
-        <Bloom mipmapBlur luminanceThreshold={1.0} intensity={0.85} />
+        <Bloom mipmapBlur luminanceThreshold={1.0} intensity={1.05} radius={0.72} />
       </EffectComposer>
     </Canvas>
   );

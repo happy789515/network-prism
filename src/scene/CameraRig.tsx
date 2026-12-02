@@ -15,6 +15,9 @@ const _targetPos = new THREE.Vector3();
 const _desiredCamPos = new THREE.Vector3();
 const _offsetDir = new THREE.Vector3();
 const _satPos = new THREE.Vector3();
+const _appliedShakeOffset = new THREE.Vector3();
+
+const SHAKE_DECAY_WINDOW_SEC = 0.42;
 
 /**
  * OrbitControls rig with smooth damping and camera warp/tracking
@@ -41,6 +44,13 @@ export function CameraRig(): JSX.Element {
   useFrame((state, delta) => {
     const controls = controlsRef.current;
     if (!controls) return;
+
+    // Undo previous frame's micro-shake offset before OrbitControls reads/updates pose
+    if (_appliedShakeOffset.lengthSq() > 0) {
+      camera.position.sub(_appliedShakeOffset);
+      controls.target.sub(_appliedShakeOffset);
+      _appliedShakeOffset.set(0, 0, 0);
+    }
 
     const dt = Math.min(delta, 0.05);
     const elapsedSec = state.clock.elapsedTime;
@@ -126,6 +136,22 @@ export function CameraRig(): JSX.Element {
     }
 
     controls.update();
+
+    // 4. Damped zero-GC camera micro-shake on planet collision impact (zero permanent drift)
+    if (elapsedSec < sceneBuffer.cameraShakeUntilSec && sceneBuffer.cameraShakeIntensity > 0) {
+      const rem = Math.min(
+        1,
+        Math.max(0, (sceneBuffer.cameraShakeUntilSec - elapsedSec) / SHAKE_DECAY_WINDOW_SEC),
+      );
+      const amp = rem * rem * sceneBuffer.cameraShakeIntensity * 0.52;
+      _appliedShakeOffset.set(
+        (Math.sin(elapsedSec * 67.3) + 0.5 * Math.cos(elapsedSec * 113.1)) * amp,
+        (Math.cos(elapsedSec * 73.7) + 0.5 * Math.sin(elapsedSec * 97.9)) * amp,
+        Math.sin(elapsedSec * 59.1 + 1.3) * 0.7 * amp,
+      );
+      camera.position.add(_appliedShakeOffset);
+      controls.target.add(_appliedShakeOffset);
+    }
   });
 
   return (

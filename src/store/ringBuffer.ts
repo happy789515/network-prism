@@ -27,13 +27,30 @@ export interface RemoteStarRuntime extends RemoteStarDto {
 }
 
 export const MAX_PHOTON_QUEUE = 4096;
+export const COLLISION_IMPACT_DURATION_SEC = 1.15;
+export const COLLISION_TOTAL_DURATION_SEC = 2.80;
 
 const STALE_NODE_TTL_MS = 25_000;
+const DESTROYED_PID_TTL_MS = 30_000;
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
 const GOLDEN_RATIO_CONJUGATE = 0.6180339887498949;
 const PLASTIC_CONSTANT_INV = 0.7548776662466927;
 const GALAXY_MIN_RADIUS = 38;
 const GALAXY_MAX_RADIUS = 115;
+
+export interface PlanetCollisionEvent {
+  pid: number;
+  processName: string;
+  startSec: number | null;
+  impacted: boolean;
+  impactX: number;
+  impactY: number;
+  impactZ: number;
+  approachAngle: number;
+  approachElev: number;
+  seed: number;
+  onImpact?: () => void;
+}
 
 export interface PrismSceneBuffer {
   pendingPhotons: PhotonSpawnDto[];
@@ -41,6 +58,10 @@ export interface PrismSceneBuffer {
   remoteStars: Map<string, RemoteStarRuntime>;
   hostnames: Map<string, string>;
   latestSummary: TickSummaryDto;
+  activeCollisions: Map<number, PlanetCollisionEvent>;
+  destroyedPids: Map<number, number>;
+  cameraShakeUntilSec: number;
+  cameraShakeIntensity: number;
 }
 
 export const sceneBuffer: PrismSceneBuffer = {
@@ -56,7 +77,68 @@ export const sceneBuffer: PrismSceneBuffer = {
     activeProcesses: 0,
     activeRemoteStars: 0,
   },
+  activeCollisions: new Map(),
+  destroyedPids: new Map(),
+  cameraShakeUntilSec: 0,
+  cameraShakeIntensity: 0,
 };
+
+let nextCollisionSeq = 1;
+
+export function triggerPlanetCollision(
+  pid: number,
+  processName: string,
+  onImpact?: () => void,
+): void {
+  const existing = sceneBuffer.activeCollisions.get(pid);
+  if (existing && !existing.impacted) {
+    return;
+  }
+
+  const seq = nextCollisionSeq;
+  nextCollisionSeq += 1;
+  const seed = hashFnv1a(`${pid}:${seq}`, 0x517cc1b7);
+  const sat = sceneBuffer.satellites.get(pid);
+
+  const approachAngle = ((seed & 0xffff) / 0xffff) * Math.PI * 2;
+  const approachElev = 0.28 + (((seed >>> 16) & 0xff) / 255) * 0.42;
+
+  sceneBuffer.activeCollisions.set(pid, {
+    pid,
+    processName,
+    startSec: null,
+    impacted: false,
+    impactX: sat ? Math.cos(sat.orbitAngle) * sat.orbitRadius : 10,
+    impactY: 0,
+    impactZ: sat ? Math.sin(sat.orbitAngle) * sat.orbitRadius : 0,
+    approachAngle,
+    approachElev,
+    seed,
+    onImpact,
+  });
+}
+
+export function markProcessDestroyed(pid: number, ttlMs = DESTROYED_PID_TTL_MS): void {
+  sceneBuffer.destroyedPids.set(pid, Date.now() + ttlMs);
+}
+
+export function unmarkProcessDestroyed(pid: number): void {
+  sceneBuffer.destroyedPids.delete(pid);
+}
+
+export function clearDestroyedProcesses(): void {
+  sceneBuffer.destroyedPids.clear();
+}
+
+export function isProcessDestroyed(pid: number, nowMs = Date.now()): boolean {
+  const expiresAt = sceneBuffer.destroyedPids.get(pid);
+  if (expiresAt === undefined) return false;
+  if (expiresAt <= nowMs) {
+    sceneBuffer.destroyedPids.delete(pid);
+    return false;
+  }
+  return true;
+}
 
 let nextSatelliteSlot = 0;
 
@@ -130,6 +212,12 @@ export function ingestTickBatch(batch: PacketTickBatch): void {
   const nowMs = batch.summary.timestampMs > 0 ? batch.summary.timestampMs : Date.now();
   sceneBuffer.latestSummary = batch.summary;
 
+  for (const [pid, expiresAt] of sceneBuffer.destroyedPids) {
+    if (expiresAt <= nowMs) {
+      sceneBuffer.destroyedPids.delete(pid);
+    }
+  }
+
   for (let i = 0; i < batch.resolvedHosts.length; i += 1) {
     const patch = batch.resolvedHosts[i];
     sceneBuffer.hostnames.set(patch.ip, patch.hostname);
@@ -141,6 +229,9 @@ export function ingestTickBatch(batch: PacketTickBatch): void {
 
   for (let i = 0; i < batch.processes.length; i += 1) {
     const proc = batch.processes[i];
+    if (sceneBuffer.destroyedPids.has(proc.pid)) {
+      continue;
+    }
     const existing = sceneBuffer.satellites.get(proc.pid);
     if (existing) {
       existing.name = proc.name;
@@ -185,7 +276,11 @@ export function ingestTickBatch(batch: PacketTickBatch): void {
 
   const queue = sceneBuffer.pendingPhotons;
   for (let i = 0; i < batch.photons.length; i += 1) {
-    queue.push(batch.photons[i]);
+    const photon = batch.photons[i];
+    if (sceneBuffer.destroyedPids.has(photon.pid)) {
+      continue;
+    }
+    queue.push(photon);
   }
   if (queue.length > MAX_PHOTON_QUEUE) {
     queue.splice(0, queue.length - MAX_PHOTON_QUEUE);

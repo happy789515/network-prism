@@ -78,3 +78,11 @@ export interface CaptureStatusDto {
   boundInterfaceIp: string | null;
   message: string | null;
 }
+
+export interface KillProcessResultDto {
+  pid: number;
+  processName: string | null;
+  success: boolean;
+  simulated: boolean;
+  message: string;
+}

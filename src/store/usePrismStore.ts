@@ -3,6 +3,7 @@ import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import type {
   CaptureMode,
   CaptureStatusDto,
+  KillProcessResultDto,
   PacketDirection,
   PacketTickBatch,
   PhotonSpawnDto,
@@ -13,7 +14,16 @@ import type {
   SimulationPreset,
   TickSummaryDto,
 } from '../types/network';
-import { ingestTickBatch, type SelectedNodeRef } from './ringBuffer';
+import {
+  clearDestroyedProcesses,
+  ingestTickBatch,
+  isProcessDestroyed,
+  markProcessDestroyed,
+  sceneBuffer,
+  triggerPlanetCollision,
+  unmarkProcessDestroyed,
+  type SelectedNodeRef,
+} from './ringBuffer';
 
 export interface ProtocolFilterState {
   HTTPS: boolean;
@@ -32,6 +42,9 @@ export interface PrismStoreState {
   processSearch: string;
   selectedNode: SelectedNodeRef | null;
   paused: boolean;
+  killingPids: Record<number, 'incoming' | 'impacting'>;
+  lastKillResult: KillProcessResultDto | null;
+  killedMockCount: number;
   startStream: () => Promise<void>;
   setMode: (mode: CaptureMode) => Promise<void>;
   setPreset: (preset: SimulationPreset) => Promise<void>;
@@ -40,6 +53,9 @@ export interface PrismStoreState {
   selectNode: (node: SelectedNodeRef | null) => void;
   setPaused: (paused: boolean) => void;
   requestElevation: () => Promise<void>;
+  killProcess: (pid: number, processName?: string) => Promise<void>;
+  clearKillResult: () => void;
+  restoreMockProcesses: () => Promise<void>;
 }
 
 const INITIAL_SUMMARY: TickSummaryDto = {
@@ -156,7 +172,20 @@ class BrowserMockTrafficEngine {
   private procTotals = new Map<number, { totalBytes: number; emaIn: number; emaOut: number }>();
   private starTotals = new Map<string, { totalBytes: number; packetCount: number; emaBytes: number }>();
   private announcedHosts = new Set<string>();
+  private killedPids = new Set<number>();
   private radarCursor = 0;
+
+  public killPid(pid: number): void {
+    this.killedPids.add(pid);
+  }
+
+  public clearKilledPids(): void {
+    this.killedPids.clear();
+  }
+
+  public getKilledCount(): number {
+    return this.killedPids.size;
+  }
 
   private nextRand(): number {
     let x = this.rngState;
@@ -246,65 +275,67 @@ class BrowserMockTrafficEngine {
       }
     };
 
-    if (preset === 'idle-orbit') {
-      if (this.nextRand() < 0.35) {
-        const proc = activeProcs[this.randInt(0, activeProcs.length - 1)];
-        const star = activeStars[this.randInt(0, activeStars.length - 1)];
-        const isDns = star.protocol === 'DNS';
-        emitPacket(proc, star, star.protocol, 'outbound', isDns ? 68 : 84);
-        if (this.nextRand() < 0.75) {
-          emitPacket(proc, star, star.protocol, 'inbound', isDns ? 142 : 128);
+    if (activeProcs.length > 0 && activeStars.length > 0) {
+      if (preset === 'idle-orbit') {
+        if (this.nextRand() < 0.35) {
+          const proc = activeProcs[this.randInt(0, activeProcs.length - 1)];
+          const star = activeStars[this.randInt(0, activeStars.length - 1)];
+          const isDns = star.protocol === 'DNS';
+          emitPacket(proc, star, star.protocol, 'outbound', isDns ? 68 : 84);
+          if (this.nextRand() < 0.75) {
+            emitPacket(proc, star, star.protocol, 'inbound', isDns ? 142 : 128);
+          }
         }
-      }
-    } else if (preset === 'daily-browsing') {
-      const burstCount = this.randInt(3, 8);
-      for (let i = 0; i < burstCount; i += 1) {
-        const proc = activeProcs[this.randInt(0, activeProcs.length - 1)];
-        const star = activeStars[this.randInt(0, activeStars.length - 1)];
-        const dir: PacketDirection = this.nextRand() < 0.65 ? 'inbound' : 'outbound';
-        const bytes =
-          star.protocol === 'DNS'
-            ? this.randInt(64, 210)
-            : dir === 'inbound'
-              ? this.randInt(320, 1420)
-              : this.randInt(64, 480);
-        emitPacket(proc, star, star.protocol, dir, bytes);
-      }
-    } else if (preset === 'warp-download') {
-      const steamProc = activeProcs[0];
-      const cdnStars = activeStars.slice(0, 3);
-      for (const star of cdnStars) {
-        const streamBurst = this.randInt(14, 24);
-        for (let i = 0; i < streamBurst; i += 1) {
-          emitPacket(steamProc, star, star.protocol, 'inbound', this.randInt(1400, 1500), 2);
+      } else if (preset === 'daily-browsing') {
+        const burstCount = this.randInt(3, 8);
+        for (let i = 0; i < burstCount; i += 1) {
+          const proc = activeProcs[this.randInt(0, activeProcs.length - 1)];
+          const star = activeStars[this.randInt(0, activeStars.length - 1)];
+          const dir: PacketDirection = this.nextRand() < 0.65 ? 'inbound' : 'outbound';
+          const bytes =
+            star.protocol === 'DNS'
+              ? this.randInt(64, 210)
+              : dir === 'inbound'
+                ? this.randInt(320, 1420)
+                : this.randInt(64, 480);
+          emitPacket(proc, star, star.protocol, dir, bytes);
         }
-        const ackCount = this.randInt(2, 4);
-        for (let i = 0; i < ackCount; i += 1) {
-          emitPacket(steamProc, star, 'TCP', 'outbound', this.randInt(44, 64));
+      } else if (preset === 'warp-download') {
+        const steamProc = activeProcs[0];
+        const cdnStars = activeStars.slice(0, 3);
+        for (const star of cdnStars) {
+          const streamBurst = this.randInt(14, 24);
+          for (let i = 0; i < streamBurst; i += 1) {
+            emitPacket(steamProc, star, star.protocol, 'inbound', this.randInt(1400, 1500), 2);
+          }
+          const ackCount = this.randInt(2, 4);
+          for (let i = 0; i < ackCount; i += 1) {
+            emitPacket(steamProc, star, 'TCP', 'outbound', this.randInt(44, 64));
+          }
         }
-      }
-    } else if (preset === 'radar-sweep') {
-      const scannerStar = activeStars[activeStars.length - 1];
-      const probeCount = 4;
-      for (let i = 0; i < probeCount; i += 1) {
-        const proc = activeProcs[(this.radarCursor + i) % activeProcs.length];
-        const proto: ProtocolKind = i % 3 === 0 ? 'ICMP' : i % 3 === 1 ? 'TCP' : 'UDP';
-        emitPacket(proc, scannerStar, proto, 'inbound', this.randInt(48, 96));
-        if (this.nextRand() < 0.4) {
-          emitPacket(proc, scannerStar, proto, 'outbound', 60);
+      } else if (preset === 'radar-sweep') {
+        const scannerStar = activeStars[activeStars.length - 1];
+        const probeCount = 4;
+        for (let i = 0; i < probeCount; i += 1) {
+          const proc = activeProcs[(this.radarCursor + i) % activeProcs.length];
+          const proto: ProtocolKind = i % 3 === 0 ? 'ICMP' : i % 3 === 1 ? 'TCP' : 'UDP';
+          emitPacket(proc, scannerStar, proto, 'inbound', this.randInt(48, 96));
+          if (this.nextRand() < 0.4) {
+            emitPacket(proc, scannerStar, proto, 'outbound', 60);
+          }
         }
-      }
-      this.radarCursor = (this.radarCursor + 1) % activeProcs.length;
-    } else if (preset === 'supernova-stress') {
-      // Simulate 10,000+ pkt/sec (>250 raw packets/tick) merged via photon weight <= 250 entries/tick
-      const flowSamples = 140;
-      for (let i = 0; i < flowSamples; i += 1) {
-        const proc = activeProcs[this.randInt(0, activeProcs.length - 1)];
-        const star = activeStars[this.randInt(0, activeStars.length - 1)];
-        const dir: PacketDirection = this.nextRand() < 0.58 ? 'inbound' : 'outbound';
-        const weight = this.randInt(2, 4);
-        const bytes = dir === 'inbound' ? this.randInt(640, 1480) : this.randInt(120, 760);
-        emitPacket(proc, star, star.protocol, dir, bytes, weight);
+        this.radarCursor = (this.radarCursor + 1) % activeProcs.length;
+      } else if (preset === 'supernova-stress') {
+        // Simulate 10,000+ pkt/sec (>250 raw packets/tick) merged via photon weight <= 250 entries/tick
+        const flowSamples = 140;
+        for (let i = 0; i < flowSamples; i += 1) {
+          const proc = activeProcs[this.randInt(0, activeProcs.length - 1)];
+          const star = activeStars[this.randInt(0, activeStars.length - 1)];
+          const dir: PacketDirection = this.nextRand() < 0.58 ? 'inbound' : 'outbound';
+          const weight = this.randInt(2, 4);
+          const bytes = dir === 'inbound' ? this.randInt(640, 1480) : this.randInt(120, 760);
+          emitPacket(proc, star, star.protocol, dir, bytes, weight);
+        }
       }
     }
 
@@ -371,19 +402,29 @@ class BrowserMockTrafficEngine {
   }
 
   private selectActiveProcesses(preset: SimulationPreset): MockProcessSeed[] {
+    let base: MockProcessSeed[];
     switch (preset) {
       case 'idle-orbit':
-        return MOCK_PROCESSES.filter((p) => p.name === 'svchost.exe' || p.name === 'discord.exe');
+        base = MOCK_PROCESSES.filter((p) => p.name === 'svchost.exe' || p.name === 'discord.exe');
+        break;
       case 'warp-download':
-        return MOCK_PROCESSES.filter((p) => p.name === 'steam.exe' || p.name === 'chrome.exe');
+        base = MOCK_PROCESSES.filter((p) => p.name === 'steam.exe' || p.name === 'chrome.exe');
+        break;
       case 'radar-sweep':
-        return MOCK_PROCESSES.slice(0, 6);
+        base = MOCK_PROCESSES.slice(0, 6);
+        break;
       case 'supernova-stress':
-        return MOCK_PROCESSES;
+        base = MOCK_PROCESSES;
+        break;
       case 'daily-browsing':
       default:
-        return MOCK_PROCESSES.slice(0, 5);
+        base = MOCK_PROCESSES.slice(0, 5);
+        break;
     }
+    if (this.killedPids.size === 0) {
+      return base;
+    }
+    return base.filter((p) => !this.killedPids.has(p.pid));
   }
 
   private selectActiveStars(preset: SimulationPreset): MockStarSeed[] {
@@ -413,6 +454,7 @@ class BrowserMockTrafficEngine {
 
 let streamStarted = false;
 let mockTimerId: ReturnType<typeof setInterval> | null = null;
+let activeMockEngine: BrowserMockTrafficEngine | null = null;
 let lastUiUpdateMs = 0;
 
 function isCaptureStatusDto(value: unknown): value is CaptureStatusDto {
@@ -431,9 +473,14 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       const now = performance.now();
       if (now - lastUiUpdateMs >= UI_THROTTLE_MS) {
         lastUiUpdateMs = now;
+        const nowMs = batch.summary.timestampMs > 0 ? batch.summary.timestampMs : Date.now();
+        const visibleProcesses =
+          sceneBuffer.destroyedPids.size > 0
+            ? batch.processes.filter((p) => !isProcessDestroyed(p.pid, nowMs))
+            : batch.processes;
         set({
           summary: batch.summary,
-          processes: batch.processes,
+          processes: visibleProcesses,
           remoteStars: batch.remoteStars,
         });
       }
@@ -454,6 +501,9 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       processSearch: '',
       selectedNode: null,
       paused: false,
+      killingPids: {},
+      lastKillResult: null,
+      killedMockCount: 0,
 
       startStream: async () => {
         if (streamStarted) {
@@ -492,6 +542,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
         }
 
         const mockEngine = new BrowserMockTrafficEngine();
+        activeMockEngine = mockEngine;
         const firstBatch = mockEngine.generateTick(get().status.preset);
         ingestTickBatch(firstBatch);
         set({
@@ -507,6 +558,10 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       },
 
       setMode: async (mode: CaptureMode) => {
+        clearDestroyedProcesses();
+        activeMockEngine?.clearKilledPids();
+        set({ killedMockCount: 0 });
+
         if (isTauriRuntime()) {
           try {
             const result = await invoke<CaptureStatusDto | void>('set_capture_mode', { mode });
@@ -549,7 +604,10 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       },
 
       setPreset: async (preset: SimulationPreset) => {
+        clearDestroyedProcesses();
+        activeMockEngine?.clearKilledPids();
         set((state) => ({
+          killedMockCount: 0,
           status: {
             ...state.status,
             preset,
@@ -618,6 +676,135 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           },
         }));
       },
+
+      killProcess: async (pid: number, processName?: string) => {
+        if (get().killingPids[pid]) {
+          return;
+        }
+
+        const resolvedName =
+          processName ??
+          get().processes.find((p) => p.pid === pid)?.name ??
+          sceneBuffer.satellites.get(pid)?.name ??
+          `PID ${pid}`;
+
+        set((state) => ({
+          selectedNode: { kind: 'process', id: String(pid) },
+          killingPids: { ...state.killingPids, [pid]: 'incoming' },
+          lastKillResult: null,
+        }));
+
+        triggerPlanetCollision(pid, resolvedName, () => {
+          set((state) => ({
+            killingPids: { ...state.killingPids, [pid]: 'impacting' },
+          }));
+
+          markProcessDestroyed(pid);
+
+          void (async () => {
+            let result: KillProcessResultDto;
+
+            if (isTauriRuntime()) {
+              try {
+                result = await invoke<KillProcessResultDto>('kill_process', { pid });
+              } catch (err) {
+                result = {
+                  pid,
+                  processName: resolvedName,
+                  success: false,
+                  simulated: get().status.mode === 'simulation',
+                  message:
+                    err instanceof Error
+                      ? err.message
+                      : '프로세스 종료 IPC 호출에 실패했습니다.',
+                };
+              }
+            } else if (pid === 0 || pid === 4) {
+              result = {
+                pid,
+                processName: resolvedName,
+                success: false,
+                simulated: true,
+                message: '시스템 핵심 프로세스 또는 Network Prism 자체는 종료할 수 없습니다.',
+              };
+            } else {
+              activeMockEngine?.killPid(pid);
+              result = {
+                pid,
+                processName: resolvedName,
+                success: true,
+                simulated: true,
+                message: '시뮬레이션 프로세스가 행성 충돌로 소멸되었습니다.',
+              };
+            }
+
+            if (result.success) {
+              sceneBuffer.satellites.delete(pid);
+              set((state) => {
+                const nextKilling = { ...state.killingPids };
+                delete nextKilling[pid];
+                const filteredProcesses = state.processes.filter((p) => p.pid !== pid);
+                return {
+                  killingPids: nextKilling,
+                  processes: filteredProcesses,
+                  summary: {
+                    ...state.summary,
+                    activeProcesses: filteredProcesses.length,
+                  },
+                  lastKillResult: result,
+                  killedMockCount: result.simulated
+                    ? activeMockEngine
+                      ? activeMockEngine.getKilledCount()
+                      : state.killedMockCount + 1
+                    : state.killedMockCount,
+                };
+              });
+
+              setTimeout(() => {
+                const currentSel = get().selectedNode;
+                if (currentSel?.kind === 'process' && Number(currentSel.id) === pid) {
+                  set({ selectedNode: null });
+                }
+              }, 1600);
+            } else {
+              unmarkProcessDestroyed(pid);
+              set((state) => {
+                const nextKilling = { ...state.killingPids };
+                delete nextKilling[pid];
+                return {
+                  killingPids: nextKilling,
+                  lastKillResult: result,
+                };
+              });
+            }
+          })();
+        });
+      },
+
+      clearKillResult: () => {
+        set({ lastKillResult: null });
+      },
+
+      restoreMockProcesses: async () => {
+        clearDestroyedProcesses();
+        activeMockEngine?.clearKilledPids();
+        if (isTauriRuntime()) {
+          try {
+            await invoke('restore_mock_processes');
+          } catch (err) {
+            set((state) => ({
+              status: {
+                ...state.status,
+                message:
+                  err instanceof Error
+                    ? err.message
+                    : '시뮬레이션 프로세스 복구 요청에 실패했습니다.',
+              },
+            }));
+          }
+        }
+        set({ killedMockCount: 0 });
+      },
     };
   },
 );
@@ -627,5 +814,6 @@ export function stopMockStreamForTests(): void {
     clearInterval(mockTimerId);
     mockTimerId = null;
   }
+  activeMockEngine = null;
   streamStarted = false;
 }
