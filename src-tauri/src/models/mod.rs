@@ -124,6 +124,8 @@ pub struct PhotonSpawnDto {
     pub direction: PacketDirection,
     pub bytes: u32,
     pub weight: u32,
+    #[serde(default)]
+    pub absorbed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +175,29 @@ pub struct KillProcessResultDto {
     pub process_name: Option<String>,
     pub success: bool,
     pub simulated: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedIpDto {
+    pub ip: String,
+    pub hostname: Option<String>,
+    pub subnet_group: String,
+    pub primary_protocol: ProtocolKind,
+    pub blocked_at_ms: u64,
+    pub simulated: bool,
+    pub absorbed_packets: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockIpResultDto {
+    pub ip: String,
+    pub hostname: Option<String>,
+    pub success: bool,
+    pub simulated: bool,
+    pub blocked: bool,
     pub message: String,
 }
 
@@ -277,5 +302,76 @@ mod tests {
         };
         let denied_json: serde_json::Value = serde_json::to_value(&denied).unwrap();
         assert_eq!(denied_json["processName"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn blocked_ip_and_block_result_dtos_serialize_camel_case() {
+        let blocked = BlockedIpDto {
+            ip: "104.16.132.229".to_string(),
+            hostname: Some("edge.cloudflare.net".to_string()),
+            subnet_group: "104.16.0.0/16".to_string(),
+            primary_protocol: ProtocolKind::Https,
+            blocked_at_ms: 1_700_000_000_123,
+            simulated: true,
+            absorbed_packets: 19,
+        };
+        let blocked_json: serde_json::Value = serde_json::to_value(&blocked).unwrap();
+        assert_eq!(blocked_json["ip"], "104.16.132.229");
+        assert_eq!(blocked_json["hostname"], "edge.cloudflare.net");
+        assert_eq!(blocked_json["subnetGroup"], "104.16.0.0/16");
+        assert_eq!(blocked_json["primaryProtocol"], "HTTPS");
+        assert_eq!(blocked_json["blockedAtMs"], 1_700_000_000_123u64);
+        assert_eq!(blocked_json["simulated"], true);
+        assert_eq!(blocked_json["absorbedPackets"], 19);
+        assert!(blocked_json.get("subnet_group").is_none());
+        assert!(blocked_json.get("primary_protocol").is_none());
+        assert!(blocked_json.get("blocked_at_ms").is_none());
+        assert!(blocked_json.get("absorbed_packets").is_none());
+
+        let result = BlockIpResultDto {
+            ip: "104.16.132.229".to_string(),
+            hostname: None,
+            success: true,
+            simulated: false,
+            blocked: true,
+            message: "blocked".to_string(),
+        };
+        let result_json: serde_json::Value = serde_json::to_value(&result).unwrap();
+        assert_eq!(result_json["ip"], "104.16.132.229");
+        assert_eq!(result_json["hostname"], serde_json::Value::Null);
+        assert_eq!(result_json["success"], true);
+        assert_eq!(result_json["simulated"], false);
+        assert_eq!(result_json["blocked"], true);
+        assert_eq!(result_json["message"], "blocked");
+    }
+
+    #[test]
+    fn photon_spawn_dto_absorbed_serializes_and_defaults_false() {
+        let absorbed_photon = PhotonSpawnDto {
+            pid: 14280,
+            process_name: "chrome.exe".to_string(),
+            remote_ip: "104.16.132.229".to_string(),
+            protocol: ProtocolKind::Https,
+            direction: PacketDirection::Outbound,
+            bytes: 64,
+            weight: 1,
+            absorbed: true,
+        };
+        let json: serde_json::Value = serde_json::to_value(&absorbed_photon).unwrap();
+        assert_eq!(json["absorbed"], true);
+        assert_eq!(json["remoteIp"], "104.16.132.229");
+
+        // Ensure #[serde(default)] deserializes absorbed as false when omitted
+        let legacy_json = serde_json::json!({
+            "pid": 14280,
+            "processName": "chrome.exe",
+            "remoteIp": "104.16.132.229",
+            "protocol": "HTTPS",
+            "direction": "outbound",
+            "bytes": 128,
+            "weight": 2
+        });
+        let parsed: PhotonSpawnDto = serde_json::from_value(legacy_json).unwrap();
+        assert!(!parsed.absorbed);
     }
 }

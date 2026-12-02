@@ -1,13 +1,18 @@
 use crate::aggregator::spawn_aggregator_loop;
-use crate::capture::mock::{lookup_mock_process_name, MockTrafficSource};
+use crate::capture::mock::{lookup_mock_hostname, lookup_mock_process_name, MockTrafficSource};
 use crate::capture::raw_socket::{is_process_elevated, RawSocketSource};
 use crate::capture::{CancelSignal, CaptureStartError, PacketSource};
+use crate::firewall::{
+    add_windows_firewall_block, cleanup_stale_network_prism_rules, new_blocked_ip_map,
+    remove_windows_firewall_block, validate_blockable_ip, BlockedIpEntry, BlockedIpMap,
+};
 use crate::mapper::{HostResolver, ProcessMapper};
 use crate::models::{
-    CaptureHealth, CaptureMode, CaptureStatusDto, KillProcessResultDto, PacketTickBatch,
-    RawPacketMeta, SimulationPreset,
+    now_epoch_ms, BlockIpResultDto, BlockedIpDto, CaptureHealth, CaptureMode, CaptureStatusDto,
+    KillProcessResultDto, PacketTickBatch, ProtocolKind, RawPacketMeta, SimulationPreset,
 };
 use parking_lot::{Mutex, RwLock};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::ipc::Channel;
@@ -20,6 +25,8 @@ pub struct AppState {
     channel_slot: Arc<RwLock<Option<Channel<PacketTickBatch>>>>,
     reset_signal: Arc<Notify>,
     evict_queue: Arc<Mutex<Vec<u32>>>,
+    evict_ip_queue: Arc<Mutex<Vec<Ipv4Addr>>>,
+    blocked_ips: BlockedIpMap,
     active_cancel: Mutex<Option<CancelSignal>>,
     mock_source: Arc<MockTrafficSource>,
     raw_source: Arc<RawSocketSource>,
@@ -33,6 +40,7 @@ impl AppState {
         let (packet_tx, packet_rx) = mpsc::channel(8192);
         let initial_preset = SimulationPreset::DailyBrowsing;
         let is_admin = is_process_elevated();
+        let blocked_ips = new_blocked_ip_map();
 
         Self {
             packet_tx,
@@ -40,8 +48,13 @@ impl AppState {
             channel_slot: Arc::new(RwLock::new(None)),
             reset_signal: Arc::new(Notify::new()),
             evict_queue: Arc::new(Mutex::new(Vec::new())),
+            evict_ip_queue: Arc::new(Mutex::new(Vec::new())),
             active_cancel: Mutex::new(None),
-            mock_source: Arc::new(MockTrafficSource::new(initial_preset)),
+            mock_source: Arc::new(MockTrafficSource::new_with_blocked_ips(
+                initial_preset,
+                Arc::clone(&blocked_ips),
+            )),
+            blocked_ips,
             raw_source: Arc::new(RawSocketSource::new()),
             mapper: Arc::new(ProcessMapper::new()),
             status: RwLock::new(CaptureStatusDto {
@@ -74,10 +87,15 @@ impl AppState {
                 resolver,
                 Arc::clone(&self.reset_signal),
                 Arc::clone(&self.evict_queue),
+                Arc::clone(&self.evict_ip_queue),
+                Arc::clone(&self.blocked_ips),
             );
         }
 
         if is_process_elevated() {
+            tokio::task::spawn_blocking(|| {
+                let _ = cleanup_stale_network_prism_rules();
+            });
             let _ = self.start_live_internal();
         } else {
             let _ = self.start_simulation_internal(
@@ -90,6 +108,10 @@ impl AppState {
     pub fn shutdown(&self) {
         if let Some(cancel) = self.active_cancel.lock().take() {
             cancel.cancel();
+        }
+        let _ = self.clear_all_blocked_ips_sync();
+        if is_process_elevated() {
+            let _ = cleanup_stale_network_prism_rules();
         }
     }
 
@@ -109,6 +131,7 @@ impl AppState {
         health: CaptureHealth,
         message: Option<String>,
     ) -> Result<CaptureStatusDto, String> {
+        let _ = self.clear_all_blocked_ips_sync();
         self.stop_active_source();
         self.mock_source.clear_killed_pids();
         let cancel = CancelSignal::new();
@@ -129,6 +152,7 @@ impl AppState {
     }
 
     fn start_live_internal(&self) -> Result<CaptureStatusDto, String> {
+        let _ = self.clear_all_blocked_ips_sync();
         self.stop_active_source();
         let cancel = CancelSignal::new();
         match self.raw_source.start(self.packet_tx.clone(), cancel.clone()) {
@@ -166,11 +190,293 @@ impl AppState {
     }
 
     pub fn switch_preset(&self, preset: SimulationPreset) -> CaptureStatusDto {
+        let _ = self.clear_all_blocked_ips_sync();
         self.mock_source.clear_killed_pids();
         self.mock_source.set_preset(preset);
         let mut st = self.status.write();
         st.preset = preset;
         st.clone()
+    }
+
+    pub fn get_blocked_ips(&self) -> Vec<BlockedIpDto> {
+        let mut items: Vec<BlockedIpDto> = self
+            .blocked_ips
+            .read()
+            .values()
+            .map(BlockedIpEntry::to_dto)
+            .collect();
+        items.sort_unstable_by(|a, b| {
+            b.blocked_at_ms
+                .cmp(&a.blocked_at_ms)
+                .then_with(|| a.ip.cmp(&b.ip))
+        });
+        items
+    }
+
+    pub fn block_remote_ip_sync(
+        &self,
+        ip: String,
+        hostname: Option<String>,
+        primary_protocol: Option<ProtocolKind>,
+    ) -> BlockIpResultDto {
+        let (mode, bound_ip_str) = {
+            let st = self.status.read();
+            (st.mode, st.bound_interface_ip.clone())
+        };
+        let simulated = mode == CaptureMode::Simulation;
+        let trimmed_ip = ip.trim().to_string();
+        let clean_hostname = hostname
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty());
+
+        let parsed_ip = match trimmed_ip.parse::<Ipv4Addr>() {
+            Ok(addr) => addr,
+            Err(_) => {
+                return BlockIpResultDto {
+                    ip: trimmed_ip,
+                    hostname: clean_hostname,
+                    success: false,
+                    simulated,
+                    blocked: false,
+                    message: "유효한 IPv4 주소가 아닙니다.".to_string(),
+                };
+            }
+        };
+
+        let bound_ip = bound_ip_str
+            .as_deref()
+            .and_then(|s| s.parse::<Ipv4Addr>().ok());
+        if let Err(reason) = validate_blockable_ip(parsed_ip, bound_ip) {
+            return BlockIpResultDto {
+                ip: parsed_ip.to_string(),
+                hostname: clean_hostname,
+                success: false,
+                simulated,
+                blocked: false,
+                message: reason,
+            };
+        }
+
+        if let Some(existing) = self.blocked_ips.read().get(&parsed_ip) {
+            return BlockIpResultDto {
+                ip: parsed_ip.to_string(),
+                hostname: existing.hostname.clone().or(clean_hostname),
+                success: true,
+                simulated: existing.simulated,
+                blocked: true,
+                message: "이미 블랙홀로 차단된 원격 IP입니다.".to_string(),
+            };
+        }
+
+        let resolved_hostname = clean_hostname.or_else(|| {
+            if simulated {
+                lookup_mock_hostname(parsed_ip)
+            } else {
+                None
+            }
+        });
+        let proto = primary_protocol.unwrap_or(ProtocolKind::Https);
+
+        if simulated {
+            self.blocked_ips.write().insert(
+                parsed_ip,
+                BlockedIpEntry::new(
+                    parsed_ip,
+                    resolved_hostname.clone(),
+                    proto,
+                    now_epoch_ms(),
+                    true,
+                ),
+            );
+            self.evict_ip_queue.lock().push(parsed_ip);
+            return BlockIpResultDto {
+                ip: parsed_ip.to_string(),
+                hostname: resolved_hostname,
+                success: true,
+                simulated: true,
+                blocked: true,
+                message: "시뮬레이션 블랙홀이 생성되어 원격 IP 트래픽을 흡수합니다.".to_string(),
+            };
+        }
+
+        if !is_process_elevated() {
+            return BlockIpResultDto {
+                ip: parsed_ip.to_string(),
+                hostname: resolved_hostname,
+                success: false,
+                simulated: false,
+                blocked: false,
+                message: "실제 Windows 방화벽 차단을 적용하려면 관리자 권한으로 실행해야 합니다."
+                    .to_string(),
+            };
+        }
+
+        match add_windows_firewall_block(parsed_ip) {
+            Ok(()) => {
+                self.blocked_ips.write().insert(
+                    parsed_ip,
+                    BlockedIpEntry::new(
+                        parsed_ip,
+                        resolved_hostname.clone(),
+                        proto,
+                        now_epoch_ms(),
+                        false,
+                    ),
+                );
+                self.evict_ip_queue.lock().push(parsed_ip);
+                BlockIpResultDto {
+                    ip: parsed_ip.to_string(),
+                    hostname: resolved_hostname,
+                    success: true,
+                    simulated: false,
+                    blocked: true,
+                    message: "Windows Defender 방화벽 인바운드/아웃바운드 차단 규칙이 적용되었습니다."
+                        .to_string(),
+                }
+            }
+            Err(err) => BlockIpResultDto {
+                ip: parsed_ip.to_string(),
+                hostname: resolved_hostname,
+                success: false,
+                simulated: false,
+                blocked: false,
+                message: format!("Windows 방화벽 차단 규칙 추가에 실패했습니다: {err}"),
+            },
+        }
+    }
+
+    pub fn unblock_remote_ip_sync(&self, ip: String) -> BlockIpResultDto {
+        let mode = self.status.read().mode;
+        let trimmed_ip = ip.trim().to_string();
+        let parsed_ip = match trimmed_ip.parse::<Ipv4Addr>() {
+            Ok(addr) => addr,
+            Err(_) => {
+                return BlockIpResultDto {
+                    ip: trimmed_ip,
+                    hostname: None,
+                    success: false,
+                    simulated: mode == CaptureMode::Simulation,
+                    blocked: false,
+                    message: "유효한 IPv4 주소가 아닙니다.".to_string(),
+                };
+            }
+        };
+
+        let existing = self.blocked_ips.read().get(&parsed_ip).cloned();
+        let Some(entry) = existing else {
+            return BlockIpResultDto {
+                ip: parsed_ip.to_string(),
+                hostname: None,
+                success: true,
+                simulated: mode == CaptureMode::Simulation,
+                blocked: false,
+                message: "이미 차단 해제된 IP입니다.".to_string(),
+            };
+        };
+
+        if entry.simulated {
+            self.blocked_ips.write().remove(&parsed_ip);
+            return BlockIpResultDto {
+                ip: parsed_ip.to_string(),
+                hostname: entry.hostname,
+                success: true,
+                simulated: true,
+                blocked: false,
+                message: "시뮬레이션 블랙홀이 소멸되고 연결이 복원되었습니다.".to_string(),
+            };
+        }
+
+        if !is_process_elevated() {
+            return BlockIpResultDto {
+                ip: parsed_ip.to_string(),
+                hostname: entry.hostname,
+                success: false,
+                simulated: false,
+                blocked: true,
+                message: "Windows 방화벽 차단 규칙을 해제하려면 관리자 권한이 필요합니다."
+                    .to_string(),
+            };
+        }
+
+        match remove_windows_firewall_block(parsed_ip) {
+            Ok(()) => {
+                self.blocked_ips.write().remove(&parsed_ip);
+                BlockIpResultDto {
+                    ip: parsed_ip.to_string(),
+                    hostname: entry.hostname,
+                    success: true,
+                    simulated: false,
+                    blocked: false,
+                    message: "Windows Defender 방화벽 차단 규칙이 해제되었습니다.".to_string(),
+                }
+            }
+            Err(err) => BlockIpResultDto {
+                ip: parsed_ip.to_string(),
+                hostname: entry.hostname,
+                success: false,
+                simulated: false,
+                blocked: true,
+                message: format!("Windows 방화벽 차단 규칙 해제에 실패했습니다: {err}"),
+            },
+        }
+    }
+
+    pub fn clear_all_blocked_ips_sync(&self) -> Vec<BlockIpResultDto> {
+        let entries: Vec<BlockedIpEntry> = self.blocked_ips.read().values().cloned().collect();
+        if entries.is_empty() {
+            return Vec::new();
+        }
+
+        let mut results = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if entry.simulated {
+                self.blocked_ips.write().remove(&entry.ip);
+                results.push(BlockIpResultDto {
+                    ip: entry.ip.to_string(),
+                    hostname: entry.hostname,
+                    success: true,
+                    simulated: true,
+                    blocked: false,
+                    message: "시뮬레이션 블랙홀이 해제되었습니다.".to_string(),
+                });
+            } else if !is_process_elevated() {
+                results.push(BlockIpResultDto {
+                    ip: entry.ip.to_string(),
+                    hostname: entry.hostname,
+                    success: false,
+                    simulated: false,
+                    blocked: true,
+                    message: "Windows 방화벽 차단 규칙을 해제하려면 관리자 권한이 필요합니다."
+                        .to_string(),
+                });
+            } else {
+                match remove_windows_firewall_block(entry.ip) {
+                    Ok(()) => {
+                        self.blocked_ips.write().remove(&entry.ip);
+                        results.push(BlockIpResultDto {
+                            ip: entry.ip.to_string(),
+                            hostname: entry.hostname,
+                            success: true,
+                            simulated: false,
+                            blocked: false,
+                            message: "Windows Defender 방화벽 차단 규칙이 해제되었습니다."
+                                .to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        results.push(BlockIpResultDto {
+                            ip: entry.ip.to_string(),
+                            hostname: entry.hostname,
+                            success: false,
+                            simulated: false,
+                            blocked: true,
+                            message: format!("Windows 방화벽 차단 규칙 해제에 실패했습니다: {err}"),
+                        });
+                    }
+                }
+            }
+        }
+        results
     }
 
     pub fn kill_process(&self, pid: u32) -> KillProcessResultDto {
@@ -373,6 +679,286 @@ pub async fn restore_mock_processes(state: State<'_, AppState>) -> Result<(), St
 }
 
 #[tauri::command]
+pub async fn block_remote_ip(
+    ip: String,
+    hostname: Option<String>,
+    primary_protocol: Option<ProtocolKind>,
+    state: State<'_, AppState>,
+) -> Result<BlockIpResultDto, String> {
+    let mode = state.status.read().mode;
+    if mode == CaptureMode::Simulation {
+        return Ok(state.block_remote_ip_sync(ip, hostname, primary_protocol));
+    }
+
+    let bound_ip_str = state.status.read().bound_interface_ip.clone();
+    let trimmed_ip = ip.trim().to_string();
+    let clean_hostname = hostname
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty());
+
+    let parsed_ip = match trimmed_ip.parse::<Ipv4Addr>() {
+        Ok(addr) => addr,
+        Err(_) => {
+            return Ok(BlockIpResultDto {
+                ip: trimmed_ip,
+                hostname: clean_hostname,
+                success: false,
+                simulated: false,
+                blocked: false,
+                message: "유효한 IPv4 주소가 아닙니다.".to_string(),
+            });
+        }
+    };
+
+    let bound_ip = bound_ip_str
+        .as_deref()
+        .and_then(|s| s.parse::<Ipv4Addr>().ok());
+    if let Err(reason) = validate_blockable_ip(parsed_ip, bound_ip) {
+        return Ok(BlockIpResultDto {
+            ip: parsed_ip.to_string(),
+            hostname: clean_hostname,
+            success: false,
+            simulated: false,
+            blocked: false,
+            message: reason,
+        });
+    }
+
+    if let Some(existing) = state.blocked_ips.read().get(&parsed_ip) {
+        return Ok(BlockIpResultDto {
+            ip: parsed_ip.to_string(),
+            hostname: existing.hostname.clone().or(clean_hostname),
+            success: true,
+            simulated: existing.simulated,
+            blocked: true,
+            message: "이미 블랙홀로 차단된 원격 IP입니다.".to_string(),
+        });
+    }
+
+    if !is_process_elevated() {
+        return Ok(BlockIpResultDto {
+            ip: parsed_ip.to_string(),
+            hostname: clean_hostname,
+            success: false,
+            simulated: false,
+            blocked: false,
+            message: "실제 Windows 방화벽 차단을 적용하려면 관리자 권한으로 실행해야 합니다."
+                .to_string(),
+        });
+    }
+
+    let add_res = tokio::task::spawn_blocking(move || add_windows_firewall_block(parsed_ip))
+        .await
+        .map_err(|e| format!("방화벽 작업 실행 실패: {e}"))?;
+
+    let proto = primary_protocol.unwrap_or(ProtocolKind::Https);
+    match add_res {
+        Ok(()) => {
+            state.blocked_ips.write().insert(
+                parsed_ip,
+                BlockedIpEntry::new(
+                    parsed_ip,
+                    clean_hostname.clone(),
+                    proto,
+                    now_epoch_ms(),
+                    false,
+                ),
+            );
+            state.evict_ip_queue.lock().push(parsed_ip);
+            Ok(BlockIpResultDto {
+                ip: parsed_ip.to_string(),
+                hostname: clean_hostname,
+                success: true,
+                simulated: false,
+                blocked: true,
+                message: "Windows Defender 방화벽 인바운드/아웃바운드 차단 규칙이 적용되었습니다."
+                    .to_string(),
+            })
+        }
+        Err(err) => Ok(BlockIpResultDto {
+            ip: parsed_ip.to_string(),
+            hostname: clean_hostname,
+            success: false,
+            simulated: false,
+            blocked: false,
+            message: format!("Windows 방화벽 차단 규칙 추가에 실패했습니다: {err}"),
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn unblock_remote_ip(
+    ip: String,
+    state: State<'_, AppState>,
+) -> Result<BlockIpResultDto, String> {
+    let trimmed_ip = ip.trim().to_string();
+    let parsed_ip = match trimmed_ip.parse::<Ipv4Addr>() {
+        Ok(addr) => addr,
+        Err(_) => {
+            let simulated = state.status.read().mode == CaptureMode::Simulation;
+            return Ok(BlockIpResultDto {
+                ip: trimmed_ip,
+                hostname: None,
+                success: false,
+                simulated,
+                blocked: false,
+                message: "유효한 IPv4 주소가 아닙니다.".to_string(),
+            });
+        }
+    };
+
+    let existing = state.blocked_ips.read().get(&parsed_ip).cloned();
+    let Some(entry) = existing else {
+        let simulated = state.status.read().mode == CaptureMode::Simulation;
+        return Ok(BlockIpResultDto {
+            ip: parsed_ip.to_string(),
+            hostname: None,
+            success: true,
+            simulated,
+            blocked: false,
+            message: "이미 차단 해제된 IP입니다.".to_string(),
+        });
+    };
+
+    if entry.simulated {
+        state.blocked_ips.write().remove(&parsed_ip);
+        return Ok(BlockIpResultDto {
+            ip: parsed_ip.to_string(),
+            hostname: entry.hostname,
+            success: true,
+            simulated: true,
+            blocked: false,
+            message: "시뮬레이션 블랙홀이 소멸되고 연결이 복원되었습니다.".to_string(),
+        });
+    }
+
+    if !is_process_elevated() {
+        return Ok(BlockIpResultDto {
+            ip: parsed_ip.to_string(),
+            hostname: entry.hostname,
+            success: false,
+            simulated: false,
+            blocked: true,
+            message: "Windows 방화벽 차단 규칙을 해제하려면 관리자 권한이 필요합니다.".to_string(),
+        });
+    }
+
+    let rem_res = tokio::task::spawn_blocking(move || remove_windows_firewall_block(parsed_ip))
+        .await
+        .map_err(|e| format!("방화벽 해제 작업 실행 실패: {e}"))?;
+
+    match rem_res {
+        Ok(()) => {
+            state.blocked_ips.write().remove(&parsed_ip);
+            Ok(BlockIpResultDto {
+                ip: parsed_ip.to_string(),
+                hostname: entry.hostname,
+                success: true,
+                simulated: false,
+                blocked: false,
+                message: "Windows Defender 방화벽 차단 규칙이 해제되었습니다.".to_string(),
+            })
+        }
+        Err(err) => Ok(BlockIpResultDto {
+            ip: parsed_ip.to_string(),
+            hostname: entry.hostname,
+            success: false,
+            simulated: false,
+            blocked: true,
+            message: format!("Windows 방화벽 차단 규칙 해제에 실패했습니다: {err}"),
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn clear_all_blocked_ips(
+    state: State<'_, AppState>,
+) -> Result<Vec<BlockIpResultDto>, String> {
+    let entries: Vec<BlockedIpEntry> = state.blocked_ips.read().values().cloned().collect();
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut results = Vec::with_capacity(entries.len());
+    let mut live_entries = Vec::new();
+    for entry in entries {
+        if entry.simulated {
+            state.blocked_ips.write().remove(&entry.ip);
+            results.push(BlockIpResultDto {
+                ip: entry.ip.to_string(),
+                hostname: entry.hostname,
+                success: true,
+                simulated: true,
+                blocked: false,
+                message: "시뮬레이션 블랙홀이 해제되었습니다.".to_string(),
+            });
+        } else {
+            live_entries.push(entry);
+        }
+    }
+
+    if !live_entries.is_empty() {
+        if !is_process_elevated() {
+            for entry in live_entries {
+                results.push(BlockIpResultDto {
+                    ip: entry.ip.to_string(),
+                    hostname: entry.hostname,
+                    success: false,
+                    simulated: false,
+                    blocked: true,
+                    message: "Windows 방화벽 차단 규칙을 해제하려면 관리자 권한이 필요합니다."
+                        .to_string(),
+                });
+            }
+        } else {
+            let blocked_ips = Arc::clone(&state.blocked_ips);
+            let live_results = tokio::task::spawn_blocking(move || {
+                let mut out = Vec::with_capacity(live_entries.len());
+                for entry in live_entries {
+                    match remove_windows_firewall_block(entry.ip) {
+                        Ok(()) => {
+                            blocked_ips.write().remove(&entry.ip);
+                            out.push(BlockIpResultDto {
+                                ip: entry.ip.to_string(),
+                                hostname: entry.hostname,
+                                success: true,
+                                simulated: false,
+                                blocked: false,
+                                message: "Windows Defender 방화벽 차단 규칙이 해제되었습니다."
+                                    .to_string(),
+                            });
+                        }
+                        Err(err) => {
+                            out.push(BlockIpResultDto {
+                                ip: entry.ip.to_string(),
+                                hostname: entry.hostname,
+                                success: false,
+                                simulated: false,
+                                blocked: true,
+                                message: format!(
+                                    "Windows 방화벽 차단 규칙 해제에 실패했습니다: {err}"
+                                ),
+                            });
+                        }
+                    }
+                }
+                out
+            })
+            .await
+            .map_err(|e| format!("방화벽 일괄 해제 실행 실패: {e}"))?;
+            results.extend(live_results);
+        }
+    }
+
+    Ok(results)
+}
+
+#[tauri::command]
+pub fn get_blocked_ips(state: State<'_, AppState>) -> Vec<BlockedIpDto> {
+    state.get_blocked_ips()
+}
+
+#[tauri::command]
 pub fn request_elevation_restart(app: AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -444,5 +1030,69 @@ mod tests {
 
         state.switch_preset(SimulationPreset::WarpDownload);
         assert!(!state.mock_source.is_killed(14280));
+    }
+
+    #[test]
+    fn block_remote_ip_refuses_protected_and_invalid_ips() {
+        let state = AppState::new();
+        for bad_ip in [
+            "not-an-ip",
+            "0.0.0.0",
+            "127.0.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "169.254.1.10",
+            "192.168.1.42", // bound simulation interface IP
+        ] {
+            let res = state.block_remote_ip_sync(bad_ip.to_string(), None, None);
+            assert!(!res.success, "expected refusal for {bad_ip}");
+            assert!(!res.blocked, "expected blocked=false for {bad_ip}");
+        }
+        assert!(state.get_blocked_ips().is_empty());
+    }
+
+    #[test]
+    fn block_unblock_and_clear_all_in_simulation_mode() {
+        let state = AppState::new();
+
+        let r1 = state.block_remote_ip_sync(
+            "104.16.132.229".to_string(),
+            Some("edge.cloudflare.net".to_string()),
+            Some(ProtocolKind::Https),
+        );
+        assert!(r1.success);
+        assert!(r1.simulated);
+        assert!(r1.blocked);
+        assert_eq!(r1.hostname.as_deref(), Some("edge.cloudflare.net"));
+        assert!(state
+            .evict_ip_queue
+            .lock()
+            .contains(&Ipv4Addr::new(104, 16, 132, 229)));
+
+        // Public DNS & private LAN IP (different from bound interface) are allowed
+        let r2 = state.block_remote_ip_sync("1.1.1.1".to_string(), None, Some(ProtocolKind::Dns));
+        assert!(r2.success);
+        assert!(r2.blocked);
+        assert_eq!(r2.hostname.as_deref(), Some("one.one.one.one"));
+
+        assert_eq!(state.get_blocked_ips().len(), 2);
+
+        // Unblock one
+        let u1 = state.unblock_remote_ip_sync("104.16.132.229".to_string());
+        assert!(u1.success);
+        assert!(!u1.blocked);
+        assert_eq!(state.get_blocked_ips().len(), 1);
+
+        // Switching preset clears remaining blocked IPs
+        state.switch_preset(SimulationPreset::WarpDownload);
+        assert!(state.get_blocked_ips().is_empty());
+
+        // Block again and test clear_all_blocked_ips_sync
+        let r3 = state.block_remote_ip_sync("8.8.8.8".to_string(), None, None);
+        assert!(r3.success && r3.blocked);
+        let cleared = state.clear_all_blocked_ips_sync();
+        assert_eq!(cleared.len(), 1);
+        assert!(cleared[0].success && !cleared[0].blocked);
+        assert!(state.get_blocked_ips().is_empty());
     }
 }

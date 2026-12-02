@@ -1,3 +1,4 @@
+use crate::firewall::{new_blocked_ip_map, BlockedIpMap};
 use crate::mapper::{HostResolver, ProcessMapper};
 use crate::models::{
     now_epoch_ms, subnet_group_16, PacketDirection, PacketTickBatch, PhotonSpawnDto,
@@ -15,6 +16,7 @@ pub const TICK_INTERVAL_MS: u64 = 25; // 40Hz
 pub const MAX_PHOTONS_PER_TICK: usize = 250;
 const WINDOW_BUCKETS: usize = 40; // 40 * 25ms = 1000ms sliding window
 const STALE_NODE_TTL_MS: u64 = 25_000;
+const ABSORBED_PHOTON_MIN_INTERVAL_MS: u64 = 100;
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct FlowKey {
@@ -28,6 +30,7 @@ struct FlowAccum {
     process_name: String,
     bytes: u32,
     weight: u32,
+    absorbed: bool,
 }
 
 #[derive(Default, Clone)]
@@ -93,6 +96,8 @@ pub struct AggregatorCore {
     seq: u64,
     processes: HashMap<u32, ProcessStats>,
     remote_stars: HashMap<Ipv4Addr, RemoteStarStats>,
+    blocked_ips: BlockedIpMap,
+    last_absorbed_photon_ms: HashMap<Ipv4Addr, u64>,
     window: VecDeque<TickBucket>,
     window_packets: u64,
     window_bytes_in: u64,
@@ -104,10 +109,16 @@ pub struct AggregatorCore {
 
 impl AggregatorCore {
     pub fn new() -> Self {
+        Self::with_blocked_ips(new_blocked_ip_map())
+    }
+
+    pub fn with_blocked_ips(blocked_ips: BlockedIpMap) -> Self {
         Self {
             seq: 0,
             processes: HashMap::new(),
             remote_stars: HashMap::new(),
+            blocked_ips,
+            last_absorbed_photon_ms: HashMap::new(),
             window: VecDeque::with_capacity(WINDOW_BUCKETS),
             window_packets: 0,
             window_bytes_in: 0,
@@ -121,6 +132,7 @@ impl AggregatorCore {
     pub fn reset(&mut self) {
         self.processes.clear();
         self.remote_stars.clear();
+        self.last_absorbed_photon_ms.clear();
         self.window.clear();
         self.window_packets = 0;
         self.window_bytes_in = 0;
@@ -128,6 +140,19 @@ impl AggregatorCore {
         self.window_proc_in.clear();
         self.window_proc_out.clear();
         self.window_star_bytes.clear();
+    }
+
+    pub fn evict_remote_ip(&mut self, ip: Ipv4Addr) {
+        self.remote_stars.remove(&ip);
+        self.window_star_bytes.remove(&ip);
+        self.last_absorbed_photon_ms.remove(&ip);
+
+        for bucket in &mut self.window {
+            bucket.star_bytes.remove(&ip);
+        }
+        for proc_stats in self.processes.values_mut() {
+            proc_stats.remote_peers.remove(&ip);
+        }
     }
 
     pub fn evict_pid(&mut self, pid: u32) {
@@ -158,6 +183,35 @@ impl AggregatorCore {
         let mut bucket = TickBucket::default();
         let mut flow_map: HashMap<FlowKey, FlowAccum> = HashMap::new();
 
+        // Snapshot currently blocked IPs only when at least one IP is blocked.
+        let blocked_set: HashSet<Ipv4Addr> = {
+            let guard = self.blocked_ips.read();
+            if guard.is_empty() {
+                HashSet::new()
+            } else {
+                guard.keys().copied().collect()
+            }
+        };
+
+        if !blocked_set.is_empty() {
+            let to_evict: Vec<Ipv4Addr> = self
+                .remote_stars
+                .keys()
+                .copied()
+                .filter(|ip| blocked_set.contains(ip))
+                .collect();
+            for ip in to_evict {
+                self.evict_remote_ip(ip);
+            }
+        }
+        if !self.last_absorbed_photon_ms.is_empty() {
+            self.last_absorbed_photon_ms
+                .retain(|ip, _| blocked_set.contains(ip));
+        }
+
+        let mut absorbed_counts: HashMap<Ipv4Addr, u64> = HashMap::new();
+        let mut tick_absorbed_allowed: HashSet<Ipv4Addr> = HashSet::new();
+
         for pkt in packets {
             let proc_id = mapper.resolve(
                 pkt.protocol,
@@ -166,6 +220,63 @@ impl AggregatorCore {
                 pkt.process_name_hint.as_deref(),
             );
             let remote_ip = pkt.remote_ip();
+
+            if blocked_set.contains(&remote_ip) {
+                *absorbed_counts.entry(remote_ip).or_insert(0) += 1;
+
+                // Keep originating process satellite alive in orbit without inflating remote_stars or active throughput.
+                let proc_stats = self.processes.entry(proc_id.pid).or_insert_with(|| ProcessStats {
+                    pid: proc_id.pid,
+                    name: proc_id.name.clone(),
+                    total_bytes: 0,
+                    last_seen_ms: now_ms,
+                    remote_peers: HashSet::new(),
+                });
+                proc_stats.name = proc_id.name.clone();
+                proc_stats.last_seen_ms = now_ms;
+
+                let allow_emit = if tick_absorbed_allowed.contains(&remote_ip) {
+                    true
+                } else {
+                    let ready = self
+                        .last_absorbed_photon_ms
+                        .get(&remote_ip)
+                        .map_or(true, |&prev| {
+                            now_ms.saturating_sub(prev) >= ABSORBED_PHOTON_MIN_INTERVAL_MS
+                        });
+                    if ready {
+                        self.last_absorbed_photon_ms.insert(remote_ip, now_ms);
+                        tick_absorbed_allowed.insert(remote_ip);
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                if allow_emit {
+                    let key = FlowKey {
+                        pid: proc_id.pid,
+                        remote_ip,
+                        protocol: pkt.protocol,
+                        direction: PacketDirection::Outbound,
+                    };
+                    flow_map
+                        .entry(key)
+                        .and_modify(|acc| {
+                            acc.bytes = acc.bytes.saturating_add(pkt.bytes);
+                            acc.weight = acc.weight.saturating_add(1);
+                            acc.absorbed = true;
+                        })
+                        .or_insert(FlowAccum {
+                            process_name: proc_id.name,
+                            bytes: pkt.bytes,
+                            weight: 1,
+                            absorbed: true,
+                        });
+                }
+                continue;
+            }
+
             let bytes_u64 = pkt.bytes as u64;
 
             bucket.packets += 1;
@@ -227,7 +338,17 @@ impl AggregatorCore {
                     process_name: proc_id.name,
                     bytes: pkt.bytes,
                     weight: 1,
+                    absorbed: false,
                 });
+        }
+
+        if !absorbed_counts.is_empty() {
+            let mut guard = self.blocked_ips.write();
+            for (ip, count) in absorbed_counts {
+                if let Some(entry) = guard.get_mut(&ip) {
+                    entry.absorbed_packets = entry.absorbed_packets.saturating_add(count);
+                }
+            }
         }
 
         // Slide 1-second rolling window
@@ -294,11 +415,16 @@ impl AggregatorCore {
                 direction: k.direction,
                 bytes: acc.bytes,
                 weight: acc.weight,
+                absorbed: acc.absorbed,
             })
             .collect();
 
         if photons.len() > MAX_PHOTONS_PER_TICK {
-            photons.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes));
+            photons.sort_unstable_by(|a, b| {
+                b.absorbed
+                    .cmp(&a.absorbed)
+                    .then_with(|| b.bytes.cmp(&a.bytes))
+            });
             photons.truncate(MAX_PHOTONS_PER_TICK);
         }
 
@@ -367,6 +493,7 @@ impl Default for AggregatorCore {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_aggregator_loop(
     mut rx: mpsc::Receiver<RawPacketMeta>,
     channel_slot: Arc<RwLock<Option<Channel<PacketTickBatch>>>>,
@@ -374,9 +501,11 @@ pub fn spawn_aggregator_loop(
     resolver: Arc<HostResolver>,
     reset_signal: Arc<tokio::sync::Notify>,
     evict_queue: Arc<Mutex<Vec<u32>>>,
+    evict_ip_queue: Arc<Mutex<Vec<Ipv4Addr>>>,
+    blocked_ips: BlockedIpMap,
 ) {
     tokio::spawn(async move {
-        let mut core = AggregatorCore::new();
+        let mut core = AggregatorCore::with_blocked_ips(blocked_ips);
         let mut interval = tokio::time::interval(Duration::from_millis(TICK_INTERVAL_MS));
         let mut drained = Vec::with_capacity(512);
 
@@ -385,6 +514,7 @@ pub fn spawn_aggregator_loop(
                 _ = reset_signal.notified() => {
                     while rx.try_recv().is_ok() {}
                     evict_queue.lock().clear();
+                    evict_ip_queue.lock().clear();
                     core.reset();
                 }
                 _ = interval.tick() => {
@@ -405,6 +535,16 @@ pub fn spawn_aggregator_loop(
                             core.evict_pid(pid);
                         }
                         drained.retain(|pkt| pkt.pid_hint.map_or(true, |pid| !evicted.contains(&pid)));
+                    }
+
+                    let evicted_ips: Vec<Ipv4Addr> = {
+                        let mut queue = evict_ip_queue.lock();
+                        std::mem::take(&mut *queue)
+                    };
+                    if !evicted_ips.is_empty() {
+                        for ip in evicted_ips {
+                            core.evict_remote_ip(ip);
+                        }
                     }
 
                     let batch = core.build_tick(&drained, &mapper, Some(&resolver), now_epoch_ms());
@@ -513,5 +653,67 @@ mod tests {
                 assert_eq!(batch_n.summary.bytes_out_per_sec, 0);
             }
         }
+    }
+
+    #[test]
+    fn blocked_ip_evicts_remote_star_counts_absorbed_and_rate_limits_photons() {
+        use crate::firewall::BlockedIpEntry;
+
+        let mapper = ProcessMapper::new();
+        let blocked_ips = new_blocked_ip_map();
+        let mut core = AggregatorCore::with_blocked_ips(Arc::clone(&blocked_ips));
+
+        let blocked_ip = Ipv4Addr::new(104, 16, 132, 229);
+        let normal_ip = Ipv4Addr::new(142, 250, 196, 78);
+
+        // Tick 1: both stars are active before blocking
+        let initial_pkts = vec![
+            make_test_packet(14280, blocked_ip, 500),
+            make_test_packet(14280, normal_ip, 400),
+        ];
+        let b1 = core.build_tick(&initial_pkts, &mapper, None, 1000);
+        assert_eq!(b1.remote_stars.len(), 2);
+        assert!(b1.photons.iter().all(|p| !p.absorbed));
+
+        // Block blocked_ip
+        blocked_ips.write().insert(
+            blocked_ip,
+            BlockedIpEntry::new(
+                blocked_ip,
+                Some("edge.cloudflare.net".to_string()),
+                ProtocolKind::Https,
+                1020,
+                true,
+            ),
+        );
+
+        // Tick 2 (1025ms): 3 packets to blocked_ip + 1 to normal_ip
+        let pkts_t2 = vec![
+            make_test_packet(14280, blocked_ip, 64),
+            make_test_packet(14280, blocked_ip, 64),
+            make_test_packet(14280, blocked_ip, 64),
+            make_test_packet(14280, normal_ip, 200),
+        ];
+        let b2 = core.build_tick(&pkts_t2, &mapper, None, 1025);
+        assert_eq!(b2.remote_stars.len(), 1);
+        assert_eq!(b2.remote_stars[0].ip, normal_ip.to_string());
+        assert_eq!(blocked_ips.read().get(&blocked_ip).unwrap().absorbed_packets, 3);
+        let absorbed_t2: Vec<_> = b2.photons.iter().filter(|p| p.absorbed).collect();
+        assert_eq!(absorbed_t2.len(), 1);
+        assert_eq!(absorbed_t2[0].remote_ip, blocked_ip.to_string());
+        assert_eq!(absorbed_t2[0].weight, 3);
+
+        // Tick 3 (1050ms, within 100ms rate limit): counts absorbed_packets accurately, suppresses photon
+        let pkts_t3 = vec![make_test_packet(14280, blocked_ip, 64)];
+        let b3 = core.build_tick(&pkts_t3, &mapper, None, 1050);
+        assert_eq!(blocked_ips.read().get(&blocked_ip).unwrap().absorbed_packets, 4);
+        assert!(b3.photons.iter().all(|p| !p.absorbed));
+
+        // Tick 4 (1150ms, >= 100ms after 1025ms): emits absorbed photon again
+        let pkts_t4 = vec![make_test_packet(14280, blocked_ip, 64)];
+        let b4 = core.build_tick(&pkts_t4, &mapper, None, 1150);
+        assert_eq!(blocked_ips.read().get(&blocked_ip).unwrap().absorbed_packets, 5);
+        assert_eq!(b4.photons.iter().filter(|p| p.absorbed).count(), 1);
+        assert!(b4.remote_stars.iter().all(|s| s.ip != blocked_ip.to_string()));
     }
 }

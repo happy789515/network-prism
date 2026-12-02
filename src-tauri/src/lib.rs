@@ -1,6 +1,7 @@
 pub mod aggregator;
 pub mod capture;
 pub mod commands;
+pub mod firewall;
 pub mod mapper;
 pub mod models;
 
@@ -62,6 +63,10 @@ pub fn run() {
             commands::request_elevation_restart,
             commands::kill_process,
             commands::restore_mock_processes,
+            commands::block_remote_ip,
+            commands::unblock_remote_ip,
+            commands::clear_all_blocked_ips,
+            commands::get_blocked_ips,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Network Prism Tauri application");

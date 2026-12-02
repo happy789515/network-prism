@@ -1,4 +1,5 @@
 use crate::capture::{CancelSignal, CaptureStartError, CaptureStartInfo, PacketSource};
+use crate::firewall::{new_blocked_ip_map, BlockedIpMap};
 use crate::models::{now_epoch_ms, PacketDirection, ProtocolKind, RawPacketMeta, SimulationPreset};
 use parking_lot::RwLock;
 use rand::rngs::StdRng;
@@ -95,13 +96,19 @@ pub fn lookup_mock_hostname(ip: Ipv4Addr) -> Option<String> {
 pub struct MockTrafficSource {
     preset: Arc<AtomicU8>,
     killed_pids: Arc<RwLock<HashSet<u32>>>,
+    blocked_ips: BlockedIpMap,
 }
 
 impl MockTrafficSource {
     pub fn new(initial_preset: SimulationPreset) -> Self {
+        Self::new_with_blocked_ips(initial_preset, new_blocked_ip_map())
+    }
+
+    pub fn new_with_blocked_ips(initial_preset: SimulationPreset, blocked_ips: BlockedIpMap) -> Self {
         Self {
             preset: Arc::new(AtomicU8::new(initial_preset.to_u8())),
             killed_pids: Arc::new(RwLock::new(HashSet::new())),
+            blocked_ips,
         }
     }
 
@@ -336,6 +343,43 @@ fn make_meta(
     }
 }
 
+fn pick_mock_process_for_ip(
+    ip: Ipv4Addr,
+    killed: &HashSet<u32>,
+    rng: &mut impl Rng,
+) -> Option<MockProcess> {
+    let preferred = match ip.octets()[0] {
+        20 | 140 => PROC_CODE,
+        162 => PROC_DISCORD,
+        155 => PROC_STEAM,
+        1 | 8 => PROC_SVCHOST,
+        _ => PROC_CHROME,
+    };
+    if !killed.contains(&preferred.pid) {
+        return Some(preferred);
+    }
+    let alive: Vec<MockProcess> = MOCK_PROCESSES
+        .iter()
+        .copied()
+        .filter(|p| !killed.contains(&p.pid))
+        .collect();
+    if alive.is_empty() {
+        None
+    } else {
+        Some(alive[rng.gen_range(0..alive.len())])
+    }
+}
+
+fn remote_port_for_protocol(proto: ProtocolKind) -> u16 {
+    match proto {
+        ProtocolKind::Https => 443,
+        ProtocolKind::Dns => 53,
+        ProtocolKind::Icmp => 0,
+        ProtocolKind::Tcp => 443,
+        ProtocolKind::Udp => 50002,
+    }
+}
+
 impl PacketSource for MockTrafficSource {
     fn name(&self) -> &'static str {
         "mock-traffic-simulator"
@@ -348,6 +392,7 @@ impl PacketSource for MockTrafficSource {
     ) -> Result<CaptureStartInfo, CaptureStartError> {
         let preset_atomic = Arc::clone(&self.preset);
         let killed_pids = Arc::clone(&self.killed_pids);
+        let blocked_ips = Arc::clone(&self.blocked_ips);
         let mut cancel_rx = cancel.subscribe();
 
         tokio::spawn(async move {
@@ -372,6 +417,18 @@ impl PacketSource for MockTrafficSource {
                         Self::generate_tick_packets(preset, tick_index, &mut rng, ts, &mut batch);
                         tick_index = tick_index.wrapping_add(1);
 
+                        let blocked_snapshot: Vec<(Ipv4Addr, ProtocolKind)> = {
+                            let guard = blocked_ips.read();
+                            if guard.is_empty() {
+                                Vec::new()
+                            } else {
+                                guard
+                                    .values()
+                                    .map(|e| (e.ip, e.primary_protocol))
+                                    .collect()
+                            }
+                        };
+
                         {
                             let killed = killed_pids.read();
                             for pkt in batch.drain(..) {
@@ -380,8 +437,37 @@ impl PacketSource for MockTrafficSource {
                                         continue;
                                     }
                                 }
+                                if !blocked_snapshot.is_empty() {
+                                    let remote = pkt.remote_ip();
+                                    if blocked_snapshot.iter().any(|(ip, _)| *ip == remote) {
+                                        continue;
+                                    }
+                                }
                                 if tx.try_send(pkt).is_err() {
                                     break;
+                                }
+                            }
+
+                            // Emit occasional (~20% per tick) outbound attempt packets toward
+                            // blocked mock IPs so they visibly spiral into the black hole.
+                            for (blocked_ip, proto) in blocked_snapshot {
+                                if rng.gen_bool(0.20) {
+                                    if let Some(proc) = pick_mock_process_for_ip(blocked_ip, &killed, &mut rng) {
+                                        let bytes = rng.gen_range(54..=128);
+                                        let pkt = make_meta(
+                                            proc,
+                                            blocked_ip,
+                                            proto,
+                                            remote_port_for_protocol(proto),
+                                            PacketDirection::Outbound,
+                                            bytes,
+                                            ts,
+                                            &mut rng,
+                                        );
+                                        if tx.try_send(pkt).is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -478,5 +564,54 @@ mod tests {
         assert!(!received.is_empty());
         assert!(received.iter().all(|p| p.pid_hint != Some(PROC_CHROME.pid)));
         assert!(received.iter().all(|p| p.pid_hint != Some(PROC_DISCORD.pid)));
+    }
+
+    #[tokio::test]
+    async fn mock_start_emits_only_occasional_outbound_attempts_to_blocked_ip() {
+        use crate::firewall::BlockedIpEntry;
+
+        let blocked_ip = Ipv4Addr::new(104, 16, 132, 229);
+        let blocked_map = new_blocked_ip_map();
+        blocked_map.write().insert(
+            blocked_ip,
+            BlockedIpEntry::new(
+                blocked_ip,
+                Some("edge.cloudflare.net".to_string()),
+                ProtocolKind::Https,
+                1000,
+                true,
+            ),
+        );
+
+        let src = MockTrafficSource::new_with_blocked_ips(
+            SimulationPreset::DailyBrowsing,
+            Arc::clone(&blocked_map),
+        );
+        let (tx, mut rx) = mpsc::channel(1024);
+        let cancel = CancelSignal::new();
+        src.start(tx, cancel.clone()).unwrap();
+
+        let mut blocked_packets = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(450);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(pkt)) = tokio::time::timeout(Duration::from_millis(30), rx.recv()).await {
+                if pkt.remote_ip() == blocked_ip {
+                    blocked_packets.push(pkt);
+                }
+            }
+        }
+        cancel.cancel();
+
+        // All packets to the blocked IP must be outbound connection attempts (never inbound replies)
+        assert!(
+            blocked_packets
+                .iter()
+                .all(|p| p.direction == PacketDirection::Outbound),
+            "blocked IP should never produce inbound packets"
+        );
+        assert!(
+            !blocked_packets.is_empty(),
+            "expected occasional outbound attempt packets toward blocked IP"
+        );
     }
 }
