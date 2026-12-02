@@ -54,6 +54,10 @@ Network Prism은 **태양계 + 은하 하이브리드 모델**로 로컬 PC와 �
 5. **위성 & 원격 항성 즐겨찾기 (`FavoritesBar` + `localStorage`)**
    - 자주 모니터링하는 프로세스 위성과 원격 항성을 별표(`★`)로 즐겨찾기하면 `localStorage`에 영구 저장됩니다.
    - 즐겨찾기 항목은 **화면 상단 고정 퀵 바(`FavoritesBar`)**와 **좌측 필터 패널 최상단 `즐겨찾기` 섹션**에 핀 고정되어 원클릭 워프를 지원하며, 3D 우주 씬에서도 **골드 `★` 라벨과 황금빛 헤일로**로 강조 표시됩니다.
+6. **우주 타임머신 리플레이 (`Cosmic DVR`)**
+   - 최근 **120초(최대 5,120틱)** 패킷·위성·원격 항성 스냅샷을 키프레임 + 델타 기반 순환 버퍼(`dvrBuffer`)에 상시 기록하여, 하단 SVG 스파크라인 타임라인(`TimelineScrubberBar`)에서 과거 시점을 즉시 스크러빙·일시정지·배속 재생(`0.25x` / `0.5x` / `1x` / `2x`)할 수 있습니다.
+   - **시공간 연출 & 북마크**: 리플레이/타임프리즈 중에는 비행 중인 별똥별 광자가 허공에 정지하며, 중심 항성 주위에 **홀로그램 크로노 링(Holographic Chrono-Ring)**과 화면 테두리 **Temporal Visor**가 활성화됩니다. 트래픽 급증 구간은 **자동 버스트 피크 마커**로 표시되며, 최대 8개의 **수동 북마크(`B`)**를 추가해 원클릭으로 점프할 수 있습니다.
+   - **단축키 & 리플레이 안전 가드**: `Space`(일시정지/재생), `←`/`→`(±5초, `Shift` 시 ±1초), `[`/`]`(배속 조절), `B`(북마크), `L`(실시간 `LIVE` 복귀)을 지원하며, 리플레이 중에는 과거 시점의 PID 재사용·오차단을 막기 위해 프로세스 종료·방화벽 차단 버튼이 읽기 전용 가드(**`LIVE로 복귀하여 대응`**)로 전환됩니다.
 
 ---
 
@@ -158,8 +162,8 @@ network-prism/
 │   ├── commands/             # Tauri IPC 커맨드
 │   └── models/               # IPC DTO 정의
 └── src/
-    ├── scene/                # 3D 우주 배경, 항성, 위성(클린 궤도), 별똥별 광자 풀, 행성 충돌·가르강튀아 블랙홀 VFX
-    ├── hud/                  # SF 텔레메트리 HUD, 즐겨찾기 고정 바(FavoritesBar), 필터, 노드 인스펙터
-    ├── store/                # Zustand 스토어, BrowserMockTrafficEngine, RingBuffer
-    └── types/                # TypeScript DTO 인터페이스
+    ├── scene/                # 3D 우주 배경, 항성(크로노 링), 위성(클린 궤도), 별똥별 광자 풀, 행성 충돌·가르강튀아 블랙홀 VFX, 가상 우주 시계
+    ├── hud/                  # SF 텔레메트리 HUD, 즐겨찾기 바(FavoritesBar), 타임머신 스크러버(TimelineScrubberBar), 필터, 노드 인스펙터
+    ├── store/                # Zustand 스토어, BrowserMockTrafficEngine, RingBuffer, DVR 120s 순환 버퍼(dvrBuffer)
+    └── types/                # TypeScript DTO 및 Cosmic DVR 인터페이스
 ```
