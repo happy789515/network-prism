@@ -30,7 +30,19 @@ Network Prism은 **태양계 + 은하 하이브리드 모델**로 로컬 PC와 �
 | **중심 항성 (`MY PC`)** | 로컬 Windows PC `(0, 0, 0)` | 트래픽 부하에 따라 발광하는 코어 항성 |
 | **내궤도 위성** | 로컬 실행 프로세스 (`PID` + 실행 파일명) | `chrome.exe`, `discord.exe`, `code.exe` 등 궤도 공전 노드 |
 | **외계 원격 항성** | 원격 서버 IP / rDNS 도메인 / `/16` 서브넷 | 서브넷 대역별 외곽 은하 클러스터 배치 |
-| **광자 파티클** | Inbound / Outbound 패킷 스트림 | 프로토콜별 프리즘 색상으로 위성↔항성 간 비행 |
+| **광자 파티클** | Inbound / Outbound 패킷 스트림 | 프로토콜별 프리즘 색상으로 휘어지는 3D 2차 베지어 별똥별 리본 꼬리와 HDR 스타버스트 헤드가 위성↔항성 간 비행 |
+
+---
+
+## 주요 인터랙션 & 시각화 기능
+
+1. **별똥별 패킷 광자 트레일 (`PacketPhotonPool`)**
+   - 14세그먼트 3D 2차 베지어 리본 꼬리와 카메라 정렬 HDR 스타버스트 헤드를 단일 `InstancedBufferGeometry` 드로우 콜(`MAX_PHOTONS = 4096`)로 렌더링합니다.
+   - `supernova-stress` 같은 고밀도 버스트 구간에서도 밀도 감쇠와 프레임 스폰 예산을 적용해 화이트아웃 없이 Zero-GC 60fps를 유지합니다.
+2. **행성 충돌 프로세스 종료 (`Planet Collision Kill`)**
+   - 프로세스 위성을 선택한 뒤 노드 인스펙터의 2단계 확인(**`행성 충돌로 종료`** → **`충돌 확인 — 행성 발사!`**)을 실행하면 용암 킬러 행성이 궤도로 돌진·충돌·파괴(HDR 섬광, 2중 충격파 링, 64개 냉각 파편, 감쇠 카메라 셰이크)합니다.
+   - **Live 모드**: Windows `TerminateProcess`로 실제 프로세스를 종료하며, PID `0`/`4` 및 앱 자기 자신 보호 가드와 관리자 권한 안내를 제공합니다.
+   - **Simulation 모드**: 가상 위성만 안전하게 소멸시키며, 하단 **`소멸된 위성 복구`** 버튼 또는 프리셋 전환으로 즉시 복구할 수 있습니다.
 
 ---
 
@@ -134,7 +146,7 @@ network-prism/
 │   ├── commands/             # Tauri IPC 커맨드
 │   └── models/               # IPC DTO 정의
 └── src/
-    ├── scene/                # 3D 우주 배경, 항성, 프로세스 위성, 광자 풀
+    ├── scene/                # 3D 우주 배경, 항성, 프로세스 위성, 별똥별 광자 풀, 행성 충돌 VFX(PlanetCollisionEffect)
     ├── hud/                  # SF 텔레메트리 HUD, 필터, 노드 인스펙터
     ├── store/                # Zustand 스토어, BrowserMockTrafficEngine, RingBuffer
     └── types/                # TypeScript DTO 인터페이스
