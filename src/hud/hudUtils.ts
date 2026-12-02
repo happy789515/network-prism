@@ -175,3 +175,130 @@ export function getHealthBadgeInfo(
     dotClass: 'bg-cyan-400 shadow-[0_0_8px_#22d3ee]',
   };
 }
+
+export type IpProtectionLevel = 'protected' | 'warning' | 'normal';
+
+export interface IpProtectionInfo {
+  level: IpProtectionLevel;
+  reason: string | null;
+}
+
+const PUBLIC_DNS_IPS = new Set([
+  '1.1.1.1',
+  '1.0.0.1',
+  '8.8.8.8',
+  '8.8.4.4',
+  '9.9.9.9',
+]);
+
+function parseIpv4(ip: string): [number, number, number, number] | null {
+  const parts = ip.trim().split('.');
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+
+export function classifyIpProtection(
+  ip: string,
+  boundInterfaceIp?: string | null,
+): IpProtectionInfo {
+  const trimmed = ip.trim();
+  const octets = parseIpv4(trimmed);
+  if (!octets) {
+    return {
+      level: 'protected',
+      reason: '유효한 IPv4 주소가 아니어서 차단할 수 없습니다.',
+    };
+  }
+
+  const [a, b] = octets;
+
+  if (a === 0) {
+    return {
+      level: 'protected',
+      reason: '미지정 주소(0.0.0.0/8)는 시스템 보호를 위해 차단할 수 없습니다.',
+    };
+  }
+  if (a === 127) {
+    return {
+      level: 'protected',
+      reason: '로컬 루프백 주소(127.0.0.0/8)는 시스템 보호를 위해 차단할 수 없습니다.',
+    };
+  }
+  if (a === 169 && b === 254) {
+    return {
+      level: 'protected',
+      reason: '링크 로컬 주소(169.254.0.0/16)는 시스템 보호를 위해 차단할 수 없습니다.',
+    };
+  }
+  if (a >= 224 && a <= 239) {
+    return {
+      level: 'protected',
+      reason: '멀티캐스트 대역(224.0.0.0/4)은 시스템 보호를 위해 차단할 수 없습니다.',
+    };
+  }
+  if (a >= 240) {
+    return {
+      level: 'protected',
+      reason: '브로드캐스트/예약 주소는 시스템 보호를 위해 차단할 수 없습니다.',
+    };
+  }
+  if (boundInterfaceIp && trimmed === boundInterfaceIp.trim()) {
+    return {
+      level: 'protected',
+      reason: '현재 PC의 바인딩 인터페이스 IP는 차단할 수 없습니다.',
+    };
+  }
+
+  const isPrivateRfc1918 =
+    a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  if (isPrivateRfc1918) {
+    return {
+      level: 'warning',
+      reason:
+        '사설망(LAN/공유기) 내부 IP입니다. 차단 시 로컬 네트워크·게이트웨이·공유 장치 연결이 끊길 수 있습니다.',
+    };
+  }
+
+  if (PUBLIC_DNS_IPS.has(trimmed)) {
+    return {
+      level: 'warning',
+      reason:
+        '공용 DNS 서버 IP입니다. 차단 시 도메인 이름 해석(웹 접속)이 지연되거나 실패할 수 있습니다.',
+    };
+  }
+
+  return {
+    level: 'normal',
+    reason: null,
+  };
+}
+
+export function isFavoriteProcessName(
+  favoriteProcesses: readonly string[],
+  processName: string,
+): boolean {
+  const lower = processName.trim().toLowerCase();
+  return favoriteProcesses.some((item) => item.toLowerCase() === lower);
+}
+
+export function formatElapsedDuration(sinceMs: number, nowMs = Date.now()): string {
+  const totalSec = Math.max(0, Math.floor((nowMs - sinceMs) / 1000));
+  if (totalSec < 60) {
+    return `${totalSec}초`;
+  }
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins < 60) {
+    return `${mins}분 ${secs}초`;
+  }
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hours}시간 ${remMins}분`;
+}

@@ -1,23 +1,30 @@
 import { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
   Compass,
   Cpu,
+  Disc3,
   Flame,
   Globe,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  ShieldOff,
   Sparkles,
+  Star,
   X,
 } from 'lucide-react';
 import { sceneBuffer } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
 import {
+  classifyIpProtection,
   formatBytesPerSec,
+  formatElapsedDuration,
   formatPps,
   formatTotalBytes,
+  isFavoriteProcessName,
   PROTOCOL_META,
 } from './hudUtils';
 
@@ -31,10 +38,24 @@ export function NodeInspector(): JSX.Element | null {
   const killingPids = usePrismStore((s) => s.killingPids);
   const lastKillResult = usePrismStore((s) => s.lastKillResult);
   const killProcess = usePrismStore((s) => s.killProcess);
+  const blockedIps = usePrismStore((s) => s.blockedIps);
+  const blockingIps = usePrismStore((s) => s.blockingIps);
+  const blockRemoteIp = usePrismStore((s) => s.blockRemoteIp);
+  const unblockRemoteIp = usePrismStore((s) => s.unblockRemoteIp);
+  const favoriteProcesses = usePrismStore((s) => s.favoriteProcesses);
+  const favoriteRemotes = usePrismStore((s) => s.favoriteRemotes);
+  const toggleFavoriteProcess = usePrismStore((s) => s.toggleFavoriteProcess);
+  const toggleFavoriteRemote = usePrismStore((s) => s.toggleFavoriteRemote);
+
   const [entered, setEntered] = useState(false);
   const [armedPid, setArmedPid] = useState<number | null>(null);
+  const [armedIp, setArmedIp] = useState<string | null>(null);
+  const [nowTickMs, setNowTickMs] = useState(() => Date.now());
 
   const isOpen = selectedNode !== null;
+  const isSelectedBlockedRemote =
+    selectedNode?.kind === 'remote' && Boolean(blockedIps[selectedNode.id]);
+
   useEffect(() => {
     if (!isOpen) {
       setEntered(false);
@@ -46,6 +67,7 @@ export function NodeInspector(): JSX.Element | null {
 
   useEffect(() => {
     setArmedPid(null);
+    setArmedIp(null);
   }, [selectedNode?.kind, selectedNode?.id]);
 
   useEffect(() => {
@@ -55,6 +77,23 @@ export function NodeInspector(): JSX.Element | null {
     }, 4000);
     return () => clearTimeout(timerId);
   }, [armedPid]);
+
+  useEffect(() => {
+    if (armedIp === null) return;
+    const timerId = setTimeout(() => {
+      setArmedIp(null);
+    }, 4000);
+    return () => clearTimeout(timerId);
+  }, [armedIp]);
+
+  useEffect(() => {
+    if (!isSelectedBlockedRemote) return;
+    setNowTickMs(Date.now());
+    const intervalId = setInterval(() => {
+      setNowTickMs(Date.now());
+    }, 1000);
+    return () => clearInterval(intervalId);
+  }, [isSelectedBlockedRemote]);
 
   if (!selectedNode) {
     return null;
@@ -183,21 +222,37 @@ export function NodeInspector(): JSX.Element | null {
       const isKilling = killingPhase === 'incoming' || killingPhase === 'impacting';
       const isProtectedPid = proc.pid === 0 || proc.pid === 4;
       const isArmed = armedPid === proc.pid && !isKilling && !isProtectedPid;
+      const isFavProc = isFavoriteProcessName(favoriteProcesses, proc.name);
 
       return (
         <div className="space-y-3">
-          <div className="flex items-center gap-2.5">
-            <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-blue-400/50 bg-blue-500/20 text-blue-200 shadow-[0_0_16px_rgba(59,130,246,0.24)]">
-              <Cpu className="h-4 w-4" />
-            </span>
-            <div className="min-w-0">
-              <div className="truncate text-sm font-bold text-slate-100">
-                {proc.name}
-              </div>
-              <div className="font-mono text-[11px] text-blue-300/90 tabular-nums">
-                내궤도 위성 · PID {proc.pid}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-blue-400/50 bg-blue-500/20 text-blue-200 shadow-[0_0_16px_rgba(59,130,246,0.24)]">
+                <Cpu className="h-4 w-4" />
+              </span>
+              <div className="min-w-0">
+                <div className="truncate text-sm font-bold text-slate-100">
+                  {proc.name}
+                </div>
+                <div className="font-mono text-[11px] text-blue-300/90 tabular-nums">
+                  내궤도 위성 · PID {proc.pid}
+                </div>
               </div>
             </div>
+            <button
+              type="button"
+              onClick={() => toggleFavoriteProcess(proc.name)}
+              aria-label={isFavProc ? '프로세스 즐겨찾기 해제' : '프로세스 즐겨찾기 추가'}
+              title={isFavProc ? '즐겨찾기 해제' : '즐겨찾기 고정'}
+              className={`shrink-0 rounded-lg border p-1.5 transition ${
+                isFavProc
+                  ? 'border-amber-400/60 bg-amber-500/20 text-amber-300 shadow-[0_0_12px_rgba(251,191,36,0.25)]'
+                  : 'border-slate-700/80 bg-slate-900/70 text-slate-400 hover:border-amber-400/45 hover:text-amber-200'
+              }`}
+            >
+              <Star className={`h-4 w-4 ${isFavProc ? 'fill-amber-400' : ''}`} />
+            </button>
           </div>
 
           <div className="grid grid-cols-2 gap-2">
@@ -320,37 +375,232 @@ export function NodeInspector(): JSX.Element | null {
       );
     }
 
-    // Remote star inspector
+    // Remote star / Black Hole inspector
+    const remoteIp = selectedNode.id;
+    const blockedEntry = blockedIps[remoteIp];
+    const bhRuntime = sceneBuffer.blackHoles.get(remoteIp);
     const star =
-      remoteStars.find((s) => s.ip === selectedNode.id) ??
-      sceneBuffer.remoteStars.get(selectedNode.id);
-    const cachedHostname = sceneBuffer.hostnames.get(selectedNode.id) ?? null;
+      remoteStars.find((s) => s.ip === remoteIp) ??
+      sceneBuffer.remoteStars.get(remoteIp);
+    const cachedHostname = sceneBuffer.hostnames.get(remoteIp) ?? null;
+    const isFavRemote = favoriteRemotes.includes(remoteIp);
+
+    const isActiveBlackHole =
+      Boolean(blockedEntry) || Boolean(bhRuntime && bhRuntime.dissolvingAtSec === null);
+
+    if (isActiveBlackHole) {
+      const hostname =
+        blockedEntry?.hostname ?? bhRuntime?.hostname ?? cachedHostname;
+      const subnetGroup =
+        blockedEntry?.subnetGroup ?? bhRuntime?.subnetGroup ?? '0.0.0.0/16';
+      const primaryProtocol =
+        blockedEntry?.primaryProtocol ?? bhRuntime?.primaryProtocol ?? 'TCP';
+      const protoMeta = PROTOCOL_META[primaryProtocol];
+      const absorbedPackets = Math.max(
+        blockedEntry?.absorbedPackets ?? 0,
+        bhRuntime?.absorbedPackets ?? 0,
+      );
+      const blockedAtMs =
+        blockedEntry?.blockedAtMs ?? bhRuntime?.blockedAtMs ?? nowTickMs;
+      const isSimulated =
+        blockedEntry?.simulated ?? bhRuntime?.simulated ?? status.mode === 'simulation';
+      const isDissolving = blockingIps[remoteIp] === 'dissolving';
+
+      return (
+        <div className="space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-400/60 bg-gradient-to-br from-slate-950 via-violet-950/90 to-amber-950/80 text-amber-300 shadow-[0_0_18px_rgba(251,146,60,0.3)]">
+                <Disc3
+                  className="h-4 w-4 animate-spin"
+                  style={{ animationDuration: '5s' }}
+                />
+              </span>
+              <div className="min-w-0">
+                <div className="truncate font-mono text-sm font-bold text-amber-100">
+                  {remoteIp}
+                </div>
+                <div className="truncate text-[11px] text-amber-200/80">
+                  {hostname ?? '블랙홀 격리 대상 · rDNS 미확인'}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => toggleFavoriteRemote(remoteIp)}
+              aria-label={isFavRemote ? '원격 별 즐겨찾기 해제' : '원격 별 즐겨찾기 추가'}
+              title={isFavRemote ? '즐겨찾기 해제' : '즐겨찾기 고정'}
+              className={`shrink-0 rounded-lg border p-1.5 transition ${
+                isFavRemote
+                  ? 'border-amber-400/60 bg-amber-500/20 text-amber-300 shadow-[0_0_12px_rgba(251,191,36,0.25)]'
+                  : 'border-slate-700/80 bg-slate-900/70 text-slate-400 hover:border-amber-400/45 hover:text-amber-200'
+              }`}
+            >
+              <Star className={`h-4 w-4 ${isFavRemote ? 'fill-amber-400' : ''}`} />
+            </button>
+          </div>
+
+          {/* Active Black Hole Status Card */}
+          <div className="rounded-xl border border-amber-500/45 bg-gradient-to-b from-violet-950/45 via-slate-950/80 to-amber-950/30 p-3 space-y-2.5 shadow-[0_0_20px_rgba(249,115,22,0.14)]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/50 bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-100">
+                <span className="h-2 w-2 rounded-full bg-amber-400 shadow-[0_0_8px_#fbbf24] animate-pulse" />
+                블랙홀 차단 활성
+              </span>
+              <span
+                className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                  isSimulated
+                    ? 'border-cyan-400/40 bg-cyan-500/15 text-cyan-200'
+                    : 'border-violet-400/45 bg-violet-500/20 text-violet-200'
+                }`}
+              >
+                {isSimulated ? 'SIM 가상' : 'LIVE 방화벽'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div className="rounded-lg border border-amber-500/25 bg-slate-950/75 p-2">
+                <div className="text-[10px] uppercase tracking-wider text-amber-200/70">
+                  흡수된 패킷
+                </div>
+                <div className="font-mono text-sm font-bold tabular-nums text-amber-200 mt-0.5">
+                  {absorbedPackets.toLocaleString()} pkts
+                </div>
+              </div>
+              <div className="rounded-lg border border-violet-500/25 bg-slate-950/75 p-2">
+                <div className="text-[10px] uppercase tracking-wider text-violet-200/70">
+                  차단 경과
+                </div>
+                <div className="font-mono text-sm font-semibold tabular-nums text-violet-100 mt-0.5">
+                  {formatElapsedDuration(blockedAtMs, nowTickMs)}
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={isDissolving}
+              onClick={() => {
+                void unblockRemoteIp(remoteIp);
+              }}
+              className={`w-full inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+                isDissolving
+                  ? 'border-cyan-400/50 bg-cyan-500/20 text-cyan-200 cursor-wait animate-pulse'
+                  : 'border-cyan-400/55 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300/85 hover:bg-cyan-500/25 hover:shadow-[0_0_16px_rgba(34,211,238,0.28)]'
+              }`}
+            >
+              <ShieldOff className="h-3.5 w-3.5" />
+              <span>
+                {isDissolving
+                  ? '블랙홀 소멸 및 복원 중...'
+                  : '블랙홀 소멸 (차단 해제)'}
+              </span>
+            </button>
+
+            <p className="text-[10px] leading-snug text-slate-400">
+              {isSimulated
+                ? '시뮬레이션 모드: 해제 시 화이트홀 복원 펄스와 함께 정상 항성 궤도로 복귀합니다.'
+                : '실시간 모드: 해제 시 Windows 방화벽 인/아웃바운드 차단 규칙이 즉시 제거됩니다.'}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-800/90 bg-slate-900/45 p-2.5 space-y-1.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">주요 프로토콜</span>
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${protoMeta.badgeClass}`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${protoMeta.dotClass}`} />
+                {protoMeta.label}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">/16 서브넷 클러스터</span>
+              <span className="font-mono text-cyan-200 truncate">
+                {subnetGroup}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">rDNS 호스트명</span>
+              <span
+                className="font-mono text-[11px] text-slate-200 truncate max-w-[170px]"
+                title={hostname ?? '없음'}
+              >
+                {hostname ?? '—'}
+              </span>
+            </div>
+          </div>
+        </div>
+      );
+    }
 
     if (!star) {
       return (
-        <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3 text-xs text-slate-300">
-          원격 항성 ({selectedNode.id})의 최근 트래픽 TTL이 만료되었습니다.
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/60 p-3 text-xs text-slate-300">
+            <div className="min-w-0">
+              <div className="font-mono font-semibold text-slate-100 truncate">
+                {remoteIp}
+              </div>
+              <p className="text-[11px] text-slate-400 mt-1">
+                원격 항성의 최근 트래픽 TTL이 만료되었거나 대기 중입니다.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => toggleFavoriteRemote(remoteIp)}
+              aria-label={isFavRemote ? '원격 별 즐겨찾기 해제' : '원격 별 즐겨찾기 추가'}
+              title={isFavRemote ? '즐겨찾기 해제' : '즐겨찾기 고정'}
+              className={`shrink-0 rounded-lg border p-1.5 transition ${
+                isFavRemote
+                  ? 'border-amber-400/60 bg-amber-500/20 text-amber-300'
+                  : 'border-slate-700/80 bg-slate-900/70 text-slate-400 hover:border-amber-400/45 hover:text-amber-200'
+              }`}
+            >
+              <Star className={`h-4 w-4 ${isFavRemote ? 'fill-amber-400' : ''}`} />
+            </button>
+          </div>
         </div>
       );
     }
 
     const hostname = star.hostname ?? cachedHostname;
     const protoMeta = PROTOCOL_META[star.primaryProtocol];
+    const ipProtection = classifyIpProtection(star.ip, status.boundInterfaceIp);
+    const isProtectedIp = ipProtection.level === 'protected';
+    const isWarningIp = ipProtection.level === 'warning';
+    const isCollapsing = blockingIps[star.ip] === 'collapsing';
+    const isBlockArmed = armedIp === star.ip && !isCollapsing && !isProtectedIp;
 
     return (
       <div className="space-y-3">
-        <div className="flex items-start gap-2.5">
-          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-400/45 bg-amber-500/15 text-amber-200 shadow-[0_0_16px_rgba(250,204,21,0.2)]">
-            <Globe className="h-4 w-4" />
-          </span>
-          <div className="min-w-0">
-            <div className="truncate font-mono text-sm font-bold text-slate-100">
-              {star.ip}
-            </div>
-            <div className="truncate text-[11px] text-slate-300">
-              {hostname ?? 'rDNS 역방향 호스트 미확인'}
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-400/45 bg-amber-500/15 text-amber-200 shadow-[0_0_16px_rgba(250,204,21,0.2)]">
+              <Globe className="h-4 w-4" />
+            </span>
+            <div className="min-w-0">
+              <div className="truncate font-mono text-sm font-bold text-slate-100">
+                {star.ip}
+              </div>
+              <div className="truncate text-[11px] text-slate-300">
+                {hostname ?? 'rDNS 역방향 호스트 미확인'}
+              </div>
             </div>
           </div>
+          <button
+            type="button"
+            onClick={() => toggleFavoriteRemote(star.ip)}
+            aria-label={isFavRemote ? '원격 별 즐겨찾기 해제' : '원격 별 즐겨찾기 추가'}
+            title={isFavRemote ? '즐겨찾기 해제' : '즐겨찾기 고정'}
+            className={`shrink-0 rounded-lg border p-1.5 transition ${
+              isFavRemote
+                ? 'border-amber-400/60 bg-amber-500/20 text-amber-300 shadow-[0_0_12px_rgba(251,191,36,0.25)]'
+                : 'border-slate-700/80 bg-slate-900/70 text-slate-400 hover:border-amber-400/45 hover:text-amber-200'
+            }`}
+          >
+            <Star className={`h-4 w-4 ${isFavRemote ? 'fill-amber-400' : ''}`} />
+          </button>
         </div>
 
         <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-2.5 py-2">
@@ -397,10 +647,88 @@ export function NodeInspector(): JSX.Element | null {
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-slate-400 shrink-0">rDNS 호스트명</span>
-            <span className="font-mono text-[11px] text-slate-200 truncate max-w-[170px]" title={hostname ?? '없음'}>
+            <span
+              className="font-mono text-[11px] text-slate-200 truncate max-w-[170px]"
+              title={hostname ?? '없음'}
+            >
               {hostname ?? '—'}
             </span>
           </div>
+        </div>
+
+        {/* 2-Step Armed Black Hole IP Block */}
+        <div className="rounded-xl border border-amber-500/30 bg-violet-950/20 p-2.5 space-y-2">
+          {isWarningIp && ipProtection.reason && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-400/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-100">
+              <AlertTriangle className="h-3.5 w-3.5 text-amber-300 shrink-0 mt-0.5" />
+              <span className="leading-snug">{ipProtection.reason}</span>
+            </div>
+          )}
+
+          {isProtectedIp ? (
+            <button
+              type="button"
+              disabled
+              title={ipProtection.reason ?? '보호된 IP는 차단할 수 없습니다.'}
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700/70 bg-slate-900/70 px-3 py-2 text-xs font-semibold text-slate-500 cursor-not-allowed"
+            >
+              <ShieldAlert className="h-3.5 w-3.5" />
+              <span>보호된 IP (차단 불가)</span>
+            </button>
+          ) : isCollapsing ? (
+            <button
+              type="button"
+              disabled
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-400/55 bg-amber-500/20 px-3 py-2 text-xs font-semibold text-amber-100 cursor-wait animate-pulse"
+            >
+              <Disc3 className="h-3.5 w-3.5 animate-spin" />
+              <span>중력 붕괴 — 블랙홀 생성 중...</span>
+            </button>
+          ) : isBlockArmed ? (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setArmedIp(null);
+                  void blockRemoteIp(star.ip, {
+                    hostname,
+                    subnetGroup: star.subnetGroup,
+                    primaryProtocol: star.primaryProtocol,
+                  });
+                }}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-400/80 bg-gradient-to-r from-violet-600/45 to-amber-600/45 px-3 py-2 text-xs font-bold text-amber-50 shadow-[0_0_18px_rgba(249,115,22,0.45)] transition hover:from-violet-600/65 hover:to-amber-600/65 animate-pulse"
+              >
+                <Disc3 className="h-3.5 w-3.5" />
+                <span>차단 확인 — 블랙홀 생성!</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setArmedIp(null)}
+                className="rounded-lg border border-slate-700/80 bg-slate-900/80 px-2.5 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-500 hover:text-slate-100"
+              >
+                취소
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setArmedIp(star.ip)}
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/45 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-100 transition hover:border-amber-400/80 hover:bg-amber-500/25 hover:text-amber-50 hover:shadow-[0_0_14px_rgba(249,115,22,0.28)]"
+            >
+              <Disc3 className="h-3.5 w-3.5" />
+              <span>블랙홀로 IP 차단</span>
+            </button>
+          )}
+
+          <p className="text-[10px] leading-snug text-slate-400">
+            {isProtectedIp
+              ? ipProtection.reason
+              : status.mode === 'live'
+                ? status.isAdmin
+                  ? '실시간 모드: Windows 방화벽 인/아웃바운드 규칙으로 차단하며 앱 종료 시 자동 원복됩니다.'
+                  : '실시간 모드: Windows 방화벽 차단에는 관리자 권한이 필요합니다. (차단 규칙은 앱 종료 시 자동 원복)'
+                : '시뮬레이션 모드: 실제 Windows 방화벽은 변경하지 않으며, 가상 블랙홀을 생성해 패킷 흡수를 시뮬레이션합니다.'}
+          </p>
         </div>
       </div>
     );

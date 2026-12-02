@@ -1,6 +1,8 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import type {
+  BlockedIpDto,
+  BlockIpResultDto,
   CaptureMode,
   CaptureStatusDto,
   KillProcessResultDto,
@@ -15,11 +17,14 @@ import type {
   TickSummaryDto,
 } from '../types/network';
 import {
+  clearAllBlackHoles,
   clearDestroyedProcesses,
+  dissolveBlackHole,
   ingestTickBatch,
   isProcessDestroyed,
   markProcessDestroyed,
   sceneBuffer,
+  spawnBlackHole,
   triggerPlanetCollision,
   unmarkProcessDestroyed,
   type SelectedNodeRef,
@@ -45,6 +50,11 @@ export interface PrismStoreState {
   killingPids: Record<number, 'incoming' | 'impacting'>;
   lastKillResult: KillProcessResultDto | null;
   killedMockCount: number;
+  blockedIps: Record<string, BlockedIpDto>;
+  blockingIps: Record<string, 'collapsing' | 'dissolving'>;
+  lastBlockResult: BlockIpResultDto | null;
+  favoriteProcesses: string[];
+  favoriteRemotes: string[];
   startStream: () => Promise<void>;
   setMode: (mode: CaptureMode) => Promise<void>;
   setPreset: (preset: SimulationPreset) => Promise<void>;
@@ -56,6 +66,19 @@ export interface PrismStoreState {
   killProcess: (pid: number, processName?: string) => Promise<void>;
   clearKillResult: () => void;
   restoreMockProcesses: () => Promise<void>;
+  blockRemoteIp: (
+    ip: string,
+    meta?: {
+      hostname?: string | null;
+      subnetGroup?: string;
+      primaryProtocol?: ProtocolKind;
+    },
+  ) => Promise<void>;
+  unblockRemoteIp: (ip: string) => Promise<void>;
+  clearAllBlockedIps: () => Promise<void>;
+  clearBlockResult: () => void;
+  toggleFavoriteProcess: (processName: string) => void;
+  toggleFavoriteRemote: (ip: string) => void;
 }
 
 const INITIAL_SUMMARY: TickSummaryDto = {
@@ -78,6 +101,120 @@ const INITIAL_STATUS: CaptureStatusDto = {
 
 const UI_THROTTLE_MS = 200;
 const MOCK_TICK_INTERVAL_MS = 25;
+const FAVORITES_STORAGE_KEY = 'network-prism:favorites:v1';
+
+interface StoredFavorites {
+  processes: string[];
+  remotes: string[];
+}
+
+function loadFavoritesFromStorage(): StoredFavorites {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return { processes: [], remotes: [] };
+  }
+  try {
+    const raw = window.localStorage.getItem(FAVORITES_STORAGE_KEY);
+    if (!raw) return { processes: [], remotes: [] };
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null) {
+      return { processes: [], remotes: [] };
+    }
+    const obj = parsed as Record<string, unknown>;
+    const seenProc = new Set<string>();
+    const processes: string[] = [];
+    if (Array.isArray(obj.processes)) {
+      for (const item of obj.processes) {
+        if (typeof item === 'string') {
+          const trimmed = item.trim();
+          const key = trimmed.toLowerCase();
+          if (trimmed && !seenProc.has(key)) {
+            seenProc.add(key);
+            processes.push(trimmed);
+          }
+        }
+      }
+    }
+    const seenRemote = new Set<string>();
+    const remotes: string[] = [];
+    if (Array.isArray(obj.remotes)) {
+      for (const item of obj.remotes) {
+        if (typeof item === 'string') {
+          const trimmed = item.trim();
+          if (trimmed && !seenRemote.has(trimmed)) {
+            seenRemote.add(trimmed);
+            remotes.push(trimmed);
+          }
+        }
+      }
+    }
+    return { processes, remotes };
+  } catch {
+    return { processes: [], remotes: [] };
+  }
+}
+
+function saveFavoritesToStorage(processes: string[], remotes: string[]): void {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return;
+  }
+  try {
+    window.localStorage.setItem(
+      FAVORITES_STORAGE_KEY,
+      JSON.stringify({ processes, remotes }),
+    );
+  } catch {
+    // Ignore storage quota or sandbox restrictions.
+  }
+}
+
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  const parts = ip.trim().split('.');
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const val = Number(part);
+    if (!Number.isInteger(val) || val < 0 || val > 255) return null;
+    nums.push(val);
+  }
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+
+function getProtectedIpReason(
+  ip: string,
+  boundInterfaceIp?: string | null,
+): string | null {
+  const octets = parseIpv4Octets(ip);
+  if (!octets) {
+    return '올바른 IPv4 주소 형식이 아닙니다.';
+  }
+  const [a, b] = octets;
+  if (a === 0) {
+    return '미지정 주소(0.0.0.0/8)는 시스템 보호를 위해 차단할 수 없습니다.';
+  }
+  if (a === 127) {
+    return '로컬 루프백 주소(127.0.0.0/8)는 시스템 보호를 위해 차단할 수 없습니다.';
+  }
+  if (a === 169 && b === 254) {
+    return '링크 로컬 주소(169.254.0.0/16)는 시스템 보호를 위해 차단할 수 없습니다.';
+  }
+  if (a >= 224 && a <= 239) {
+    return '멀티캐스트 대역(224.0.0.0/4)은 차단할 수 없습니다.';
+  }
+  if (a >= 240) {
+    return '브로드캐스트/예약 주소는 차단할 수 없습니다.';
+  }
+  if (boundInterfaceIp && ip.trim() === boundInterfaceIp.trim()) {
+    return '현재 PC의 바인딩 인터페이스 IP는 차단할 수 없습니다.';
+  }
+  return null;
+}
+
+function deriveSubnetFromIp(ip: string): string {
+  const octets = parseIpv4Octets(ip);
+  if (!octets) return '0.0.0.0/16';
+  return `${octets[0]}.${octets[1]}.0.0/16`;
+}
 
 function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -173,6 +310,7 @@ class BrowserMockTrafficEngine {
   private starTotals = new Map<string, { totalBytes: number; packetCount: number; emaBytes: number }>();
   private announcedHosts = new Set<string>();
   private killedPids = new Set<number>();
+  private blockedIps = new Map<string, ProtocolKind>();
   private radarCursor = 0;
 
   public killPid(pid: number): void {
@@ -185,6 +323,18 @@ class BrowserMockTrafficEngine {
 
   public getKilledCount(): number {
     return this.killedPids.size;
+  }
+
+  public blockIp(ip: string, protocol: ProtocolKind = 'TCP'): void {
+    this.blockedIps.set(ip, protocol);
+  }
+
+  public unblockIp(ip: string): void {
+    this.blockedIps.delete(ip);
+  }
+
+  public clearBlockedIps(): void {
+    this.blockedIps.clear();
   }
 
   private nextRand(): number {
@@ -339,6 +489,29 @@ class BrowserMockTrafficEngine {
       }
     }
 
+    // Emit occasional absorbed outbound packets toward blocked IPs so black holes visibly pull them in
+    if (activeProcs.length > 0 && this.blockedIps.size > 0) {
+      for (const [blockedIp, proto] of this.blockedIps) {
+        if (photonMap.size >= 250) break;
+        if (this.nextRand() < 0.24) {
+          const proc = activeProcs[this.randInt(0, activeProcs.length - 1)];
+          const key = `absorbed|${proc.pid}|${blockedIp}|${proto}`;
+          if (!photonMap.has(key)) {
+            photonMap.set(key, {
+              pid: proc.pid,
+              processName: proc.name,
+              remoteIp: blockedIp,
+              protocol: proto,
+              direction: 'outbound',
+              bytes: this.randInt(64, 512),
+              weight: 1,
+              absorbed: true,
+            });
+          }
+        }
+      }
+    }
+
     const alpha = 0.18;
     const processes: ProcessNodeDto[] = activeProcs.map((seed) => {
       const stat = tickProcStats.get(seed.pid) ?? { inB: 0, outB: 0 };
@@ -428,27 +601,37 @@ class BrowserMockTrafficEngine {
   }
 
   private selectActiveStars(preset: SimulationPreset): MockStarSeed[] {
+    let base: MockStarSeed[];
     switch (preset) {
       case 'idle-orbit':
-        return BASE_REMOTE_STARS.filter(
+        base = BASE_REMOTE_STARS.filter(
           (s) => s.ip === '1.1.1.1' || s.ip === '104.16.85.20' || s.ip === '52.96.165.130',
         );
+        break;
       case 'warp-download':
-        return BASE_REMOTE_STARS.filter(
+        base = BASE_REMOTE_STARS.filter(
           (s) => s.ip === '23.56.112.88' || s.ip === '23.56.114.19' || s.ip === '151.101.1.69',
         );
+        break;
       case 'radar-sweep':
-        return [
+        base = [
           ...BASE_REMOTE_STARS.slice(0, 6),
           BASE_REMOTE_STARS[BASE_REMOTE_STARS.length - 2],
           BASE_REMOTE_STARS[BASE_REMOTE_STARS.length - 1],
         ];
+        break;
       case 'supernova-stress':
-        return STRESS_STAR_POOL;
+        base = STRESS_STAR_POOL;
+        break;
       case 'daily-browsing':
       default:
-        return BASE_REMOTE_STARS.slice(0, 18);
+        base = BASE_REMOTE_STARS.slice(0, 18);
+        break;
     }
+    if (this.blockedIps.size === 0) {
+      return base;
+    }
+    return base.filter((s) => !this.blockedIps.has(s.ip));
   }
 }
 
@@ -463,6 +646,8 @@ function isCaptureStatusDto(value: unknown): value is CaptureStatusDto {
 
 export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<PrismStoreState>(
   (set, get) => {
+    const initialFavorites = loadFavoritesFromStorage();
+
     const handleTickBatch = (batch: PacketTickBatch) => {
       if (get().paused) {
         return;
@@ -478,11 +663,48 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           sceneBuffer.destroyedPids.size > 0
             ? batch.processes.filter((p) => !isProcessDestroyed(p.pid, nowMs))
             : batch.processes;
-        set({
-          summary: batch.summary,
-          processes: visibleProcesses,
-          remoteStars: batch.remoteStars,
-        });
+
+        const currentBlocked = get().blockedIps;
+        const blockedKeys = Object.keys(currentBlocked);
+        const visibleRemoteStars =
+          blockedKeys.length > 0
+            ? batch.remoteStars.filter((s) => !(s.ip in currentBlocked))
+            : batch.remoteStars;
+
+        let nextBlockedIps: Record<string, BlockedIpDto> | null = null;
+        if (blockedKeys.length > 0) {
+          for (const ip of blockedKeys) {
+            const dto = currentBlocked[ip];
+            const bh = sceneBuffer.blackHoles.get(ip);
+            if (!bh) continue;
+            const resolvedHost = bh.hostname ?? sceneBuffer.hostnames.get(ip) ?? dto.hostname;
+            if (bh.absorbedPackets !== dto.absorbedPackets || resolvedHost !== dto.hostname) {
+              if (!nextBlockedIps) {
+                nextBlockedIps = { ...currentBlocked };
+              }
+              nextBlockedIps[ip] = {
+                ...dto,
+                hostname: resolvedHost,
+                absorbedPackets: bh.absorbedPackets,
+              };
+            }
+          }
+        }
+
+        if (nextBlockedIps) {
+          set({
+            summary: batch.summary,
+            processes: visibleProcesses,
+            remoteStars: visibleRemoteStars,
+            blockedIps: nextBlockedIps,
+          });
+        } else {
+          set({
+            summary: batch.summary,
+            processes: visibleProcesses,
+            remoteStars: visibleRemoteStars,
+          });
+        }
       }
     };
 
@@ -504,6 +726,11 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       killingPids: {},
       lastKillResult: null,
       killedMockCount: 0,
+      blockedIps: {},
+      blockingIps: {},
+      lastBlockResult: null,
+      favoriteProcesses: initialFavorites.processes,
+      favoriteRemotes: initialFavorites.remotes,
 
       startStream: async () => {
         if (streamStarted) {
@@ -519,6 +746,27 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
             }
           } catch {
             // Keep default status if backend is still initializing.
+          }
+
+          try {
+            const initialBlocked = await invoke<BlockedIpDto[]>('get_blocked_ips');
+            if (Array.isArray(initialBlocked) && initialBlocked.length > 0) {
+              const blockedMap: Record<string, BlockedIpDto> = {};
+              for (const entry of initialBlocked) {
+                blockedMap[entry.ip] = entry;
+                const bh = spawnBlackHole(entry.ip, {
+                  hostname: entry.hostname,
+                  subnetGroup: entry.subnetGroup,
+                  primaryProtocol: entry.primaryProtocol,
+                  blockedAtMs: entry.blockedAtMs,
+                  simulated: entry.simulated,
+                });
+                bh.absorbedPackets = entry.absorbedPackets;
+              }
+              set({ blockedIps: blockedMap });
+            }
+          } catch {
+            // Backend may not have blocked entries yet.
           }
 
           try {
@@ -559,8 +807,10 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
 
       setMode: async (mode: CaptureMode) => {
         clearDestroyedProcesses();
+        clearAllBlackHoles(true);
         activeMockEngine?.clearKilledPids();
-        set({ killedMockCount: 0 });
+        activeMockEngine?.clearBlockedIps();
+        set({ killedMockCount: 0, blockedIps: {}, blockingIps: {} });
 
         if (isTauriRuntime()) {
           try {
@@ -605,9 +855,13 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
 
       setPreset: async (preset: SimulationPreset) => {
         clearDestroyedProcesses();
+        clearAllBlackHoles(true);
         activeMockEngine?.clearKilledPids();
+        activeMockEngine?.clearBlockedIps();
         set((state) => ({
           killedMockCount: 0,
+          blockedIps: {},
+          blockingIps: {},
           status: {
             ...state.status,
             preset,
@@ -804,6 +1058,322 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           }
         }
         set({ killedMockCount: 0 });
+      },
+
+      blockRemoteIp: async (
+        ip: string,
+        meta?: {
+          hostname?: string | null;
+          subnetGroup?: string;
+          primaryProtocol?: ProtocolKind;
+        },
+      ) => {
+        const trimmedIp = ip.trim();
+        if (!trimmedIp) return;
+        const current = get();
+        if (current.blockedIps[trimmedIp] || current.blockingIps[trimmedIp]) {
+          return;
+        }
+
+        const existingStar =
+          current.remoteStars.find((s) => s.ip === trimmedIp) ??
+          sceneBuffer.remoteStars.get(trimmedIp);
+        const hostname =
+          meta?.hostname ??
+          existingStar?.hostname ??
+          sceneBuffer.hostnames.get(trimmedIp) ??
+          null;
+        const subnetGroup =
+          meta?.subnetGroup ??
+          existingStar?.subnetGroup ??
+          deriveSubnetFromIp(trimmedIp);
+        const primaryProtocol: ProtocolKind =
+          meta?.primaryProtocol ??
+          existingStar?.primaryProtocol ??
+          'TCP';
+
+        set((state) => ({
+          blockingIps: { ...state.blockingIps, [trimmedIp]: 'collapsing' },
+          lastBlockResult: null,
+        }));
+
+        let result: BlockIpResultDto;
+        if (isTauriRuntime()) {
+          try {
+            result = await invoke<BlockIpResultDto>('block_remote_ip', {
+              ip: trimmedIp,
+              hostname,
+              primaryProtocol,
+            });
+          } catch (err) {
+            result = {
+              ip: trimmedIp,
+              hostname,
+              success: false,
+              simulated: get().status.mode === 'simulation',
+              blocked: false,
+              message:
+                err instanceof Error
+                  ? err.message
+                  : 'IP 차단 요청 IPC 호출에 실패했습니다.',
+            };
+          }
+        } else {
+          const protectedReason = getProtectedIpReason(
+            trimmedIp,
+            get().status.boundInterfaceIp,
+          );
+          if (protectedReason) {
+            result = {
+              ip: trimmedIp,
+              hostname,
+              success: false,
+              simulated: true,
+              blocked: false,
+              message: protectedReason,
+            };
+          } else {
+            activeMockEngine?.blockIp(trimmedIp, primaryProtocol);
+            result = {
+              ip: trimmedIp,
+              hostname,
+              success: true,
+              simulated: true,
+              blocked: true,
+              message:
+                '시뮬레이션 블랙홀이 생성되었습니다. 해당 원격 IP로의 가상 패킷이 사건의 지평선으로 흡수됩니다.',
+            };
+          }
+        }
+
+        if (result.success && result.blocked) {
+          const blockedAtMs = Date.now();
+          const bh = spawnBlackHole(trimmedIp, {
+            hostname: result.hostname ?? hostname,
+            subnetGroup,
+            primaryProtocol,
+            blockedAtMs,
+            simulated: result.simulated,
+          });
+          const blockedDto: BlockedIpDto = {
+            ip: trimmedIp,
+            hostname: bh.hostname,
+            subnetGroup: bh.subnetGroup,
+            primaryProtocol: bh.primaryProtocol,
+            blockedAtMs,
+            simulated: result.simulated,
+            absorbedPackets: bh.absorbedPackets,
+          };
+
+          set((state) => {
+            const nextBlocking = { ...state.blockingIps };
+            delete nextBlocking[trimmedIp];
+            const filteredStars = state.remoteStars.filter((s) => s.ip !== trimmedIp);
+            return {
+              blockingIps: nextBlocking,
+              blockedIps: {
+                ...state.blockedIps,
+                [trimmedIp]: blockedDto,
+              },
+              remoteStars: filteredStars,
+              summary: {
+                ...state.summary,
+                activeRemoteStars: filteredStars.length,
+              },
+              selectedNode: { kind: 'remote', id: trimmedIp },
+              lastBlockResult: result,
+            };
+          });
+        } else {
+          set((state) => {
+            const nextBlocking = { ...state.blockingIps };
+            delete nextBlocking[trimmedIp];
+            return {
+              blockingIps: nextBlocking,
+              lastBlockResult: result,
+            };
+          });
+        }
+      },
+
+      unblockRemoteIp: async (ip: string) => {
+        const trimmedIp = ip.trim();
+        if (!trimmedIp) return;
+        const current = get();
+        if (current.blockingIps[trimmedIp]) {
+          return;
+        }
+        const existingDto = current.blockedIps[trimmedIp];
+        const fallbackHostname =
+          existingDto?.hostname ?? sceneBuffer.hostnames.get(trimmedIp) ?? null;
+
+        set((state) => ({
+          blockingIps: { ...state.blockingIps, [trimmedIp]: 'dissolving' },
+          lastBlockResult: null,
+        }));
+
+        let result: BlockIpResultDto;
+        if (isTauriRuntime()) {
+          try {
+            result = await invoke<BlockIpResultDto>('unblock_remote_ip', {
+              ip: trimmedIp,
+            });
+          } catch (err) {
+            result = {
+              ip: trimmedIp,
+              hostname: fallbackHostname,
+              success: false,
+              simulated: get().status.mode === 'simulation',
+              blocked: Boolean(existingDto),
+              message:
+                err instanceof Error
+                  ? err.message
+                  : 'IP 차단 해제 요청 IPC 호출에 실패했습니다.',
+            };
+          }
+        } else {
+          activeMockEngine?.unblockIp(trimmedIp);
+          result = {
+            ip: trimmedIp,
+            hostname: fallbackHostname,
+            success: true,
+            simulated: true,
+            blocked: false,
+            message: '블랙홀이 소멸되고 원격 IP 차단이 해제되었습니다.',
+          };
+        }
+
+        if (result.success) {
+          dissolveBlackHole(trimmedIp);
+          set((state) => {
+            const nextBlocking = { ...state.blockingIps };
+            delete nextBlocking[trimmedIp];
+            const nextBlocked = { ...state.blockedIps };
+            delete nextBlocked[trimmedIp];
+            return {
+              blockingIps: nextBlocking,
+              blockedIps: nextBlocked,
+              lastBlockResult: result,
+            };
+          });
+        } else {
+          set((state) => {
+            const nextBlocking = { ...state.blockingIps };
+            delete nextBlocking[trimmedIp];
+            return {
+              blockingIps: nextBlocking,
+              lastBlockResult: result,
+            };
+          });
+        }
+      },
+
+      clearAllBlockedIps: async () => {
+        const current = get();
+        const count = Object.keys(current.blockedIps).length;
+        if (count === 0) {
+          clearAllBlackHoles(false);
+          return;
+        }
+
+        const isSim = current.status.mode === 'simulation' || !isTauriRuntime();
+        let failedMessage: string | null = null;
+        let succeededIps: string[] | null = null;
+
+        if (isTauriRuntime()) {
+          try {
+            const results = await invoke<BlockIpResultDto[]>('clear_all_blocked_ips');
+            if (Array.isArray(results)) {
+              const firstFailure = results.find((r) => !r.success);
+              if (firstFailure) {
+                failedMessage = firstFailure.message;
+                succeededIps = results.filter((r) => r.success).map((r) => r.ip);
+              }
+            }
+          } catch (err) {
+            failedMessage =
+              err instanceof Error
+                ? err.message
+                : '전체 블랙홀 차단 해제 요청에 실패했습니다.';
+          }
+        } else {
+          activeMockEngine?.clearBlockedIps();
+        }
+
+        if (failedMessage) {
+          if (succeededIps && succeededIps.length > 0) {
+            for (const ip of succeededIps) {
+              dissolveBlackHole(ip);
+            }
+          }
+          set((state) => {
+            const nextBlocked = { ...state.blockedIps };
+            if (succeededIps) {
+              for (const ip of succeededIps) {
+                delete nextBlocked[ip];
+              }
+            }
+            return {
+              blockedIps: nextBlocked,
+              lastBlockResult: {
+                ip: 'ALL',
+                hostname: null,
+                success: false,
+                simulated: isSim,
+                blocked: Object.keys(nextBlocked).length > 0,
+                message: failedMessage,
+              },
+            };
+          });
+          return;
+        }
+
+        clearAllBlackHoles(false);
+        set({
+          blockedIps: {},
+          blockingIps: {},
+          lastBlockResult: {
+            ip: 'ALL',
+            hostname: null,
+            success: true,
+            simulated: isSim,
+            blocked: false,
+            message: `${count}개의 블랙홀 차단이 모두 해제되었습니다.`,
+          },
+        });
+      },
+
+      clearBlockResult: () => {
+        set({ lastBlockResult: null });
+      },
+
+      toggleFavoriteProcess: (processName: string) => {
+        const trimmed = processName.trim();
+        if (!trimmed) return;
+        const lower = trimmed.toLowerCase();
+        set((state) => {
+          const exists = state.favoriteProcesses.some(
+            (name) => name.toLowerCase() === lower,
+          );
+          const next = exists
+            ? state.favoriteProcesses.filter((name) => name.toLowerCase() !== lower)
+            : [...state.favoriteProcesses, trimmed];
+          saveFavoritesToStorage(next, state.favoriteRemotes);
+          return { favoriteProcesses: next };
+        });
+      },
+
+      toggleFavoriteRemote: (ip: string) => {
+        const trimmed = ip.trim();
+        if (!trimmed) return;
+        set((state) => {
+          const exists = state.favoriteRemotes.includes(trimmed);
+          const next = exists
+            ? state.favoriteRemotes.filter((item) => item !== trimmed)
+            : [...state.favoriteRemotes, trimmed];
+          saveFavoritesToStorage(state.favoriteProcesses, next);
+          return { favoriteRemotes: next };
+        });
       },
     };
   },

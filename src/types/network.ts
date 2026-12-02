@@ -45,6 +45,7 @@ export interface PhotonSpawnDto {
   direction: PacketDirection;
   bytes: number;
   weight: number;
+  absorbed?: boolean;
 }
 
 export interface ResolvedHostPatchDto {
@@ -84,5 +85,24 @@ export interface KillProcessResultDto {
   processName: string | null;
   success: boolean;
   simulated: boolean;
+  message: string;
+}
+
+export interface BlockedIpDto {
+  ip: string;
+  hostname: string | null;
+  subnetGroup: string;
+  primaryProtocol: ProtocolKind;
+  blockedAtMs: number;
+  simulated: boolean;
+  absorbedPackets: number;
+}
+
+export interface BlockIpResultDto {
+  ip: string;
+  hostname: string | null;
+  success: boolean;
+  simulated: boolean;
+  blocked: boolean;
   message: string;
 }

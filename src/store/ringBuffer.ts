@@ -2,6 +2,7 @@ import type {
   PacketTickBatch,
   PhotonSpawnDto,
   ProcessNodeDto,
+  ProtocolKind,
   RemoteStarDto,
   TickSummaryDto,
 } from '../types/network';
@@ -26,9 +27,27 @@ export interface RemoteStarRuntime extends RemoteStarDto {
   lastSeenMs: number;
 }
 
+export interface BlackHoleRuntime {
+  ip: string;
+  hostname: string | null;
+  subnetGroup: string;
+  primaryProtocol: ProtocolKind;
+  x: number;
+  y: number;
+  z: number;
+  createdAtSec: number | null;
+  dissolvingAtSec: number | null;
+  blockedAtMs: number;
+  absorbedPackets: number;
+  lastAbsorbSec: number;
+  simulated: boolean;
+  seed: number;
+}
+
 export const MAX_PHOTON_QUEUE = 4096;
 export const COLLISION_IMPACT_DURATION_SEC = 1.15;
 export const COLLISION_TOTAL_DURATION_SEC = 2.80;
+export const BLACK_HOLE_DISSOLVE_DURATION_SEC = 1.15;
 
 const STALE_NODE_TTL_MS = 25_000;
 const DESTROYED_PID_TTL_MS = 30_000;
@@ -56,6 +75,7 @@ export interface PrismSceneBuffer {
   pendingPhotons: PhotonSpawnDto[];
   satellites: Map<number, SatelliteRuntime>;
   remoteStars: Map<string, RemoteStarRuntime>;
+  blackHoles: Map<string, BlackHoleRuntime>;
   hostnames: Map<string, string>;
   latestSummary: TickSummaryDto;
   activeCollisions: Map<number, PlanetCollisionEvent>;
@@ -68,6 +88,7 @@ export const sceneBuffer: PrismSceneBuffer = {
   pendingPhotons: [],
   satellites: new Map(),
   remoteStars: new Map(),
+  blackHoles: new Map(),
   hostnames: new Map(),
   latestSummary: {
     timestampMs: 0,
@@ -138,6 +159,115 @@ export function isProcessDestroyed(pid: number, nowMs = Date.now()): boolean {
     return false;
   }
   return true;
+}
+
+function deriveSubnetGroup(ip: string): string {
+  const parts = ip.split('.');
+  if (parts.length === 4) {
+    return `${parts[0]}.${parts[1]}.0.0/16`;
+  }
+  return '0.0.0.0/16';
+}
+
+export function spawnBlackHole(
+  ip: string,
+  meta?: {
+    hostname?: string | null;
+    subnetGroup?: string;
+    primaryProtocol?: ProtocolKind;
+    blockedAtMs?: number;
+    simulated?: boolean;
+  },
+): BlackHoleRuntime {
+  const existingStar = sceneBuffer.remoteStars.get(ip);
+  const existingBh = sceneBuffer.blackHoles.get(ip);
+  const subnetGroup =
+    meta?.subnetGroup ??
+    existingStar?.subnetGroup ??
+    existingBh?.subnetGroup ??
+    deriveSubnetGroup(ip);
+  const hostname =
+    meta?.hostname ??
+    existingStar?.hostname ??
+    sceneBuffer.hostnames.get(ip) ??
+    existingBh?.hostname ??
+    null;
+  const primaryProtocol: ProtocolKind =
+    meta?.primaryProtocol ??
+    existingStar?.primaryProtocol ??
+    existingBh?.primaryProtocol ??
+    'TCP';
+  const blockedAtMs = meta?.blockedAtMs ?? Date.now();
+  const simulated = meta?.simulated ?? existingBh?.simulated ?? false;
+
+  let x: number;
+  let y: number;
+  let z: number;
+  if (existingStar) {
+    x = existingStar.x;
+    y = existingStar.y;
+    z = existingStar.z;
+  } else if (existingBh) {
+    x = existingBh.x;
+    y = existingBh.y;
+    z = existingBh.z;
+  } else {
+    [x, y, z] = computeStarPosition(ip, subnetGroup);
+  }
+
+  const bh: BlackHoleRuntime = {
+    ip,
+    hostname,
+    subnetGroup,
+    primaryProtocol,
+    x,
+    y,
+    z,
+    createdAtSec: null,
+    dissolvingAtSec: null,
+    blockedAtMs,
+    absorbedPackets: 0,
+    lastAbsorbSec: -999,
+    simulated,
+    seed: existingBh?.seed ?? hashFnv1a(`${ip}:${blockedAtMs}`, 0x9e3779b9),
+  };
+
+  sceneBuffer.blackHoles.set(ip, bh);
+  sceneBuffer.remoteStars.delete(ip);
+  sceneBuffer.cameraShakeIntensity = Math.max(sceneBuffer.cameraShakeIntensity, 0.55);
+
+  return bh;
+}
+
+export function dissolveBlackHole(ip: string): void {
+  const bh = sceneBuffer.blackHoles.get(ip);
+  if (bh && bh.dissolvingAtSec === null) {
+    bh.dissolvingAtSec = -1;
+  }
+}
+
+export function recordBlackHoleAbsorption(
+  ip: string,
+  elapsedSec: number,
+  count = 1,
+): void {
+  const bh = sceneBuffer.blackHoles.get(ip);
+  if (bh && bh.dissolvingAtSec === null) {
+    bh.absorbedPackets += Math.max(1, count);
+    bh.lastAbsorbSec = elapsedSec;
+  }
+}
+
+export function clearAllBlackHoles(instant = false): void {
+  if (instant) {
+    sceneBuffer.blackHoles.clear();
+    return;
+  }
+  for (const bh of sceneBuffer.blackHoles.values()) {
+    if (bh.dissolvingAtSec === null) {
+      bh.dissolvingAtSec = -1;
+    }
+  }
 }
 
 let nextSatelliteSlot = 0;
@@ -225,6 +355,10 @@ export function ingestTickBatch(batch: PacketTickBatch): void {
     if (existingStar) {
       existingStar.hostname = patch.hostname;
     }
+    const existingBh = sceneBuffer.blackHoles.get(patch.ip);
+    if (existingBh) {
+      existingBh.hostname = patch.hostname;
+    }
   }
 
   for (let i = 0; i < batch.processes.length; i += 1) {
@@ -250,6 +384,14 @@ export function ingestTickBatch(batch: PacketTickBatch): void {
     const resolvedHostname = star.hostname ?? sceneBuffer.hostnames.get(star.ip) ?? null;
     if (resolvedHostname) {
       sceneBuffer.hostnames.set(star.ip, resolvedHostname);
+    }
+
+    const activeBh = sceneBuffer.blackHoles.get(star.ip);
+    if (activeBh && activeBh.dissolvingAtSec === null) {
+      if (resolvedHostname) {
+        activeBh.hostname = resolvedHostname;
+      }
+      continue;
     }
 
     const existing = sceneBuffer.remoteStars.get(star.ip);
