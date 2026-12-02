@@ -80,11 +80,20 @@ export function CameraRig(): JSX.Element {
         _targetPos.copy(ORIGIN);
       }
     } else if (currentSelected.kind === 'remote') {
+      const bh = sceneBuffer.blackHoles.get(currentSelected.id);
       const star = sceneBuffer.remoteStars.get(currentSelected.id);
-      if (star) {
+      if (bh && bh.dissolvingAtSec === null) {
+        _targetPos.set(bh.x, bh.y, bh.z);
+        hasValidTarget = true;
+        desiredDistance = 18;
+      } else if (star) {
         _targetPos.set(star.x, star.y, star.z);
         hasValidTarget = true;
         desiredDistance = 24;
+      } else if (bh) {
+        _targetPos.set(bh.x, bh.y, bh.z);
+        hasValidTarget = true;
+        desiredDistance = 18;
       } else {
         _targetPos.copy(ORIGIN);
       }

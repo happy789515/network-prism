@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
-import { sceneBuffer } from '../store/ringBuffer';
+import { recordBlackHoleAbsorption, sceneBuffer } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
 import {
   computeSatellitePosition,
@@ -198,6 +198,7 @@ const _ctrl = new THREE.Vector3();
 const _upAxis = new THREE.Vector3(0, 1, 0);
 const _fallbackAxis = new THREE.Vector3(1, 0, 0);
 const _color = new THREE.Color();
+const _bhAbsorbColor = new THREE.Color(2.8, 1.05, 0.25);
 
 /**
  * Builds a single combined indexed base geometry containing:
@@ -416,7 +417,11 @@ export function PacketPhotonPool(): JSX.Element {
     for (let i = 0; i < pendingCount; i++) {
       const photon = pending[i];
 
-      if (!protocolFilter[photon.protocol]) continue;
+      const bh = sceneBuffer.blackHoles.get(photon.remoteIp);
+      const hasActiveBlackHole = bh !== undefined && bh.dissolvingAtSec === null;
+      const isAbsorbed = Boolean(photon.absorbed) || hasActiveBlackHole;
+
+      if (!isAbsorbed && !protocolFilter[photon.protocol]) continue;
       if (
         searchQuery.length > 0 &&
         !photon.processName.toLowerCase().includes(searchQuery) &&
@@ -426,8 +431,21 @@ export function PacketPhotonPool(): JSX.Element {
       }
 
       const sat = sceneBuffer.satellites.get(photon.pid);
-      const star = sceneBuffer.remoteStars.get(photon.remoteIp);
-      if (!sat || !star) continue;
+      if (!sat) continue;
+
+      if (isAbsorbed) {
+        if (bh) {
+          _starPos.set(bh.x, bh.y, bh.z);
+        } else {
+          const fallbackStar = sceneBuffer.remoteStars.get(photon.remoteIp);
+          if (!fallbackStar) continue;
+          _starPos.set(fallbackStar.x, fallbackStar.y, fallbackStar.z);
+        }
+      } else {
+        const star = sceneBuffer.remoteStars.get(photon.remoteIp);
+        if (!star) continue;
+        _starPos.set(star.x, star.y, star.z);
+      }
 
       recordLinkActivity(photon.pid, photon.remoteIp, nowMs);
 
@@ -436,9 +454,8 @@ export function PacketPhotonPool(): JSX.Element {
       spawnBudget -= 1.0;
 
       computeSatellitePosition(sat, elapsedSec, _satPos);
-      _starPos.set(star.x, star.y, star.z);
 
-      const isOutbound = photon.direction === 'outbound';
+      const isOutbound = isAbsorbed ? true : photon.direction === 'outbound';
       if (isOutbound) {
         _p0.copy(_satPos);
         _p2.copy(_starPos);
@@ -448,7 +465,6 @@ export function PacketPhotonPool(): JSX.Element {
       }
 
       // Compute curved 3D Quadratic Bezier control point so inbound & outbound braid cleanly
-      _mid.addVectors(_p0, _p2).multiplyScalar(0.5);
       _dir.subVectors(_p2, _p0);
       const dist = _dir.length();
       if (dist < 0.01) continue;
@@ -466,13 +482,27 @@ export function PacketPhotonPool(): JSX.Element {
       const hash1 = (((slot * 2654435761) >>> 0) & 0xffff) / 65535;
       const hash2 = ((((slot + i * 17) * 2246822519) >>> 0) & 0xffff) / 65535;
       const jitter = hash1 - 0.5;
-      const arcLift = dist * (0.16 + Math.abs(jitter) * 0.14);
-      const sideSign = isOutbound ? 1 : -1;
 
-      _ctrl
-        .copy(_mid)
-        .addScaledVector(_perp, sideSign * arcLift * 0.65)
-        .addScaledVector(_upAxis, (isOutbound ? 0.55 : -0.35) * arcLift + jitter * 3.2);
+      if (isAbsorbed) {
+        // Gravitational capture curve: control point pulled closer to event horizon with strong tangential bend
+        _mid.lerpVectors(_p0, _p2, 0.72);
+        const pullBend = dist * (0.28 + Math.abs(jitter) * 0.16);
+        _ctrl
+          .copy(_mid)
+          .addScaledVector(_perp, pullBend)
+          .addScaledVector(_upAxis, jitter * dist * 0.18 + 2.2);
+
+        recordBlackHoleAbsorption(photon.remoteIp, elapsedSec, Math.max(1, photon.weight));
+      } else {
+        _mid.addVectors(_p0, _p2).multiplyScalar(0.5);
+        const arcLift = dist * (0.16 + Math.abs(jitter) * 0.14);
+        const sideSign = isOutbound ? 1 : -1;
+
+        _ctrl
+          .copy(_mid)
+          .addScaledVector(_perp, sideSign * arcLift * 0.65)
+          .addScaledVector(_upAxis, (isOutbound ? 0.55 : -0.35) * arcLift + jitter * 3.2);
+      }
 
       // Highlight flows connected to selectedNode, dim unrelated traffic
       let brightnessMult = densityBrightness;
@@ -485,26 +515,31 @@ export function PacketPhotonPool(): JSX.Element {
           brightnessMult = Math.max(densityBrightness * 1.35, 1.15);
           scaleMult = Math.max(densityScale * 1.25, 1.1);
         } else {
-          brightnessMult = 0.16;
-          scaleMult = 0.7;
+          brightnessMult = isAbsorbed ? 0.42 : 0.16;
+          scaleMult = isAbsorbed ? 0.85 : 0.7;
         }
       }
 
-      _color.copy(PROTOCOL_HDR_COLORS[photon.protocol]).multiplyScalar(brightnessMult);
+      if (isAbsorbed) {
+        _color.copy(_bhAbsorbColor).multiplyScalar(Math.max(brightnessMult * 1.08, 0.5));
+      } else {
+        _color.copy(PROTOCOL_HDR_COLORS[photon.protocol]).multiplyScalar(brightnessMult);
+      }
 
       const sizeWeight =
         0.58 +
         Math.min(Math.log10(1 + photon.bytes) * 0.08, 0.35) +
         Math.min(Math.log2(Math.max(1, photon.weight)) * 0.1, 0.4);
-      const finalScale = Math.min(sizeWeight * scaleMult, 1.42);
+      const finalScale = Math.min(sizeWeight * scaleMult * (isAbsorbed ? 1.08 : 1.0), 1.48);
 
-      // Shooting-star flight durations: 0.65..0.85s for DNS, 0.95..1.45s standard
-      const duration =
-        photon.protocol === 'DNS'
+      // Shooting-star flight durations: brisk gravitational plunge for absorbed photons
+      const duration = isAbsorbed
+        ? 0.72 + hash1 * 0.32
+        : photon.protocol === 'DNS'
           ? 0.65 + hash1 * 0.2
           : 0.95 + hash1 * 0.5;
 
-      const trailSpan = 0.2 + hash2 * 0.14;
+      const trailSpan = isAbsorbed ? 0.26 + hash2 * 0.14 : 0.2 + hash2 * 0.14;
       const seed = hash1;
 
       const idx3 = slot * 3;
