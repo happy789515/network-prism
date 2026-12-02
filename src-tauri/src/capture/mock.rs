@@ -1,7 +1,9 @@
 use crate::capture::{CancelSignal, CaptureStartError, CaptureStartInfo, PacketSource};
 use crate::models::{now_epoch_ms, PacketDirection, ProtocolKind, RawPacketMeta, SimulationPreset};
+use parking_lot::RwLock;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -21,6 +23,21 @@ const PROC_DISCORD: MockProcess = MockProcess { pid: 8924, name: "discord.exe" }
 const PROC_CODE: MockProcess = MockProcess { pid: 22104, name: "code.exe" };
 const PROC_STEAM: MockProcess = MockProcess { pid: 19440, name: "steam.exe" };
 const PROC_SVCHOST: MockProcess = MockProcess { pid: 1184, name: "svchost.exe" };
+
+const MOCK_PROCESSES: &[MockProcess] = &[
+    PROC_CHROME,
+    PROC_DISCORD,
+    PROC_CODE,
+    PROC_STEAM,
+    PROC_SVCHOST,
+];
+
+pub fn lookup_mock_process_name(pid: u32) -> Option<String> {
+    MOCK_PROCESSES
+        .iter()
+        .find(|p| p.pid == pid)
+        .map(|p| p.name.to_string())
+}
 
 #[derive(Clone, Copy)]
 struct MockRemoteEndpoint {
@@ -77,13 +94,27 @@ pub fn lookup_mock_hostname(ip: Ipv4Addr) -> Option<String> {
 
 pub struct MockTrafficSource {
     preset: Arc<AtomicU8>,
+    killed_pids: Arc<RwLock<HashSet<u32>>>,
 }
 
 impl MockTrafficSource {
     pub fn new(initial_preset: SimulationPreset) -> Self {
         Self {
             preset: Arc::new(AtomicU8::new(initial_preset.to_u8())),
+            killed_pids: Arc::new(RwLock::new(HashSet::new())),
         }
+    }
+
+    pub fn kill_pid(&self, pid: u32) {
+        self.killed_pids.write().insert(pid);
+    }
+
+    pub fn clear_killed_pids(&self) {
+        self.killed_pids.write().clear();
+    }
+
+    pub fn is_killed(&self, pid: u32) -> bool {
+        self.killed_pids.read().contains(&pid)
     }
 
     pub fn preset_handle(&self) -> Arc<AtomicU8> {
@@ -316,6 +347,7 @@ impl PacketSource for MockTrafficSource {
         cancel: CancelSignal,
     ) -> Result<CaptureStartInfo, CaptureStartError> {
         let preset_atomic = Arc::clone(&self.preset);
+        let killed_pids = Arc::clone(&self.killed_pids);
         let mut cancel_rx = cancel.subscribe();
 
         tokio::spawn(async move {
@@ -340,9 +372,17 @@ impl PacketSource for MockTrafficSource {
                         Self::generate_tick_packets(preset, tick_index, &mut rng, ts, &mut batch);
                         tick_index = tick_index.wrapping_add(1);
 
-                        for pkt in batch.drain(..) {
-                            if tx.try_send(pkt).is_err() {
-                                break;
+                        {
+                            let killed = killed_pids.read();
+                            for pkt in batch.drain(..) {
+                                if let Some(pid) = pkt.pid_hint {
+                                    if killed.contains(&pid) {
+                                        continue;
+                                    }
+                                }
+                                if tx.try_send(pkt).is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -396,5 +436,47 @@ mod tests {
             }
         }
         assert!(unique_ips.len() >= 200, "expected >= 200 unique stars, got {}", unique_ips.len());
+    }
+
+    #[test]
+    fn mock_kill_pid_and_clear_killed_pids() {
+        let src = MockTrafficSource::new(SimulationPreset::DailyBrowsing);
+        assert_eq!(lookup_mock_process_name(14280).as_deref(), Some("chrome.exe"));
+        assert_eq!(lookup_mock_process_name(999999), None);
+
+        assert!(!src.is_killed(14280));
+        src.kill_pid(14280);
+        src.kill_pid(8924);
+        assert!(src.is_killed(14280));
+        assert!(src.is_killed(8924));
+        assert!(!src.is_killed(22104));
+
+        src.clear_killed_pids();
+        assert!(!src.is_killed(14280));
+        assert!(!src.is_killed(8924));
+    }
+
+    #[tokio::test]
+    async fn mock_start_skips_killed_pids() {
+        let src = MockTrafficSource::new(SimulationPreset::DailyBrowsing);
+        src.kill_pid(PROC_CHROME.pid);
+        src.kill_pid(PROC_DISCORD.pid);
+
+        let (tx, mut rx) = mpsc::channel(512);
+        let cancel = CancelSignal::new();
+        src.start(tx, cancel.clone()).unwrap();
+
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+        while tokio::time::Instant::now() < deadline && received.len() < 20 {
+            if let Ok(Some(pkt)) = tokio::time::timeout(Duration::from_millis(40), rx.recv()).await {
+                received.push(pkt);
+            }
+        }
+        cancel.cancel();
+
+        assert!(!received.is_empty());
+        assert!(received.iter().all(|p| p.pid_hint != Some(PROC_CHROME.pid)));
+        assert!(received.iter().all(|p| p.pid_hint != Some(PROC_DISCORD.pid)));
     }
 }

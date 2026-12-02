@@ -1,10 +1,11 @@
 use crate::aggregator::spawn_aggregator_loop;
-use crate::capture::mock::MockTrafficSource;
+use crate::capture::mock::{lookup_mock_process_name, MockTrafficSource};
 use crate::capture::raw_socket::{is_process_elevated, RawSocketSource};
 use crate::capture::{CancelSignal, CaptureStartError, PacketSource};
 use crate::mapper::{HostResolver, ProcessMapper};
 use crate::models::{
-    CaptureHealth, CaptureMode, CaptureStatusDto, PacketTickBatch, RawPacketMeta, SimulationPreset,
+    CaptureHealth, CaptureMode, CaptureStatusDto, KillProcessResultDto, PacketTickBatch,
+    RawPacketMeta, SimulationPreset,
 };
 use parking_lot::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,7 @@ pub struct AppState {
     packet_rx: Mutex<Option<mpsc::Receiver<RawPacketMeta>>>,
     channel_slot: Arc<RwLock<Option<Channel<PacketTickBatch>>>>,
     reset_signal: Arc<Notify>,
+    evict_queue: Arc<Mutex<Vec<u32>>>,
     active_cancel: Mutex<Option<CancelSignal>>,
     mock_source: Arc<MockTrafficSource>,
     raw_source: Arc<RawSocketSource>,
@@ -37,6 +39,7 @@ impl AppState {
             packet_rx: Mutex::new(Some(packet_rx)),
             channel_slot: Arc::new(RwLock::new(None)),
             reset_signal: Arc::new(Notify::new()),
+            evict_queue: Arc::new(Mutex::new(Vec::new())),
             active_cancel: Mutex::new(None),
             mock_source: Arc::new(MockTrafficSource::new(initial_preset)),
             raw_source: Arc::new(RawSocketSource::new()),
@@ -70,6 +73,7 @@ impl AppState {
                 Arc::clone(&self.mapper),
                 resolver,
                 Arc::clone(&self.reset_signal),
+                Arc::clone(&self.evict_queue),
             );
         }
 
@@ -106,6 +110,7 @@ impl AppState {
         message: Option<String>,
     ) -> Result<CaptureStatusDto, String> {
         self.stop_active_source();
+        self.mock_source.clear_killed_pids();
         let cancel = CancelSignal::new();
         let info = self
             .mock_source
@@ -161,10 +166,157 @@ impl AppState {
     }
 
     pub fn switch_preset(&self, preset: SimulationPreset) -> CaptureStatusDto {
+        self.mock_source.clear_killed_pids();
         self.mock_source.set_preset(preset);
         let mut st = self.status.write();
         st.preset = preset;
         st.clone()
+    }
+
+    pub fn kill_process(&self, pid: u32) -> KillProcessResultDto {
+        let mode = self.status.read().mode;
+        if pid == 0 || pid == 4 || pid == std::process::id() {
+            let process_name = match pid {
+                0 => Some("System Idle Process".to_string()),
+                4 => Some("System".to_string()),
+                _ => Some("network-prism".to_string()),
+            };
+            return KillProcessResultDto {
+                pid,
+                process_name,
+                success: false,
+                simulated: mode == CaptureMode::Simulation,
+                message: "시스템 핵심 프로세스 또는 Network Prism 자체는 종료할 수 없습니다."
+                    .to_string(),
+            };
+        }
+
+        match mode {
+            CaptureMode::Simulation => {
+                self.mock_source.kill_pid(pid);
+                self.evict_queue.lock().push(pid);
+                KillProcessResultDto {
+                    pid,
+                    process_name: lookup_mock_process_name(pid),
+                    success: true,
+                    simulated: true,
+                    message: "시뮬레이션 프로세스가 행성 충돌로 소멸되었습니다.".to_string(),
+                }
+            }
+            CaptureMode::Live => {
+                #[cfg(windows)]
+                {
+                    terminate_windows_process(pid, &self.evict_queue)
+                }
+                #[cfg(not(windows))]
+                {
+                    KillProcessResultDto {
+                        pid,
+                        process_name: None,
+                        success: false,
+                        simulated: false,
+                        message: "실제 프로세스 종료는 Windows 환경에서만 지원됩니다."
+                            .to_string(),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn query_windows_process_name(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+    let mut buf = vec![0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    ok.ok()?;
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let basename = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+    if basename.is_empty() {
+        None
+    } else {
+        Some(basename.to_string())
+    }
+}
+
+#[cfg(windows)]
+fn terminate_windows_process(pid: u32, evict_queue: &Mutex<Vec<u32>>) -> KillProcessResultDto {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    let process_name = query_windows_process_name(pid);
+    match unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+        Ok(handle) => {
+            let term_res = unsafe { TerminateProcess(handle, 1) };
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            match term_res {
+                Ok(()) => {
+                    evict_queue.lock().push(pid);
+                    KillProcessResultDto {
+                        pid,
+                        process_name,
+                        success: true,
+                        simulated: false,
+                        message: "실제 프로세스가 종료되었습니다.".to_string(),
+                    }
+                }
+                Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => KillProcessResultDto {
+                    pid,
+                    process_name,
+                    success: false,
+                    simulated: false,
+                    message: "접근이 거부되었습니다. 관리자 권한으로 실행하거나 보호된 시스템 프로세스인지 확인하세요.".to_string(),
+                },
+                Err(err) => KillProcessResultDto {
+                    pid,
+                    process_name,
+                    success: false,
+                    simulated: false,
+                    message: format!("프로세스 종료에 실패했습니다: {}", err.message()),
+                },
+            }
+        }
+        Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => KillProcessResultDto {
+            pid,
+            process_name,
+            success: false,
+            simulated: false,
+            message: "접근이 거부되었습니다. 관리자 권한으로 실행하거나 보호된 시스템 프로세스인지 확인하세요.".to_string(),
+        },
+        Err(err) if err.code() == ERROR_INVALID_PARAMETER.to_hresult() => KillProcessResultDto {
+            pid,
+            process_name,
+            success: false,
+            simulated: false,
+            message: "해당 프로세스를 찾을 수 없거나 이미 종료되었습니다.".to_string(),
+        },
+        Err(err) => KillProcessResultDto {
+            pid,
+            process_name,
+            success: false,
+            simulated: false,
+            message: format!("프로세스를 열 수 없습니다: {}", err.message()),
+        },
     }
 }
 
@@ -207,6 +359,20 @@ pub async fn set_simulation_preset(
 }
 
 #[tauri::command]
+pub async fn kill_process(
+    pid: u32,
+    state: State<'_, AppState>,
+) -> Result<KillProcessResultDto, String> {
+    Ok(state.kill_process(pid))
+}
+
+#[tauri::command]
+pub async fn restore_mock_processes(state: State<'_, AppState>) -> Result<(), String> {
+    state.mock_source.clear_killed_pids();
+    Ok(())
+}
+
+#[tauri::command]
 pub fn request_elevation_restart(app: AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -245,5 +411,38 @@ pub fn request_elevation_restart(app: AppHandle) -> Result<(), String> {
     {
         let _ = app;
         Err("Elevation restart is only supported on Windows".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kill_process_refuses_system_and_self_pids() {
+        let state = AppState::new();
+        for protected_pid in [0, 4, std::process::id()] {
+            let res = state.kill_process(protected_pid);
+            assert!(!res.success, "expected refusal for pid {protected_pid}");
+            assert_eq!(
+                res.message,
+                "시스템 핵심 프로세스 또는 Network Prism 자체는 종료할 수 없습니다."
+            );
+        }
+    }
+
+    #[test]
+    fn kill_process_in_simulation_marks_killed_and_clears_on_preset_switch() {
+        let state = AppState::new();
+        let res = state.kill_process(14280);
+        assert!(res.success);
+        assert!(res.simulated);
+        assert_eq!(res.process_name.as_deref(), Some("chrome.exe"));
+        assert_eq!(res.message, "시뮬레이션 프로세스가 행성 충돌로 소멸되었습니다.");
+        assert!(state.mock_source.is_killed(14280));
+        assert!(state.evict_queue.lock().contains(&14280));
+
+        state.switch_preset(SimulationPreset::WarpDownload);
+        assert!(!state.mock_source.is_killed(14280));
     }
 }

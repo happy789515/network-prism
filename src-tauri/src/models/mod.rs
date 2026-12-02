@@ -166,6 +166,16 @@ pub struct CaptureStatusDto {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KillProcessResultDto {
+    pub pid: u32,
+    pub process_name: Option<String>,
+    pub success: bool,
+    pub simulated: bool,
+    pub message: String,
+}
+
 /// Header-only packet metadata emitted by any PacketSource implementation.
 /// Strictly excludes all L5+ application payload bytes (Rule 3).
 #[derive(Debug, Clone)]
@@ -239,5 +249,33 @@ mod tests {
         assert_eq!(serde_json::to_string(&CaptureHealth::FallbackSimulation).unwrap(), "\"fallback-simulation\"");
         assert_eq!(serde_json::to_string(&CaptureHealth::Stopped).unwrap(), "\"stopped\"");
         assert_eq!(serde_json::to_string(&CaptureHealth::Error).unwrap(), "\"error\"");
+    }
+
+    #[test]
+    fn kill_process_result_dto_serializes_camel_case() {
+        let ok = KillProcessResultDto {
+            pid: 14280,
+            process_name: Some("chrome.exe".to_string()),
+            success: true,
+            simulated: true,
+            message: "terminated".to_string(),
+        };
+        let json: serde_json::Value = serde_json::to_value(&ok).unwrap();
+        assert_eq!(json["pid"], 14280);
+        assert_eq!(json["processName"], "chrome.exe");
+        assert_eq!(json["success"], true);
+        assert_eq!(json["simulated"], true);
+        assert_eq!(json["message"], "terminated");
+        assert!(json.get("process_name").is_none());
+
+        let denied = KillProcessResultDto {
+            pid: 4,
+            process_name: None,
+            success: false,
+            simulated: false,
+            message: "denied".to_string(),
+        };
+        let denied_json: serde_json::Value = serde_json::to_value(&denied).unwrap();
+        assert_eq!(denied_json["processName"], serde_json::Value::Null);
     }
 }

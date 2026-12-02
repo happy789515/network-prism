@@ -60,6 +60,8 @@ pub fn run() {
             commands::set_capture_mode,
             commands::set_simulation_preset,
             commands::request_elevation_restart,
+            commands::kill_process,
+            commands::restore_mock_processes,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Network Prism Tauri application");

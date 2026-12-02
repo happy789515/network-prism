@@ -3,7 +3,7 @@ use crate::models::{
     now_epoch_ms, subnet_group_16, PacketDirection, PacketTickBatch, PhotonSpawnDto,
     ProcessNodeDto, ProtocolKind, RawPacketMeta, RemoteStarDto, TickSummaryDto,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -128,6 +128,23 @@ impl AggregatorCore {
         self.window_proc_in.clear();
         self.window_proc_out.clear();
         self.window_star_bytes.clear();
+    }
+
+    pub fn evict_pid(&mut self, pid: u32) {
+        self.processes.remove(&pid);
+        self.window_proc_in.remove(&pid);
+        self.window_proc_out.remove(&pid);
+
+        for bucket in &mut self.window {
+            if let Some(bytes_in) = bucket.proc_in.remove(&pid) {
+                bucket.bytes_in = bucket.bytes_in.saturating_sub(bytes_in);
+                self.window_bytes_in = self.window_bytes_in.saturating_sub(bytes_in);
+            }
+            if let Some(bytes_out) = bucket.proc_out.remove(&pid) {
+                bucket.bytes_out = bucket.bytes_out.saturating_sub(bytes_out);
+                self.window_bytes_out = self.window_bytes_out.saturating_sub(bytes_out);
+            }
+        }
     }
 
     pub fn build_tick(
@@ -356,6 +373,7 @@ pub fn spawn_aggregator_loop(
     mapper: Arc<ProcessMapper>,
     resolver: Arc<HostResolver>,
     reset_signal: Arc<tokio::sync::Notify>,
+    evict_queue: Arc<Mutex<Vec<u32>>>,
 ) {
     tokio::spawn(async move {
         let mut core = AggregatorCore::new();
@@ -366,6 +384,7 @@ pub fn spawn_aggregator_loop(
             tokio::select! {
                 _ = reset_signal.notified() => {
                     while rx.try_recv().is_ok() {}
+                    evict_queue.lock().clear();
                     core.reset();
                 }
                 _ = interval.tick() => {
@@ -375,6 +394,17 @@ pub fn spawn_aggregator_loop(
                         if drained.len() >= 4096 {
                             break;
                         }
+                    }
+
+                    let evicted: Vec<u32> = {
+                        let mut queue = evict_queue.lock();
+                        std::mem::take(&mut *queue)
+                    };
+                    if !evicted.is_empty() {
+                        for &pid in &evicted {
+                            core.evict_pid(pid);
+                        }
+                        drained.retain(|pkt| pkt.pid_hint.map_or(true, |pid| !evicted.contains(&pid)));
                     }
 
                     let batch = core.build_tick(&drained, &mapper, Some(&resolver), now_epoch_ms());
@@ -437,5 +467,51 @@ mod tests {
         assert_eq!(batch2.summary.packets_per_sec, 500 + 400);
         assert_eq!(batch2.summary.bytes_out_per_sec, 50_000 + 80_000);
         assert_eq!(batch2.summary.active_remote_stars, 450);
+    }
+
+    #[test]
+    fn evict_pid_removes_process_and_adjusts_window_totals() {
+        let mapper = ProcessMapper::new();
+        let mut core = AggregatorCore::new();
+
+        let ip = Ipv4Addr::new(104, 16, 1, 1);
+        let mut pkts = vec![
+            make_test_packet(14280, ip, 300),
+            RawPacketMeta {
+                direction: PacketDirection::Inbound,
+                src_ip: ip,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                src_port: 443,
+                dst_port: 50000,
+                ..make_test_packet(14280, ip, 700)
+            },
+            RawPacketMeta {
+                process_name_hint: Some("discord.exe".to_string()),
+                ..make_test_packet(8924, ip, 500)
+            },
+        ];
+
+        let batch1 = core.build_tick(&pkts, &mapper, None, 1000);
+        assert_eq!(batch1.processes.len(), 2);
+        assert_eq!(batch1.summary.bytes_in_per_sec, 700);
+        assert_eq!(batch1.summary.bytes_out_per_sec, 800);
+
+        core.evict_pid(14280);
+
+        pkts.clear();
+        let batch2 = core.build_tick(&pkts, &mapper, None, 1025);
+        assert_eq!(batch2.processes.len(), 1);
+        assert_eq!(batch2.processes[0].pid, 8924);
+        assert_eq!(batch2.summary.bytes_in_per_sec, 0);
+        assert_eq!(batch2.summary.bytes_out_per_sec, 500);
+
+        // Slide past the full 40-bucket window to ensure no underflow or double-subtraction.
+        for step in 2..=45u64 {
+            let batch_n = core.build_tick(&[], &mapper, None, 1000 + step * 25);
+            if step >= 41 {
+                assert_eq!(batch_n.summary.bytes_in_per_sec, 0);
+                assert_eq!(batch_n.summary.bytes_out_per_sec, 0);
+            }
+        }
     }
 }
