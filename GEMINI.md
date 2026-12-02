@@ -69,6 +69,10 @@ network-prism/
 - 데이터는 항상 `PacketSource -> ProcessMapper -> TickAggregator -> Tauri Channel -> Frontend RingBuffer & HUD Store`의 단방향으로만 흐른다.
 - Rust와 TypeScript 간 모든 IPC DTO 구조체는 `#[serde(rename_all = "camelCase")]`를 적용해 필드명을 1:1로 일치시키며, `src/types/`의 타입 정의와 항상 동기화한다.
 
+### 규칙 5 — 작업 완료 시 Windows 데스크톱 릴리스 빌드 수행
+- 기능 구현·버그 수정 및 테스트(`cargo test`, `tsc --noEmit`, 프론트엔드 검증 등)를 모두 통과한 뒤에는, 반드시 `pnpm tauri build`를 실행하여 `src-tauri/target/release/network-prism.exe`를 항상 최신 상태로 갱신한다.
+- 실행 중인 `network-prism.exe`가 파일 잠금(Access Denied / Linker 오류)을 유발할 수 있으므로, 빌드 전 실행 여부를 점검하거나 잠금 오류 발생 시 사용자에게 종료 후 재빌드를 안내·처리한다.
+
 ---
 
 ## 5. MCP 도구 활용 규칙 (MCP Usage Guidelines)
