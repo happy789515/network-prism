@@ -18,6 +18,10 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": {
+      "resources/agents/prism-agent-linux-x86_64-musl": "agents/prism-agent-linux-x86_64-musl",
+      "resources/agents/prism-agent-linux-aarch64-musl": "agents/prism-agent-linux-aarch64-musl"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
