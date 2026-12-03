@@ -994,6 +994,15 @@ pub async fn disconnect_host(
 }
 
 #[tauri::command]
+pub async fn deploy_remote_agent(
+    host_id: String,
+    ssh_password: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<crate::models::DeployAgentResultDto, String> {
+    state.hub.deploy_remote_agent(&host_id, ssh_password).await
+}
+
+#[tauri::command]
 pub async fn set_multi_galaxy_demo(
     enabled: bool,
     state: State<'_, AppState>,

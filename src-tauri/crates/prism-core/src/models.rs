@@ -142,6 +142,16 @@ pub struct SshTunnelConfigDto {
     pub remote_agent_port: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RemoteAgentStatus {
+    #[default]
+    Unknown,
+    NotInstalled,
+    Outdated,
+    Ready,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostInfoDto {
@@ -159,6 +169,14 @@ pub struct HostInfoDto {
     pub message: Option<String>,
     #[serde(default)]
     pub ssh_password_cached: bool,
+    #[serde(default)]
+    pub is_demo: bool,
+    #[serde(default)]
+    pub agent_status: RemoteAgentStatus,
+    #[serde(default)]
+    pub remote_agent_version: Option<String>,
+    #[serde(default)]
+    pub expected_agent_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +313,16 @@ pub struct BlockIpResultDto {
     pub success: bool,
     pub simulated: bool,
     pub blocked: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployAgentResultDto {
+    pub host_id: String,
+    pub ok: bool,
+    pub arch: Option<String>,
+    pub setcap_applied: bool,
     pub message: String,
 }
 
@@ -519,5 +547,51 @@ mod tests {
         });
         let parsed: SshTunnelConfigDto = serde_json::from_value(legacy_cfg).unwrap();
         assert_eq!(parsed.auth_mode, SshAuthMode::Key);
+    }
+
+    #[test]
+    fn host_info_dto_agent_status_serde_and_defaults() {
+        let dto = HostInfoDto {
+            host_id: "prod-1".to_string(),
+            label: "Prod 1".to_string(),
+            os: HostOs::Linux,
+            transport: HostTransportMode::SshTunnel,
+            endpoint: None,
+            ssh_config: None,
+            host_ips: vec![],
+            health: HostConnectionHealth::Disconnected,
+            simulated: false,
+            allow_control: true,
+            galaxy_origin: [290.0, 0.0, 0.0],
+            message: None,
+            ssh_password_cached: false,
+            is_demo: false,
+            agent_status: RemoteAgentStatus::NotInstalled,
+            remote_agent_version: None,
+            expected_agent_version: Some("0.1.0".to_string()),
+        };
+        let json: serde_json::Value = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["agentStatus"], "not-installed");
+        assert_eq!(json["remoteAgentVersion"], serde_json::Value::Null);
+        assert_eq!(json["expectedAgentVersion"], "0.1.0");
+
+        let legacy = serde_json::json!({
+            "hostId": "legacy-1",
+            "label": "Legacy",
+            "os": "linux",
+            "transport": "ssh-tunnel",
+            "endpoint": null,
+            "sshConfig": null,
+            "hostIps": [],
+            "health": "disconnected",
+            "simulated": false,
+            "allowControl": true,
+            "galaxyOrigin": [0.0, 0.0, 0.0],
+            "message": null
+        });
+        let parsed: HostInfoDto = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.agent_status, RemoteAgentStatus::Unknown);
+        assert_eq!(parsed.remote_agent_version, None);
+        assert_eq!(parsed.expected_agent_version, None);
     }
 }

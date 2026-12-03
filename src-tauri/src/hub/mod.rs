@@ -6,9 +6,10 @@ use crate::control::is_protected_pid;
 use crate::firewall::{new_blocked_ip_map, validate_blockable_ip, BlockedIpEntry, BlockedIpMap};
 use crate::mapper::{HostResolver, ProcessMapper};
 use crate::models::{
-    now_epoch_ms, BlockIpResultDto, BlockedIpDto, HostConnectionHealth, HostInfoDto, HostOs,
-    HostTransportMode, KillProcessResultDto, PacketDirection, PacketTickBatch, ProtocolKind,
-    RawPacketMeta, RegisterHostRequestDto, SshAuthMode, SshTunnelConfigDto, LOCAL_HOST_ID,
+    now_epoch_ms, BlockIpResultDto, BlockedIpDto, DeployAgentResultDto, HostConnectionHealth,
+    HostInfoDto, HostOs, HostTransportMode, KillProcessResultDto, PacketDirection, PacketTickBatch,
+    ProtocolKind, RawPacketMeta, RegisterHostRequestDto, RemoteAgentStatus, SshAuthMode,
+    SshTunnelConfigDto, LOCAL_HOST_ID,
 };
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
@@ -24,6 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::ipc::Channel;
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_tungstenite::connect_async;
@@ -35,6 +37,19 @@ pub const GALAXY_RING_RADIUS: f32 = 290.0;
 pub const DEMO_LINUX_HOST_ID: &str = "sim-linux-prod";
 pub const DEMO_WIN_HOST_ID: &str = "sim-win-build";
 const REMOTE_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const EXPECTED_AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const REMOTE_AGENT_PROBE_CMD: &str = r#"BIN="$HOME/.local/bin/prism-agent"
+if [ ! -x "$BIN" ]; then
+  if command -v prism-agent >/dev/null 2>&1; then
+    BIN="$(command -v prism-agent)"
+  else
+    echo "AGENT_STATUS:NOT_INSTALLED"
+    exit 0
+  fi
+fi
+VER=$("$BIN" --version 2>/dev/null | head -n 1 || true)
+echo "AGENT_STATUS:INSTALLED:$VER""#;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -157,6 +172,7 @@ pub struct HostHub {
     active_conns: Arc<RwLock<HashMap<String, Arc<ActiveRemoteConn>>>>,
     demo_galaxies: Arc<RwLock<HashMap<String, Arc<DemoGalaxyState>>>>,
     channel_slot: Arc<RwLock<Option<Channel<PacketTickBatch>>>>,
+    app_handle: Arc<RwLock<Option<AppHandle>>>,
     persistence_path: RwLock<Option<PathBuf>>,
     next_seq: AtomicU64,
 }
@@ -186,6 +202,10 @@ impl HostHub {
                 galaxy_origin: [0.0, 0.0, 0.0],
                 message: Some("Local host".to_string()),
                 ssh_password_cached: false,
+                is_demo: false,
+                agent_status: RemoteAgentStatus::Unknown,
+                remote_agent_version: None,
+                expected_agent_version: None,
             },
             token: String::new(),
             ssh_password: None,
@@ -204,9 +224,18 @@ impl HostHub {
             active_conns: Arc::new(RwLock::new(HashMap::new())),
             demo_galaxies: Arc::new(RwLock::new(HashMap::new())),
             channel_slot,
+            app_handle: Arc::new(RwLock::new(None)),
             persistence_path: RwLock::new(None),
             next_seq: AtomicU64::new(1),
         }
+    }
+
+    pub fn set_app_handle(&self, handle: AppHandle) {
+        *self.app_handle.write() = Some(handle);
+    }
+
+    fn emit_hosts_snapshot(&self) {
+        emit_hosts_updated(&self.app_handle, &self.hosts, &self.host_order);
     }
 
     pub fn update_local_host_status(
@@ -215,21 +244,24 @@ impl HostHub {
         bound_interface_ip: Option<&str>,
         message: Option<String>,
     ) {
-        let mut hosts = self.hosts.write();
-        if let Some(local) = hosts.get_mut(LOCAL_HOST_ID) {
-            local.info.simulated = simulated;
-            local.info.health = if simulated {
-                HostConnectionHealth::Simulated
-            } else {
-                HostConnectionHealth::Connected
-            };
-            local.info.message = message;
-            if let Some(ip) = bound_interface_ip {
-                if !local.info.host_ips.iter().any(|existing| existing == ip) {
-                    local.info.host_ips.insert(0, ip.to_string());
+        {
+            let mut hosts = self.hosts.write();
+            if let Some(local) = hosts.get_mut(LOCAL_HOST_ID) {
+                local.info.simulated = simulated;
+                local.info.health = if simulated {
+                    HostConnectionHealth::Simulated
+                } else {
+                    HostConnectionHealth::Connected
+                };
+                local.info.message = message;
+                if let Some(ip) = bound_interface_ip {
+                    if !local.info.host_ips.iter().any(|existing| existing == ip) {
+                        local.info.host_ips.insert(0, ip.to_string());
+                    }
                 }
             }
         }
+        self.emit_hosts_snapshot();
     }
 
     pub fn init_persistence(&self, path: PathBuf) -> Vec<String> {
@@ -261,6 +293,13 @@ impl HostHub {
             if rec.auto_connect && !is_password_ssh {
                 auto_connect_ids.push(rec.host_id.clone());
             }
+            let expected_agent_version = if rec.os == HostOs::Linux
+                && rec.transport == HostTransportMode::SshTunnel
+            {
+                Some(EXPECTED_AGENT_VERSION.to_string())
+            } else {
+                None
+            };
             let info = HostInfoDto {
                 host_id: rec.host_id.clone(),
                 label: rec.label,
@@ -279,6 +318,10 @@ impl HostHub {
                     None
                 },
                 ssh_password_cached: false,
+                is_demo: false,
+                agent_status: RemoteAgentStatus::Unknown,
+                remote_agent_version: None,
+                expected_agent_version,
             };
             order.push(rec.host_id.clone());
             hosts.insert(
@@ -407,6 +450,13 @@ impl HostHub {
 
             let slot = Self::allocate_free_slot_locked(&hosts);
             let origin = compute_galaxy_origin(slot);
+            let expected_agent_version = if req.os == HostOs::Linux
+                && req.transport == HostTransportMode::SshTunnel
+            {
+                Some(EXPECTED_AGENT_VERSION.to_string())
+            } else {
+                None
+            };
             let info = HostInfoDto {
                 host_id: candidate.clone(),
                 label,
@@ -421,6 +471,10 @@ impl HostHub {
                 galaxy_origin: origin,
                 message: None,
                 ssh_password_cached: ssh_password.is_some(),
+                is_demo: false,
+                agent_status: RemoteAgentStatus::Unknown,
+                remote_agent_version: None,
+                expected_agent_version,
             };
             order.push(candidate.clone());
             hosts.insert(
@@ -428,17 +482,87 @@ impl HostHub {
                 HostRecord {
                     info: info.clone(),
                     token,
-                    ssh_password,
+                    ssh_password: ssh_password.clone(),
                     slot: Some(slot),
                     auto_connect: req.auto_connect,
                     is_demo: false,
                     cached_blocked_ips: HashMap::new(),
                 },
             );
-            info
+            (info, ssh_password)
         };
 
+        let (info, ssh_password_for_probe) = info;
         self.persist_hosts();
+
+        if info.os == HostOs::Linux
+            && info.transport == HostTransportMode::SshTunnel
+            && !req.auto_connect
+        {
+            if let Some(ssh_cfg) = info.ssh_config.clone() {
+                let has_creds =
+                    ssh_cfg.auth_mode == SshAuthMode::Key || ssh_password_for_probe.is_some();
+                if has_creds {
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        let hosts_ref = Arc::clone(&self.hosts);
+                        let order_ref = Arc::clone(&self.host_order);
+                        let app_handle = Arc::clone(&self.app_handle);
+                        let hid = info.host_id.clone();
+                        rt.spawn(async move {
+                            let probe_res = match ssh_cfg.auth_mode {
+                                SshAuthMode::Key => {
+                                    ssh_key_exec(&ssh_cfg, REMOTE_AGENT_PROBE_CMD).await
+                                }
+                                SshAuthMode::Password => {
+                                    let Some(pw) = ssh_password_for_probe.as_deref() else {
+                                        return;
+                                    };
+                                    match connect_russh_password_session(&ssh_cfg, pw).await {
+                                        Ok(session) => {
+                                            let res =
+                                                russh_exec(&session, REMOTE_AGENT_PROBE_CMD).await;
+                                            let _ = session
+                                                .disconnect(
+                                                    russh::Disconnect::ByApplication,
+                                                    "",
+                                                    "en",
+                                                )
+                                                .await;
+                                            res
+                                        }
+                                        Err((_, msg)) => Err(msg),
+                                    }
+                                }
+                            };
+                            if let Ok(out) = probe_res {
+                                let (status, ver) =
+                                    parse_remote_agent_probe(&out, EXPECTED_AGENT_VERSION);
+                                let updated = {
+                                    let mut guard = hosts_ref.write();
+                                    if let Some(rec) = guard.get_mut(&hid) {
+                                        if rec.info.health == HostConnectionHealth::Disconnected {
+                                            rec.info.agent_status = status;
+                                            rec.info.remote_agent_version = ver;
+                                            rec.info.expected_agent_version =
+                                                Some(EXPECTED_AGENT_VERSION.to_string());
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if updated {
+                                    emit_hosts_updated(&app_handle, &hosts_ref, &order_ref);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
         Ok(info)
     }
 
@@ -468,6 +592,15 @@ impl HostHub {
         &self,
         host_id: &str,
         ssh_password: Option<String>,
+    ) -> Result<HostInfoDto, String> {
+        self.connect_host_internal(host_id, ssh_password, false).await
+    }
+
+    async fn connect_host_internal(
+        &self,
+        host_id: &str,
+        ssh_password: Option<String>,
+        skip_agent_probe: bool,
     ) -> Result<HostInfoDto, String> {
         if host_id == LOCAL_HOST_ID {
             return self
@@ -540,9 +673,13 @@ impl HostHub {
         }
 
         let hosts_ref = Arc::clone(&self.hosts);
+        let order_ref = Arc::clone(&self.host_order);
         let conns_ref = Arc::clone(&self.active_conns);
         let channel_slot = Arc::clone(&self.channel_slot);
+        let app_handle = Arc::clone(&self.app_handle);
         let hid = host_id.to_string();
+
+        self.emit_hosts_snapshot();
 
         tokio::spawn(async move {
             run_remote_connection(
@@ -551,8 +688,11 @@ impl HostHub {
                 conn,
                 outbound_rx,
                 hosts_ref,
+                order_ref,
                 conns_ref,
                 channel_slot,
+                app_handle,
+                skip_agent_probe,
             )
             .await;
         });
@@ -570,15 +710,105 @@ impl HostHub {
         }
         self.disconnect_host_internal(host_id).await;
 
-        let mut hosts = self.hosts.write();
-        let rec = hosts
-            .get_mut(host_id)
-            .ok_or_else(|| format!("Unknown host '{host_id}'"))?;
-        if !rec.is_demo {
-            rec.info.health = HostConnectionHealth::Disconnected;
-            rec.info.message = Some("Disconnected".to_string());
+        let info = {
+            let mut hosts = self.hosts.write();
+            let rec = hosts
+                .get_mut(host_id)
+                .ok_or_else(|| format!("Unknown host '{host_id}'"))?;
+            if !rec.is_demo {
+                rec.info.health = HostConnectionHealth::Disconnected;
+                rec.info.message = Some("Disconnected".to_string());
+            }
+            rec.info.clone()
+        };
+        self.emit_hosts_snapshot();
+        Ok(info)
+    }
+
+    pub async fn deploy_remote_agent(
+        &self,
+        host_id: &str,
+        ssh_password: Option<String>,
+    ) -> Result<DeployAgentResultDto, String> {
+        if host_id == LOCAL_HOST_ID {
+            return Err("로컬 호스트에는 원격 에이전트를 배포할 수 없습니다.".to_string());
         }
-        Ok(rec.info.clone())
+
+        let record = {
+            let mut hosts = self.hosts.write();
+            let rec = hosts
+                .get_mut(host_id)
+                .ok_or_else(|| format!("Unknown host '{host_id}'"))?;
+            if let Some(pw) = ssh_password.filter(|p| !p.is_empty()) {
+                rec.ssh_password = Some(pw);
+                rec.info.ssh_password_cached = true;
+            }
+            rec.clone()
+        };
+
+        if record.is_demo {
+            return Err("데모 은하에는 에이전트를 배포할 수 없습니다.".to_string());
+        }
+        if record.info.transport != HostTransportMode::SshTunnel {
+            return Err("원클릭 원격 설치/업데이트는 SSH Tunnel 방식에서만 지원됩니다.".to_string());
+        }
+        if record.info.os != HostOs::Linux {
+            return Err("원클릭 원격 설치/업데이트는 현재 Linux 대상 호스트만 지원합니다.".to_string());
+        }
+
+        let cfg = record
+            .info
+            .ssh_config
+            .clone()
+            .ok_or_else(|| "SSH 설정이 없습니다.".to_string())?;
+
+        if cfg.auth_mode == SshAuthMode::Password && record.ssh_password.is_none() {
+            return Err("SSH 비밀번호를 입력한 뒤 설치/업데이트를 진행하세요.".to_string());
+        }
+
+        let app_snapshot = self.app_handle.read().clone();
+
+        // Disconnect any active tunnel on this host before replacing the remote agent.
+        self.disconnect_host_internal(host_id).await;
+        self.emit_hosts_snapshot();
+
+        let (arch_raw, setcap_applied) = perform_remote_linux_agent_deploy(
+            &app_snapshot,
+            &cfg,
+            record.ssh_password.as_deref(),
+            host_id,
+            &record.info.label,
+            &record.token,
+        )
+        .await?;
+
+        update_host_agent_status(
+            &self.hosts,
+            &self.host_order,
+            &self.app_handle,
+            host_id,
+            RemoteAgentStatus::Ready,
+            Some(EXPECTED_AGENT_VERSION.to_string()),
+            Some(EXPECTED_AGENT_VERSION.to_string()),
+            None,
+        );
+        let _ = self.connect_host_internal(host_id, None, true).await;
+
+        Ok(DeployAgentResultDto {
+            host_id: host_id.to_string(),
+            ok: true,
+            arch: Some(arch_raw.clone()),
+            setcap_applied,
+            message: if setcap_applied {
+                format!(
+                    "원격 에이전트({arch_raw}) 설치·실행 및 setcap 적용 완료 (자동 연결 중)"
+                )
+            } else {
+                format!(
+                    "원격 에이전트({arch_raw}) 설치·실행 완료 (무비밀번호 sudo 없음 → 시뮬레이션/권한 제한 모드, 자동 연결 중)"
+                )
+            },
+        })
     }
 
     async fn disconnect_host_internal(&self, host_id: &str) {
@@ -728,6 +958,10 @@ impl HostHub {
                 galaxy_origin: origin,
                 message: Some("Simulated remote galaxy active".to_string()),
                 ssh_password_cached: false,
+                is_demo: true,
+                agent_status: RemoteAgentStatus::Unknown,
+                remote_agent_version: None,
+                expected_agent_version: None,
             };
             order.push(host_id.to_string());
             hosts.insert(
@@ -1327,127 +1561,465 @@ impl HostHub {
     }
 }
 
+fn emit_hosts_updated(
+    app_handle: &Arc<RwLock<Option<AppHandle>>>,
+    hosts: &Arc<RwLock<HashMap<String, HostRecord>>>,
+    host_order: &Arc<RwLock<Vec<String>>>,
+) {
+    let maybe_app = app_handle.read().clone();
+    let Some(app) = maybe_app else {
+        return;
+    };
+    let snapshot: Vec<HostInfoDto> = {
+        let hosts_guard = hosts.read();
+        let order_guard = host_order.read();
+        order_guard
+            .iter()
+            .filter_map(|id| hosts_guard.get(id).map(|r| r.info.clone()))
+            .collect()
+    };
+    let _ = app.emit("hosts-updated", snapshot);
+}
+
 fn update_host_health(
     hosts: &Arc<RwLock<HashMap<String, HostRecord>>>,
+    host_order: &Arc<RwLock<Vec<String>>>,
+    app_handle: &Arc<RwLock<Option<AppHandle>>>,
     host_id: &str,
     health: HostConnectionHealth,
     message: Option<String>,
 ) {
-    if let Some(rec) = hosts.write().get_mut(host_id) {
-        rec.info.health = health;
-        rec.info.message = message;
+    let changed = {
+        let mut guard = hosts.write();
+        if let Some(rec) = guard.get_mut(host_id) {
+            rec.info.health = health;
+            rec.info.message = message;
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        emit_hosts_updated(app_handle, hosts, host_order);
     }
 }
 
+fn update_host_agent_status(
+    hosts: &Arc<RwLock<HashMap<String, HostRecord>>>,
+    host_order: &Arc<RwLock<Vec<String>>>,
+    app_handle: &Arc<RwLock<Option<AppHandle>>>,
+    host_id: &str,
+    agent_status: RemoteAgentStatus,
+    remote_agent_version: Option<String>,
+    expected_agent_version: Option<String>,
+    health_and_message: Option<(HostConnectionHealth, Option<String>)>,
+) {
+    let changed = {
+        let mut guard = hosts.write();
+        if let Some(rec) = guard.get_mut(host_id) {
+            rec.info.agent_status = agent_status;
+            rec.info.remote_agent_version = remote_agent_version;
+            rec.info.expected_agent_version = expected_agent_version;
+            if let Some((health, message)) = health_and_message {
+                rec.info.health = health;
+                rec.info.message = message;
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        emit_hosts_updated(app_handle, hosts, host_order);
+    }
+}
+
+fn parse_remote_agent_probe(
+    output: &str,
+    expected_version: &str,
+) -> (RemoteAgentStatus, Option<String>) {
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line == "AGENT_STATUS:NOT_INSTALLED" {
+            return (RemoteAgentStatus::NotInstalled, None);
+        }
+        if let Some(rest) = line.strip_prefix("AGENT_STATUS:INSTALLED:") {
+            let version_opt = rest
+                .split_whitespace()
+                .last()
+                .map(|tok| tok.trim_start_matches('v').trim().to_string())
+                .filter(|v| !v.is_empty());
+            return match version_opt {
+                Some(ver) if ver == expected_version => (RemoteAgentStatus::Ready, Some(ver)),
+                other => (RemoteAgentStatus::Outdated, other),
+            };
+        }
+    }
+    (RemoteAgentStatus::NotInstalled, None)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_remote_connection(
     host_id: String,
     record: HostRecord,
     conn: Arc<ActiveRemoteConn>,
     mut outbound_rx: mpsc::Receiver<AgentClientMessage>,
     hosts: Arc<RwLock<HashMap<String, HostRecord>>>,
+    host_order: Arc<RwLock<Vec<String>>>,
     active_conns: Arc<RwLock<HashMap<String, Arc<ActiveRemoteConn>>>>,
     channel_slot: Arc<RwLock<Option<Channel<PacketTickBatch>>>>,
+    app_handle: Arc<RwLock<Option<AppHandle>>>,
+    skip_agent_probe: bool,
 ) {
-    let ws_url = match record.info.transport {
-        HostTransportMode::Direct => match record.info.endpoint.as_deref() {
-            Some(ep) => match normalize_ws_endpoint(ep) {
-                Ok(url) => url,
-                Err(e) => {
-                    update_host_health(&hosts, &host_id, HostConnectionHealth::Error, Some(e));
+    let is_linux_ssh = record.info.transport == HostTransportMode::SshTunnel
+        && record.info.os == HostOs::Linux
+        && !record.is_demo;
+    let mut attempted_401_overwrite = false;
+    let mut skip_probe_this_iter = skip_agent_probe;
+
+    let ws_stream = loop {
+        let ws_url = match record.info.transport {
+            HostTransportMode::Direct => match record.info.endpoint.as_deref() {
+                Some(ep) => match normalize_ws_endpoint(ep) {
+                    Ok(url) => url,
+                    Err(e) => {
+                        update_host_health(&hosts, &host_order, &app_handle, &host_id, HostConnectionHealth::Error, Some(e));
+                        return;
+                    }
+                },
+                None => {
+                    update_host_health(
+                        &hosts,
+                        &host_order,
+                        &app_handle,
+                        &host_id,
+                        HostConnectionHealth::Error,
+                        Some("Missing endpoint".to_string()),
+                    );
                     return;
                 }
             },
-            None => {
+            HostTransportMode::SshTunnel => {
+                let Some(ssh_cfg) = record.info.ssh_config.clone() else {
+                    update_host_health(
+                        &hosts,
+                        &host_order,
+                        &app_handle,
+                        &host_id,
+                        HostConnectionHealth::Error,
+                        Some("Missing SSH config".to_string()),
+                    );
+                    return;
+                };
+
+                let mut reused_session: Option<russh::client::Handle<PrismSshHandler>> = None;
+
+                if is_linux_ssh && !skip_probe_this_iter {
+                    update_host_health(
+                        &hosts,
+                        &host_order,
+                        &app_handle,
+                        &host_id,
+                        HostConnectionHealth::Connecting,
+                        Some("원격 에이전트 설치/버전 확인 중...".to_string()),
+                    );
+                    let probe_out = match ssh_cfg.auth_mode {
+                        SshAuthMode::Key => ssh_key_exec(&ssh_cfg, REMOTE_AGENT_PROBE_CMD)
+                            .await
+                            .map_err(|msg| {
+                                let lower = msg.to_ascii_lowercase();
+                                let health = if lower.contains("permission denied")
+                                    || lower.contains("authentication failed")
+                                {
+                                    HostConnectionHealth::AuthFailed
+                                } else {
+                                    HostConnectionHealth::Error
+                                };
+                                (health, msg)
+                            }),
+                        SshAuthMode::Password => {
+                            let Some(password) = record.ssh_password.as_deref() else {
+                                update_host_health(
+                                    &hosts,
+                                    &host_order,
+                                    &app_handle,
+                                    &host_id,
+                                    HostConnectionHealth::AuthFailed,
+                                    Some("SSH 비밀번호가 필요합니다.".to_string()),
+                                );
+                                return;
+                            };
+                            match connect_russh_password_session(&ssh_cfg, password).await {
+                                Ok(session) => match russh_exec(&session, REMOTE_AGENT_PROBE_CMD).await {
+                                    Ok(out) => {
+                                        reused_session = Some(session);
+                                        Ok(out)
+                                    }
+                                    Err(msg) => {
+                                        let _ = session
+                                            .disconnect(russh::Disconnect::ByApplication, "", "en")
+                                            .await;
+                                        Err((HostConnectionHealth::Error, msg))
+                                    }
+                                },
+                                Err(e) => Err(e),
+                            }
+                        }
+                    };
+
+                    let out = match probe_out {
+                        Ok(out) => out,
+                        Err((health, msg)) => {
+                            update_host_health(
+                                &hosts,
+                                &host_order,
+                                &app_handle,
+                                &host_id,
+                                health,
+                                Some(msg),
+                            );
+                            cleanup_ssh_child(&conn).await;
+                            return;
+                        }
+                    };
+
+                    if conn.cancel.is_cancelled() {
+                        if let Some(session) = reused_session.take() {
+                            let _ = session
+                                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                                .await;
+                        }
+                        cleanup_ssh_child(&conn).await;
+                        return;
+                    }
+
+                    let (agent_status, found_ver) =
+                        parse_remote_agent_probe(&out, EXPECTED_AGENT_VERSION);
+                    match agent_status {
+                        RemoteAgentStatus::NotInstalled => {
+                            if let Some(session) = reused_session.take() {
+                                let _ = session
+                                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                                    .await;
+                            }
+                            update_host_agent_status(
+                                &hosts,
+                                &host_order,
+                                &app_handle,
+                                &host_id,
+                                RemoteAgentStatus::NotInstalled,
+                                None,
+                                Some(EXPECTED_AGENT_VERSION.to_string()),
+                                Some((
+                                    HostConnectionHealth::Disconnected,
+                                    Some("원격 서버에 prism-agent가 설치되어 있지 않습니다. '에이전트 설치/업데이트'를 먼저 실행하세요.".to_string()),
+                                )),
+                            );
+                            cleanup_ssh_child(&conn).await;
+                            return;
+                        }
+                        RemoteAgentStatus::Outdated => {
+                            if let Some(session) = reused_session.take() {
+                                let _ = session
+                                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                                    .await;
+                            }
+                            let found_label = found_ver
+                                .as_deref()
+                                .map(|v| format!("v{v}"))
+                                .unwrap_or_else(|| "알 수 없음".to_string());
+                            update_host_agent_status(
+                                &hosts,
+                                &host_order,
+                                &app_handle,
+                                &host_id,
+                                RemoteAgentStatus::Outdated,
+                                found_ver,
+                                Some(EXPECTED_AGENT_VERSION.to_string()),
+                                Some((
+                                    HostConnectionHealth::Disconnected,
+                                    Some(format!(
+                                        "원격 에이전트 업데이트가 필요합니다 (원격: {found_label}, 필요: v{EXPECTED_AGENT_VERSION}). '에이전트 설치/업데이트'를 먼저 실행하세요."
+                                    )),
+                                )),
+                            );
+                            cleanup_ssh_child(&conn).await;
+                            return;
+                        }
+                        RemoteAgentStatus::Ready | RemoteAgentStatus::Unknown => {
+                            update_host_agent_status(
+                                &hosts,
+                                &host_order,
+                                &app_handle,
+                                &host_id,
+                                RemoteAgentStatus::Ready,
+                                found_ver,
+                                Some(EXPECTED_AGENT_VERSION.to_string()),
+                                None,
+                            );
+                        }
+                    }
+                }
+
+                let tunnel_res = match ssh_cfg.auth_mode {
+                    SshAuthMode::Key => start_ssh_tunnel(&ssh_cfg, &conn).await,
+                    SshAuthMode::Password => {
+                        if let Some(session) = reused_session.take() {
+                            start_russh_tunnel_with_session(
+                                session,
+                                ssh_cfg.remote_agent_port,
+                                &conn,
+                            )
+                            .await
+                        } else {
+                            let Some(password) = record.ssh_password.as_deref() else {
+                                update_host_health(
+                                    &hosts,
+                                    &host_order,
+                                    &app_handle,
+                                    &host_id,
+                                    HostConnectionHealth::AuthFailed,
+                                    Some("SSH 비밀번호가 필요합니다.".to_string()),
+                                );
+                                return;
+                            };
+                            start_russh_password_tunnel(&ssh_cfg, password, &conn).await
+                        }
+                    }
+                };
+
+                match tunnel_res {
+                    Ok(local_port) => format!("ws://127.0.0.1:{local_port}"),
+                    Err((health, msg)) => {
+                        update_host_health(&hosts, &host_order, &app_handle, &host_id, health, Some(msg));
+                        cleanup_ssh_child(&conn).await;
+                        return;
+                    }
+                }
+            }
+        };
+
+        if conn.cancel.is_cancelled() {
+            cleanup_ssh_child(&conn).await;
+            return;
+        }
+
+        let mut request = match ws_url.into_client_request() {
+            Ok(r) => r,
+            Err(e) => {
                 update_host_health(
                     &hosts,
+                    &host_order,
+                    &app_handle,
                     &host_id,
                     HostConnectionHealth::Error,
-                    Some("Missing endpoint".to_string()),
+                    Some(format!("Invalid WebSocket URL: {e}")),
                 );
+                cleanup_ssh_child(&conn).await;
                 return;
             }
-        },
-        HostTransportMode::SshTunnel => {
-            let Some(ssh_cfg) = record.info.ssh_config.clone() else {
-                update_host_health(
-                    &hosts,
-                    &host_id,
-                    HostConnectionHealth::Error,
-                    Some("Missing SSH config".to_string()),
-                );
-                return;
-            };
+        };
+        if let Ok(auth_val) = HeaderValue::from_str(&format!("Bearer {}", record.token)) {
+            request.headers_mut().insert("Authorization", auth_val);
+        }
 
-            let tunnel_res = match ssh_cfg.auth_mode {
-                SshAuthMode::Key => start_ssh_tunnel(&ssh_cfg, &conn).await,
-                SshAuthMode::Password => {
-                    let Some(password) = record.ssh_password.as_deref() else {
-                        update_host_health(
-                            &hosts,
-                            &host_id,
-                            HostConnectionHealth::AuthFailed,
-                            Some("SSH 비밀번호가 필요합니다.".to_string()),
-                        );
-                        return;
-                    };
-                    start_russh_password_tunnel(&ssh_cfg, password, &conn).await
-                }
-            };
-
-            match tunnel_res {
-                Ok(local_port) => format!("ws://127.0.0.1:{local_port}"),
-                Err((health, msg)) => {
-                    update_host_health(&hosts, &host_id, health, Some(msg));
+        match connect_async(request).await {
+            Ok((ws, _)) => break ws,
+            Err(WsError::Http(resp)) if resp.status() == StatusCode::UNAUTHORIZED => {
+                let can_overwrite = !attempted_401_overwrite
+                    && is_linux_ssh
+                    && record.info.ssh_config.as_ref().is_some_and(|cfg| {
+                        cfg.auth_mode == SshAuthMode::Key || record.ssh_password.is_some()
+                    });
+                if can_overwrite {
+                    attempted_401_overwrite = true;
+                    cleanup_ssh_child(&conn).await;
+                    update_host_health(
+                        &hosts,
+                        &host_order,
+                        &app_handle,
+                        &host_id,
+                        HostConnectionHealth::Connecting,
+                        Some("기존 Bearer 토큰 불일치(HTTP 401) 감지 — 원격 에이전트를 새 토큰으로 덮어쓰는 중...".to_string()),
+                    );
+                    let app_snapshot = app_handle.read().clone();
+                    let ssh_cfg = record.info.ssh_config.as_ref().expect("checked above");
+                    match perform_remote_linux_agent_deploy(
+                        &app_snapshot,
+                        ssh_cfg,
+                        record.ssh_password.as_deref(),
+                        &host_id,
+                        &record.info.label,
+                        &record.token,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            update_host_agent_status(
+                                &hosts,
+                                &host_order,
+                                &app_handle,
+                                &host_id,
+                                RemoteAgentStatus::Ready,
+                                Some(EXPECTED_AGENT_VERSION.to_string()),
+                                Some(EXPECTED_AGENT_VERSION.to_string()),
+                                Some((
+                                    HostConnectionHealth::Connecting,
+                                    Some("원격 에이전트 토큰 덮어쓰기 완료 — 재연결 중...".to_string()),
+                                )),
+                            );
+                            skip_probe_this_iter = true;
+                            continue;
+                        }
+                        Err(deploy_err) => {
+                            update_host_health(
+                                &hosts,
+                                &host_order,
+                                &app_handle,
+                                &host_id,
+                                HostConnectionHealth::AuthFailed,
+                                Some(format!(
+                                    "Bearer 토큰 불일치(HTTP 401) 후 원격 에이전트 자동 덮어쓰기 실패: {deploy_err}"
+                                )),
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    update_host_health(
+                        &hosts,
+                        &host_order,
+                        &app_handle,
+                        &host_id,
+                        HostConnectionHealth::AuthFailed,
+                        Some("Bearer token authentication failed (HTTP 401)".to_string()),
+                    );
                     cleanup_ssh_child(&conn).await;
                     return;
                 }
             }
-        }
-    };
-
-    if conn.cancel.is_cancelled() {
-        cleanup_ssh_child(&conn).await;
-        return;
-    }
-
-    let mut request = match ws_url.into_client_request() {
-        Ok(r) => r,
-        Err(e) => {
-            update_host_health(
-                &hosts,
-                &host_id,
-                HostConnectionHealth::Error,
-                Some(format!("Invalid WebSocket URL: {e}")),
-            );
-            cleanup_ssh_child(&conn).await;
-            return;
-        }
-    };
-    if let Ok(auth_val) = HeaderValue::from_str(&format!("Bearer {}", record.token)) {
-        request.headers_mut().insert("Authorization", auth_val);
-    }
-
-    let ws_stream = match connect_async(request).await {
-        Ok((ws, _)) => ws,
-        Err(WsError::Http(resp)) if resp.status() == StatusCode::UNAUTHORIZED => {
-            update_host_health(
-                &hosts,
-                &host_id,
-                HostConnectionHealth::AuthFailed,
-                Some("Bearer token authentication failed (HTTP 401)".to_string()),
-            );
-            cleanup_ssh_child(&conn).await;
-            return;
-        }
-        Err(err) => {
-            update_host_health(
-                &hosts,
-                &host_id,
-                HostConnectionHealth::Error,
-                Some(format!("WebSocket connect failed: {err}")),
-            );
-            cleanup_ssh_child(&conn).await;
-            return;
+            Err(err) => {
+                let mut msg = format!("WebSocket connect failed: {err}");
+                if is_linux_ssh {
+                    let lower = msg.to_ascii_lowercase();
+                    if lower.contains("10054")
+                        || lower.contains("connection reset")
+                        || lower.contains("refused")
+                    {
+                        msg.push_str(" (원격 에이전트가 미실행 상태일 수 있습니다 — '에이전트 설치/업데이트'를 실행하세요)");
+                    }
+                }
+                update_host_health(
+                    &hosts,
+                    &host_order,
+                    &app_handle,
+                    &host_id,
+                    HostConnectionHealth::Error,
+                    Some(msg),
+                );
+                cleanup_ssh_child(&conn).await;
+                return;
+            }
         }
     };
 
@@ -1490,7 +2062,15 @@ async fn run_remote_connection(
                 match maybe_in {
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(msg) = serde_json::from_str::<AgentServerMessage>(&text) {
-                            handle_server_message(&host_id, msg, &hosts, &conn, &channel_slot);
+                            handle_server_message(
+                                &host_id,
+                                msg,
+                                &hosts,
+                                &host_order,
+                                &conn,
+                                &channel_slot,
+                                &app_handle,
+                            );
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => {
@@ -1525,7 +2105,7 @@ async fn run_remote_connection(
 
     if is_still_current && !conn.cancel.is_cancelled() {
         if let Some((health, msg)) = disconnect_reason {
-            update_host_health(&hosts, &host_id, health, Some(msg));
+            update_host_health(&hosts, &host_order, &app_handle, &host_id, health, Some(msg));
         }
     }
 }
@@ -1534,8 +2114,10 @@ fn handle_server_message(
     host_id: &str,
     msg: AgentServerMessage,
     hosts: &Arc<RwLock<HashMap<String, HostRecord>>>,
+    host_order: &Arc<RwLock<Vec<String>>>,
     conn: &Arc<ActiveRemoteConn>,
     channel_slot: &Arc<RwLock<Option<Channel<PacketTickBatch>>>>,
+    app_handle: &Arc<RwLock<Option<AppHandle>>>,
 ) {
     match msg {
         AgentServerMessage::Handshake {
@@ -1546,21 +2128,29 @@ fn handle_server_message(
             blocked_ips,
             ..
         } => {
-            let mut map = hosts.write();
-            if let Some(rec) = map.get_mut(host_id) {
-                rec.info.os = os;
-                rec.info.host_ips = host_ips;
-                rec.info.simulated = simulated;
-                rec.info.allow_control = allow_control;
-                rec.info.health = HostConnectionHealth::Connected;
-                rec.info.message = None;
-                rec.cached_blocked_ips.clear();
-                for mut dto in blocked_ips {
-                    dto.host_id = host_id.to_string();
-                    if let Ok(ip) = dto.ip.parse::<Ipv4Addr>() {
-                        rec.cached_blocked_ips.insert(ip, dto);
+            let updated = {
+                let mut map = hosts.write();
+                if let Some(rec) = map.get_mut(host_id) {
+                    rec.info.os = os;
+                    rec.info.host_ips = host_ips;
+                    rec.info.simulated = simulated;
+                    rec.info.allow_control = allow_control;
+                    rec.info.health = HostConnectionHealth::Connected;
+                    rec.info.message = None;
+                    rec.cached_blocked_ips.clear();
+                    for mut dto in blocked_ips {
+                        dto.host_id = host_id.to_string();
+                        if let Ok(ip) = dto.ip.parse::<Ipv4Addr>() {
+                            rec.cached_blocked_ips.insert(ip, dto);
+                        }
                     }
+                    true
+                } else {
+                    false
                 }
+            };
+            if updated {
+                emit_hosts_updated(app_handle, hosts, host_order);
             }
         }
         AgentServerMessage::Tick { mut batch } => {
@@ -1732,15 +2322,13 @@ impl russh::client::Handler for PrismSshHandler {
     }
 }
 
-async fn start_russh_password_tunnel(
+async fn connect_russh_password_session(
     cfg: &SshTunnelConfigDto,
     password: &str,
-    conn: &Arc<ActiveRemoteConn>,
-) -> Result<u16, (HostConnectionHealth, String)> {
+) -> Result<russh::client::Handle<PrismSshHandler>, (HostConnectionHealth, String)> {
     let ssh_host = cfg.ssh_host.trim().to_string();
     let ssh_user = cfg.ssh_user.trim().to_string();
     let ssh_port = cfg.ssh_port;
-    let remote_port = cfg.remote_agent_port;
 
     let mut config = russh::client::Config::default();
     config.keepalive_interval = Some(Duration::from_secs(15));
@@ -1821,6 +2409,23 @@ async fn start_russh_password_tunnel(
         ));
     }
 
+    Ok(session)
+}
+
+async fn start_russh_password_tunnel(
+    cfg: &SshTunnelConfigDto,
+    password: &str,
+    conn: &Arc<ActiveRemoteConn>,
+) -> Result<u16, (HostConnectionHealth, String)> {
+    let session = connect_russh_password_session(cfg, password).await?;
+    start_russh_tunnel_with_session(session, cfg.remote_agent_port, conn).await
+}
+
+async fn start_russh_tunnel_with_session(
+    session: russh::client::Handle<PrismSshHandler>,
+    remote_port: u16,
+    conn: &Arc<ActiveRemoteConn>,
+) -> Result<u16, (HostConnectionHealth, String)> {
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
         (
             HostConnectionHealth::Error,
@@ -1884,6 +2489,74 @@ async fn start_russh_password_tunnel(
     Ok(local_port)
 }
 
+async fn perform_remote_linux_agent_deploy(
+    app_handle: &Option<AppHandle>,
+    cfg: &SshTunnelConfigDto,
+    password: Option<&str>,
+    host_id: &str,
+    label: &str,
+    token: &str,
+) -> Result<(String, bool), String> {
+    let remote_tmp = format!("/tmp/prism-agent.new.{}", std::process::id());
+    match cfg.auth_mode {
+        SshAuthMode::Key => {
+            let uname = ssh_key_exec(cfg, "uname -m").await?;
+            let (arch_raw, bin_name) = select_linux_agent_binary(&uname)?;
+            let local_bin = resolve_agent_binary_path(app_handle, bin_name)?;
+            scp_key_upload(cfg, &local_bin, &remote_tmp).await?;
+            let cmd = build_remote_install_command(
+                &remote_tmp,
+                host_id,
+                label,
+                cfg.remote_agent_port,
+                token,
+            );
+            let out = ssh_key_exec(cfg, &cmd).await?;
+            if !out.contains("DEPLOY_OK:") {
+                return Err(format!(
+                    "원격 에이전트 설치 확인 실패 (출력: '{}')",
+                    out.trim()
+                ));
+            }
+            let setcap_applied = out.contains("DEPLOY_OK:SETCAP=1");
+            Ok((arch_raw, setcap_applied))
+        }
+        SshAuthMode::Password => {
+            let password = password.ok_or_else(|| "SSH 비밀번호가 필요합니다.".to_string())?;
+            let session = connect_russh_password_session(cfg, password)
+                .await
+                .map_err(|(_, msg)| msg)?;
+            let res: Result<(String, bool), String> = async {
+                let uname = russh_exec(&session, "uname -m").await?;
+                let (arch_raw, bin_name) = select_linux_agent_binary(&uname)?;
+                let local_bin = resolve_agent_binary_path(app_handle, bin_name)?;
+                russh_upload_file(&session, &local_bin, &remote_tmp).await?;
+                let cmd = build_remote_install_command(
+                    &remote_tmp,
+                    host_id,
+                    label,
+                    cfg.remote_agent_port,
+                    token,
+                );
+                let out = russh_exec(&session, &cmd).await?;
+                if !out.contains("DEPLOY_OK:") {
+                    return Err(format!(
+                        "원격 에이전트 설치 확인 실패 (출력: '{}')",
+                        out.trim()
+                    ));
+                }
+                let setcap_applied = out.contains("DEPLOY_OK:SETCAP=1");
+                Ok((arch_raw, setcap_applied))
+            }
+            .await;
+            let _ = session
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+            res
+        }
+    }
+}
+
 async fn cleanup_ssh_child(conn: &Arc<ActiveRemoteConn>) {
     let mut task_guard = conn.ssh_task.lock().await;
     if let Some(handle) = task_guard.take() {
@@ -1898,9 +2571,349 @@ async fn cleanup_ssh_child(conn: &Arc<ActiveRemoteConn>) {
     }
 }
 
+fn select_linux_agent_binary(uname_out: &str) -> Result<(String, &'static str), String> {
+    let arch = uname_out.trim().to_ascii_lowercase();
+    match arch.as_str() {
+        "x86_64" | "amd64" => Ok((arch, "prism-agent-linux-x86_64-musl")),
+        "aarch64" | "arm64" => Ok((arch, "prism-agent-linux-aarch64-musl")),
+        _ => Err(format!(
+            "지원하지 않는 원격 Linux 아키텍처입니다: '{}'",
+            uname_out.trim()
+        )),
+    }
+}
+
+fn resolve_agent_binary_path(
+    app: &Option<AppHandle>,
+    binary_name: &str,
+) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    if let Some(handle) = app {
+        if let Ok(res_dir) = handle.path().resource_dir() {
+            candidates.push(res_dir.join("agents").join(binary_name));
+            candidates.push(res_dir.join(binary_name));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("agents").join(binary_name));
+        }
+    }
+    if let Some(repo_root) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
+        candidates.push(repo_root.join("src-tauri").join("resources").join("agents").join(binary_name));
+        candidates.push(repo_root.join("dist").join("agents").join(binary_name));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("dist").join("agents").join(binary_name));
+    }
+
+    for path in &candidates {
+        if path.is_file() {
+            return Ok(path.clone());
+        }
+    }
+
+    Err(format!(
+        "로컬에서 '{binary_name}' 바이너리를 찾지 못했습니다. (scripts/build-agents.ps1 실행 필요)"
+    ))
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn build_remote_install_command(
+    remote_tmp: &str,
+    host_id: &str,
+    label: &str,
+    remote_port: u16,
+    token: &str,
+) -> String {
+    let q_tmp = shell_single_quote(remote_tmp);
+    let q_host_id = shell_single_quote(host_id);
+    let q_label = shell_single_quote(label);
+    let q_listen = shell_single_quote(&format!("127.0.0.1:{remote_port}"));
+    let q_token = shell_single_quote(token);
+    let q_log = shell_single_quote(&format!("/tmp/prism-agent-{host_id}.log"));
+
+    [
+        "set -e".to_string(),
+        "mkdir -p \"$HOME/.local/bin\"".to_string(),
+        "STOPPED=0".to_string(),
+        "for d in /proc/[0-9]*; do".to_string(),
+        "  if [ ! -r \"$d/comm\" ]; then continue; fi".to_string(),
+        "  p=\"${d#/proc/}\"".to_string(),
+        "  if [ \"$p\" = \"$$\" ]; then continue; fi".to_string(),
+        "  c=$(cat \"$d/comm\" 2>/dev/null || true)".to_string(),
+        "  if [ \"$c\" != \"prism-agent\" ]; then continue; fi".to_string(),
+        format!("  if tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null | grep -Fq {q_listen}; then"),
+        "    kill \"$p\" >/dev/null 2>&1 || true".to_string(),
+        "    STOPPED=1".to_string(),
+        "  fi".to_string(),
+        "done".to_string(),
+        "if [ \"$STOPPED\" -eq 1 ]; then".to_string(),
+        "  sleep 1".to_string(),
+        "fi".to_string(),
+        format!("mv -f {q_tmp} \"$HOME/.local/bin/prism-agent\""),
+        "chmod +x \"$HOME/.local/bin/prism-agent\"".to_string(),
+        "SETCAP_OK=0".to_string(),
+        "if [ \"$(id -u)\" -eq 0 ]; then".to_string(),
+        "  if setcap cap_net_raw,cap_net_admin,cap_dac_read_search,cap_sys_ptrace=eip \"$HOME/.local/bin/prism-agent\" >/dev/null 2>&1; then SETCAP_OK=1; fi".to_string(),
+        "elif sudo -n true >/dev/null 2>&1; then".to_string(),
+        "  if sudo -n setcap cap_net_raw,cap_net_admin,cap_dac_read_search,cap_sys_ptrace=eip \"$HOME/.local/bin/prism-agent\" >/dev/null 2>&1; then SETCAP_OK=1; fi".to_string(),
+        "fi".to_string(),
+        format!("nohup \"$HOME/.local/bin/prism-agent\" --host-id {q_host_id} --label {q_label} --listen {q_listen} --token {q_token} > {q_log} 2>&1 < /dev/null &"),
+        "AGENT_PID=$!".to_string(),
+        "sleep 1".to_string(),
+        "if kill -0 \"$AGENT_PID\" 2>/dev/null; then".to_string(),
+        "  echo \"DEPLOY_OK:SETCAP=$SETCAP_OK:PID=$AGENT_PID\"".to_string(),
+        "else".to_string(),
+        "  echo \"DEPLOY_FAIL:AGENT_EXITED\"".to_string(),
+        format!("  tail -n 20 {q_log} 2>/dev/null || true"),
+        "  exit 1".to_string(),
+        "fi".to_string(),
+    ]
+    .join("\n")
+}
+
+async fn ssh_key_exec(cfg: &SshTunnelConfigDto, remote_cmd: &str) -> Result<String, String> {
+    let port_str = cfg.ssh_port.to_string();
+    let target = format!("{}@{}", cfg.ssh_user.trim(), cfg.ssh_host.trim());
+    let mut cmd = tokio::process::Command::new("ssh");
+    cmd.arg("-p").arg(&port_str);
+    if let Some(id_file) = cfg.identity_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("-i").arg(id_file);
+    }
+    cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+        .arg(&target)
+        .arg(remote_cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| "SSH 명령 실행 시간 초과 (20s)".to_string())?
+        .map_err(|e| format!("ssh 실행 실패: {e}"))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(if detail.is_empty() {
+            format!("SSH 명령 실패 ({})", out.status)
+        } else {
+            format!("SSH 명령 실패: {detail}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+async fn scp_key_upload(
+    cfg: &SshTunnelConfigDto,
+    local_path: &std::path::Path,
+    remote_path: &str,
+) -> Result<(), String> {
+    let port_str = cfg.ssh_port.to_string();
+    let target = format!("{}@{}:{remote_path}", cfg.ssh_user.trim(), cfg.ssh_host.trim());
+    let mut cmd = tokio::process::Command::new("scp");
+    cmd.arg("-P").arg(&port_str);
+    if let Some(id_file) = cfg.identity_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("-i").arg(id_file);
+    }
+    cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+        .arg(local_path)
+        .arg(&target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+        .await
+        .map_err(|_| "SCP 바이너리 업로드 시간 초과 (60s)".to_string())?
+        .map_err(|e| format!("scp 실행 실패: {e}"))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("SCP 업로드 실패 ({})", out.status)
+        } else {
+            format!("SCP 업로드 실패: {stderr}")
+        });
+    }
+    Ok(())
+}
+
+async fn russh_exec(
+    session: &russh::client::Handle<PrismSshHandler>,
+    remote_cmd: &str,
+) -> Result<String, String> {
+    let mut channel = session
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("SSH 세션 채널 열기 실패: {e}"))?;
+    channel
+        .exec(true, remote_cmd)
+        .await
+        .map_err(|e| format!("원격 명령 실행 실패: {e}"))?;
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit_code: Option<u32> = None;
+    let mut exit_signal: Option<String> = None;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+                russh::ChannelMsg::ExtendedData { data, ext } if ext == 1 => {
+                    stderr.extend_from_slice(&data)
+                }
+                russh::ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+                russh::ChannelMsg::ExitSignal {
+                    signal_name,
+                    error_message,
+                    ..
+                } => {
+                    let sig = if error_message.trim().is_empty() {
+                        format!("{signal_name:?}")
+                    } else {
+                        format!("{signal_name:?}: {}", error_message.trim())
+                    };
+                    exit_signal = Some(sig);
+                }
+                russh::ChannelMsg::Eof => {}
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| "원격 명령 실행 시간 초과 (30s)".to_string())?;
+
+    let err_str = String::from_utf8_lossy(&stderr).trim().to_string();
+    let out_str = String::from_utf8_lossy(&stdout).trim().to_string();
+    let detail = if !err_str.is_empty() {
+        err_str
+    } else {
+        out_str
+    };
+
+    if let Some(sig) = exit_signal {
+        return Err(if detail.is_empty() {
+            format!("원격 명령이 시그널({sig})로 종료되었습니다")
+        } else {
+            format!("원격 명령이 시그널({sig})로 종료되었습니다: {detail}")
+        });
+    }
+
+    if exit_code.unwrap_or(0) != 0 {
+        return Err(if detail.is_empty() {
+            format!("원격 명령 실패 (exit {})", exit_code.unwrap_or(1))
+        } else {
+            format!("원격 명령 실패: {detail}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&stdout).to_string())
+}
+
+async fn russh_upload_file(
+    session: &russh::client::Handle<PrismSshHandler>,
+    local_path: &std::path::Path,
+    remote_path: &str,
+) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let bytes = tokio::fs::read(local_path)
+        .await
+        .map_err(|e| format!("로컬 에이전트 파일 읽기 실패: {e}"))?;
+    let channel = session
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("SSH 업로드 채널 열기 실패: {e}"))?;
+    let q_remote = shell_single_quote(remote_path);
+    channel
+        .exec(true, format!("cat > {q_remote} && echo UPLOAD_OK"))
+        .await
+        .map_err(|e| format!("원격 파일 수신 시작 실패: {e}"))?;
+
+    let mut stream = channel.into_stream();
+    tokio::time::timeout(Duration::from_secs(60), stream.write_all(&bytes))
+        .await
+        .map_err(|_| "원격 파일 전송 시간 초과 (60s)".to_string())?
+        .map_err(|e| format!("바이너리 전송 중 오류: {e}"))?;
+    stream
+        .shutdown()
+        .await
+        .map_err(|e| format!("전송 종료(EOF) 실패: {e}"))?;
+
+    let mut reply = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(15), stream.read_to_string(&mut reply)).await;
+    if !reply.contains("UPLOAD_OK") {
+        return Err(format!("원격 파일 저장 확인 실패: {}", reply.trim()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_linux_agent_binary_and_install_cmd_work() {
+        assert_eq!(
+            select_linux_agent_binary("x86_64\n").unwrap().1,
+            "prism-agent-linux-x86_64-musl"
+        );
+        assert_eq!(
+            select_linux_agent_binary("aarch64").unwrap().1,
+            "prism-agent-linux-aarch64-musl"
+        );
+        assert!(select_linux_agent_binary("armv7l").is_err());
+
+        let cmd = build_remote_install_command(
+            "/tmp/prism-agent.new.1",
+            "prod-1",
+            "Prod'Node",
+            7749,
+            "tok'en",
+        );
+        assert!(cmd.contains("'Prod'\\''Node'"));
+        assert!(cmd.contains("'tok'\\''en'"));
+        assert!(cmd.contains("127.0.0.1:7749"));
+        assert!(!cmd.contains("pkill -f"));
+        assert!(!cmd.contains("pgrep -f"));
+        assert!(cmd.contains("/proc/[0-9]*"));
+        assert!(cmd.contains("prism-agent"));
+        assert!(cmd.contains("AGENT_PID=$!"));
+        assert!(cmd.contains("kill -0 \"$AGENT_PID\""));
+        assert!(cmd.contains("DEPLOY_OK:SETCAP=$SETCAP_OK"));
+    }
+
+    #[test]
+    fn parse_remote_agent_probe_handles_all_cases() {
+        assert_eq!(
+            parse_remote_agent_probe("AGENT_STATUS:NOT_INSTALLED\n", "0.1.0"),
+            (RemoteAgentStatus::NotInstalled, None)
+        );
+        assert_eq!(
+            parse_remote_agent_probe("AGENT_STATUS:INSTALLED:prism-agent 0.1.0\n", "0.1.0"),
+            (RemoteAgentStatus::Ready, Some("0.1.0".to_string()))
+        );
+        assert_eq!(
+            parse_remote_agent_probe("AGENT_STATUS:INSTALLED:prism-agent 0.0.9\n", "0.1.0"),
+            (RemoteAgentStatus::Outdated, Some("0.0.9".to_string()))
+        );
+        assert_eq!(
+            parse_remote_agent_probe("AGENT_STATUS:INSTALLED:\n", "0.1.0"),
+            (RemoteAgentStatus::Outdated, None)
+        );
+    }
 
     #[test]
     fn galaxy_origin_places_remote_slots_on_r290_ring() {

@@ -46,6 +46,10 @@ pub fn run() {
                 .build()?;
 
             let handle = app.handle().clone();
+            {
+                let state = handle.state::<AppState>();
+                state.hub.set_app_handle(handle.clone());
+            }
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<AppState>();
                 state.init_hosts_and_start(hosts_json_path).await;
@@ -75,6 +79,7 @@ pub fn run() {
             commands::remove_host,
             commands::connect_host,
             commands::disconnect_host,
+            commands::deploy_remote_agent,
             commands::set_multi_galaxy_demo,
         ])
         .run(tauri::generate_context!())
