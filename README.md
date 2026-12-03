@@ -58,6 +58,10 @@ Network Prism은 **태양계 + 은하 하이브리드 모델**로 로컬 PC와 �
    - 최근 **120초(최대 5,120틱)** 패킷·위성·원격 항성 스냅샷을 키프레임 + 델타 기반 순환 버퍼(`dvrBuffer`)에 상시 기록하여, 하단 SVG 스파크라인 타임라인(`TimelineScrubberBar`)에서 과거 시점을 즉시 스크러빙·일시정지·배속 재생(`0.25x` / `0.5x` / `1x` / `2x`)할 수 있습니다.
    - **시공간 연출 & 북마크**: 리플레이/타임프리즈 중에는 비행 중인 별똥별 광자가 허공에 정지하며, 중심 항성 주위에 **홀로그램 크로노 링(Holographic Chrono-Ring)**과 화면 테두리 **Temporal Visor**가 활성화됩니다. 트래픽 급증 구간은 **자동 버스트 피크 마커**로 표시되며, 최대 8개의 **수동 북마크(`B`)**를 추가해 원클릭으로 점프할 수 있습니다.
    - **단축키 & 리플레이 안전 가드**: `Space`(일시정지/재생), `←`/`→`(±5초, `Shift` 시 ±1초), `[`/`]`(배속 조절), `B`(북마크), `L`(실시간 `LIVE` 복귀)을 지원하며, 리플레이 중에는 과거 시점의 PID 재사용·오차단을 막기 위해 프로세스 종료·방화벽 차단 버튼이 읽기 전용 가드(**`LIVE로 복귀하여 대응`**)로 전환됩니다.
+7. **멀티 은하 원격 호스트 관제 & 양자 웜홀 브릿지 (`HostHub` + `WarpConduit`)**
+   - Windows/Linux 원격 서버에 경량 에이전트(`prism-agent`)를 **SSH 터널** 또는 **Direct WebSocket**으로 연결해, 로컬 PC와 원격 호스트들을 독립된 은하로 배치하고 **Universe View / Galaxy View**를 자유롭게 전환하며 모니터링할 수 있습니다.
+   - **제어 패킷 분리 & 양자 웜홀 브릿지(`WarpConduit`)**: `network-prism.exe` / `prism-agent` 및 관리형 SSH 터널의 제어용 패킷은 일반 데이터 광자 풀에서 자동 제외하고, 실제 연결 상태(`HostConnectionHealth`)를 기반으로 내 PC와 연결된 은하 중심을 잇는 **시점 적응형 셰이더 웜홀 브릿지**(연결됨·연결 중·데모·오류 상태 및 `Direct`/`SSH Tunnel` 색상 구분, Galaxy View 줌인 시 자동 페이드)로 시각화합니다.
+   - **원격 호스트 관리**: `Manage Galaxies` 모달 및 **노드 인스펙터**에서 상태에 따른 **연결 해제 / 재연결**, **수정**, **삭제(안전 확인 팝업 포함)**를 즉시 실행할 수 있습니다.
 
 ---
 
@@ -154,16 +158,21 @@ network-prism/
 │   └── deploy-pages.yml      # GitHub Pages 시뮬레이션 모드 자동 배포
 ├── docs/
 │   └── simulation-preview.png
-├── src-tauri/src/
-│   ├── capture/              # PacketSource 트레이트, Raw Socket / Mock 구현
-│   ├── mapper/               # Port <-> PID 매핑 및 비동기 rDNS 캐시
-│   ├── aggregator/           # 틱 배치 집계기 (백프레셔 제어 및 블랙홀 패킷 흡수)
-│   ├── firewall/             # Windows Defender 방화벽 IP 차단/자동 원복 및 보호 IP 검증
-│   ├── commands/             # Tauri IPC 커맨드
-│   └── models/               # IPC DTO 정의
+├── src-tauri/
+│   ├── crates/
+│   │   ├── prism-core/       # 공통 패킷 캡처·매핑·집계·방화벽·프로토콜 코어
+│   │   └── prism-agent/      # 원격 Linux/Windows 호스트용 경량 WebSocket 에이전트
+│   └── src/
+│       ├── capture/          # PacketSource 트레이트, Raw Socket / Mock 구현
+│       ├── mapper/           # Port <-> PID 매핑 및 비동기 rDNS 캐시
+│       ├── aggregator/       # 틱 배치 집계기 (백프레셔 제어, 제어 PID 필터링, 블랙홀 흡수)
+│       ├── firewall/         # Windows Defender 방화벽 IP 차단/자동 원복 및 보호 IP 검증
+│       ├── hub/              # 멀티 은하 원격 호스트 연결·SSH 터널·원격 에이전트 배포 허브
+│       ├── commands/         # Tauri IPC 커맨드
+│       └── models/           # IPC DTO 정의
 └── src/
-    ├── scene/                # 3D 우주 배경, 항성(크로노 링), 위성(클린 궤도), 별똥별 광자 풀, 행성 충돌·가르강튀아 블랙홀 VFX, 가상 우주 시계
-    ├── hud/                  # SF 텔레메트리 HUD, 즐겨찾기 바(FavoritesBar), 타임머신 스크러버(TimelineScrubberBar), 필터, 노드 인스펙터
+    ├── scene/                # 3D 우주 배경, 항성(크로노 링), 위성(클린 궤도), 별똥별 광자 풀, 양자 웜홀 브릿지(WarpConduit), 행성 충돌·가르강튀아 블랙홀 VFX
+    ├── hud/                  # SF 텔레메트리 HUD, 은하 스위처·호스트 관리 모달, 삭제 확인 팝업, 즐겨찾기 바, 타임머신 스크러버, 필터, 노드 인스펙터
     ├── store/                # Zustand 스토어, BrowserMockTrafficEngine, RingBuffer, DVR 120s 순환 버퍼(dvrBuffer)
     └── types/                # TypeScript DTO 및 Cosmic DVR 인터페이스
 ```
