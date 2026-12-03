@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useFrame } from '@react-three/fiber';
 import { Html } from '@react-three/drei';
 import * as THREE from 'three';
@@ -9,6 +9,15 @@ import {
   starKey,
 } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
+import {
+  clearHoverTarget,
+  clearHoverTargetByKind,
+  getHoverTargetSnapshot,
+  hoverLiveState,
+  setHoverTarget,
+  subscribeHoverTarget,
+  updateHoverLiveTransform,
+} from './hoverTargetState';
 
 export const MAX_BLACK_HOLES = 32;
 const MAX_SHOCKWAVES = MAX_BLACK_HOLES * 2;
@@ -297,16 +306,9 @@ function createInstancedQuadGeometry(
   };
 }
 
-interface HoveredBlackHoleInfo {
-  key: string;
-  hostId: string;
-  ip: string;
-  hostname: string | null;
-  absorbedPackets: number;
-  simulated: boolean;
-  x: number;
-  y: number;
-  z: number;
+function getHoveredBlackHoleKeySnapshot(): string | null {
+  const cur = getHoverTargetSnapshot();
+  return cur?.kind === 'blackhole' ? cur.bufferKey : null;
 }
 
 /**
@@ -323,8 +325,23 @@ export function BlackHoleField(): JSX.Element {
   const instanceKeysRef = useRef<string[]>(new Array<string>(MAX_BLACK_HOLES).fill(''));
   const hadActiveRef = useRef(false);
   const lastUiSyncRef = useRef(0);
+  const hoverAnimRef = useRef<{
+    curKey: string | null;
+    curBoost: number;
+    prevKey: string | null;
+    prevBoost: number;
+  }>({
+    curKey: null,
+    curBoost: 0,
+    prevKey: null,
+    prevBoost: 0,
+  });
 
-  const [hoveredBh, setHoveredBh] = useState<HoveredBlackHoleInfo | null>(null);
+  const hoveredBhKey = useSyncExternalStore(
+    subscribeHoverTarget,
+    getHoveredBlackHoleKeySnapshot,
+    getHoveredBlackHoleKeySnapshot,
+  );
   const [liveAbsorbedCount, setLiveAbsorbedCount] = useState(0);
 
   const selectedNode = usePrismStore((s) => s.selectedNode);
@@ -333,7 +350,8 @@ export function BlackHoleField(): JSX.Element {
   const cinematicHidden = usePrismStore((s) => s.cinematicHidden);
 
   const horizonGeo = useMemo(() => new THREE.SphereGeometry(EVENT_HORIZON_RADIUS, 28, 28), []);
-  const hitGeo = useMemo(() => new THREE.SphereGeometry(2.75, 14, 14), []);
+  // Expanded hit sphere (~2.48x event horizon radius, covering the lensing halo)
+  const hitGeo = useMemo(() => new THREE.SphereGeometry(3.85, 14, 14), []);
   const flashGeo = useMemo(() => new THREE.SphereGeometry(1.0, 20, 20), []);
   const shockwaveGeo = useMemo(() => new THREE.TorusGeometry(1.0, 0.048, 10, 64), []);
 
@@ -421,12 +439,15 @@ export function BlackHoleField(): JSX.Element {
   );
 
   useEffect(() => {
-    const bound = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 520);
+    const bound = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 1200);
     if (horizonMeshRef.current) horizonMeshRef.current.boundingSphere = bound;
-    if (hitMeshRef.current) hitMeshRef.current.boundingSphere = bound;
+    if (hitMeshRef.current) {
+      hitMeshRef.current.boundingSphere = bound;
+      hitMeshRef.current.count = 0;
+    }
 
     return () => {
-      document.body.style.cursor = 'auto';
+      clearHoverTargetByKind('blackhole');
       horizonGeo.dispose();
       hitGeo.dispose();
       flashGeo.dispose();
@@ -483,13 +504,51 @@ export function BlackHoleField(): JSX.Element {
     };
   }, [selectedNode, activeHostId, blockedIps, liveAbsorbedCount]);
 
-  useFrame((state) => {
+  const publishBlackHoleHover = (key: string) => {
+    const bh = sceneBuffer.blackHoles.get(key);
+    if (!bh || bh.dissolvingAtSec !== null) return;
+    const storeState = usePrismStore.getState();
+    const resolvedHost = sceneBuffer.hostnames.get(bh.ip) ?? bh.hostname;
+    const absorbed = Math.max(
+      bh.absorbedPackets,
+      bh.hostId === storeState.activeHostId
+        ? (storeState.blockedIps[bh.ip]?.absorbedPackets ?? 0)
+        : 0,
+    );
+    const sublabel = `${resolvedHost ? `${bh.ip} · ` : ''}차단 · 흡수 ${absorbed.toLocaleString()} pkts`;
+
+    setHoverTarget({
+      id: `blackhole:${key}`,
+      kind: 'blackhole',
+      bufferKey: key,
+      hostId: bh.hostId,
+      label: resolvedHost ?? bh.ip,
+      sublabel,
+      badge: 'BLACK HOLE',
+      accentHex: '#a855f7',
+      x: bh.x,
+      y: bh.y,
+      z: bh.z,
+      visualRadius: 3.6,
+    });
+  };
+
+  const handleHoverInstance = (instanceId: number | undefined) => {
+    if (instanceId === undefined) return;
+    const key = instanceKeysRef.current[instanceId];
+    if (!key) return;
+    if (hoverLiveState.current?.id === `blackhole:${key}`) return;
+    publishBlackHoleHover(key);
+  };
+
+  useFrame((state, delta) => {
     const horizonMesh = horizonMeshRef.current;
     const hitMesh = hitMeshRef.current;
     const flashMesh = flashMeshRef.current;
     const shockwaveMesh = shockwaveMeshRef.current;
     if (!horizonMesh || !hitMesh || !flashMesh || !shockwaveMesh) return;
 
+    const dt = Math.min(delta, 0.05);
     const elapsedSec = state.clock.elapsedTime;
     diskMaterial.uniforms.uTime.value = elapsedSec;
     lensMaterial.uniforms.uTime.value = elapsedSec;
@@ -508,10 +567,7 @@ export function BlackHoleField(): JSX.Element {
         shockwaveMesh.count = 0;
         diskPool.geometry.instanceCount = 0;
         lensPool.geometry.instanceCount = 0;
-        if (hoveredBh !== null) {
-          setHoveredBh(null);
-          document.body.style.cursor = 'auto';
-        }
+        clearHoverTargetByKind('blackhole');
       }
       return;
     }
@@ -521,9 +577,41 @@ export function BlackHoleField(): JSX.Element {
 
     const storeState = usePrismStore.getState();
     const sel = storeState.selectedNode;
+    const isUniverseView = storeState.viewMode === 'universe';
     const fallbackHostId = storeState.activeHostId || LOCAL_HOST_ID;
     const selectedRemoteKey =
       sel?.kind === 'remote' ? starKey(sel.hostId ?? fallbackHostId, sel.id) : null;
+
+    // Smoothly damp hover boost on current & previous hovered black hole (Zero-GC)
+    const activeHoverKey =
+      hoverLiveState.current?.kind === 'blackhole' ? hoverLiveState.current.bufferKey : null;
+    const hoverAnim = hoverAnimRef.current;
+    if (activeHoverKey !== hoverAnim.curKey) {
+      const oldCurKey = hoverAnim.curKey;
+      const oldCurBoost = hoverAnim.curBoost;
+      const nextBoost =
+        activeHoverKey !== null && activeHoverKey === hoverAnim.prevKey
+          ? hoverAnim.prevBoost
+          : 0;
+      if (oldCurKey !== null) {
+        hoverAnim.prevKey = oldCurKey;
+        hoverAnim.prevBoost = oldCurBoost;
+      }
+      hoverAnim.curKey = activeHoverKey;
+      hoverAnim.curBoost = nextBoost;
+    }
+    hoverAnim.curBoost = THREE.MathUtils.lerp(
+      hoverAnim.curBoost,
+      hoverAnim.curKey !== null ? 1 : 0,
+      1 - Math.exp(-dt * 14),
+    );
+    if (hoverAnim.prevKey !== null) {
+      hoverAnim.prevBoost = THREE.MathUtils.lerp(hoverAnim.prevBoost, 0, 1 - Math.exp(-dt * 10));
+      if (hoverAnim.prevBoost < 0.005) {
+        hoverAnim.prevKey = null;
+        hoverAnim.prevBoost = 0;
+      }
+    }
 
     let bhIdx = 0;
     let flashIdx = 0;
@@ -580,8 +668,14 @@ export function BlackHoleField(): JSX.Element {
       }
 
       const isSelected = selectedRemoteKey === key;
-      const isHovered = hoveredBh?.key === key;
-      const highlightScale = isSelected ? 1.12 : isHovered ? 1.06 : 1.0;
+      const isHovered = activeHoverKey === key;
+      const hoverBoost =
+        key === hoverAnim.curKey
+          ? hoverAnim.curBoost
+          : key === hoverAnim.prevKey
+            ? hoverAnim.prevBoost
+            : 0;
+      const highlightScale = (isSelected ? 1.12 : 1.0) * (1 + hoverBoost * 0.14);
 
       // Shrink event horizon during White-Hole Restoration
       const horizonScale = isDissolving
@@ -611,10 +705,15 @@ export function BlackHoleField(): JSX.Element {
       _matrix.compose(_pos, _quat, _scale);
       horizonMesh.setMatrixAt(bhIdx, _matrix);
 
-      // 2. Invisible Raycast Hit Sphere (active while not dissolving)
-      _scale.setScalar(isDissolving ? 0.0001 : highlightScale);
+      // 2. Expanded Invisible Raycast Hit Sphere (active while not dissolving; scales up in Universe view)
+      const universeHitMult = isUniverseView ? 1.38 : 1.0;
+      _scale.setScalar(isDissolving ? 0.0001 : highlightScale * universeHitMult);
       _matrix.compose(_pos, _quat, _scale);
       hitMesh.setMatrixAt(bhIdx, _matrix);
+
+      if (isHovered && !isDissolving) {
+        updateHoverLiveTransform(`blackhole:${key}`, bh.x, bh.y, bh.z, 3.6 * highlightScale);
+      }
 
       // Deterministic Gargantua disk inclination from seed
       const seedUnitA = (bh.seed & 0xffff) / 0xffff;
@@ -790,17 +889,13 @@ export function BlackHoleField(): JSX.Element {
     // Low-frequency UI sync (~4Hz) only while a black hole is hovered or selected
     if (elapsedSec - lastUiSyncRef.current >= 0.25) {
       lastUiSyncRef.current = elapsedSec;
-      if (hoveredBh) {
-        const liveBh = blackHoles.get(hoveredBh.key);
+      const curHover = hoverLiveState.current;
+      if (curHover?.kind === 'blackhole') {
+        const liveBh = blackHoles.get(curHover.bufferKey);
         if (!liveBh || liveBh.dissolvingAtSec !== null) {
-          setHoveredBh(null);
-          document.body.style.cursor = 'auto';
-        } else if (liveBh.absorbedPackets !== hoveredBh.absorbedPackets) {
-          setHoveredBh((prev) =>
-            prev && prev.key === hoveredBh.key
-              ? { ...prev, absorbedPackets: liveBh.absorbedPackets }
-              : prev,
-          );
+          clearHoverTarget(curHover.id);
+        } else {
+          publishBlackHoleHover(curHover.bufferKey);
         }
       }
       if (selectedRemoteKey) {
@@ -812,13 +907,6 @@ export function BlackHoleField(): JSX.Element {
     }
   });
 
-  const hoveredAbsorbedDisplay = hoveredBh
-    ? Math.max(
-        hoveredBh.absorbedPackets,
-        hoveredBh.hostId === activeHostId ? (blockedIps[hoveredBh.ip]?.absorbedPackets ?? 0) : 0,
-      )
-    : 0;
-
   return (
     <group name="black-hole-field">
       {/* Pitch-black opaque Event Horizon cores */}
@@ -829,14 +917,14 @@ export function BlackHoleField(): JSX.Element {
         raycast={() => null}
       />
 
-      {/* Generous invisible hit spheres for effortless picking & hovering */}
+      {/* Generous expanded invisible hit spheres for effortless picking & hovering */}
       <instancedMesh
         ref={hitMeshRef}
         args={[hitGeo, hitMat, MAX_BLACK_HOLES]}
         frustumCulled={false}
         onClick={(e) => {
           e.stopPropagation();
-          if (e.instanceId === undefined) return;
+          if (e.delta > 8 || e.instanceId === undefined) return;
           const key = instanceKeysRef.current[e.instanceId];
           const bh = key ? sceneBuffer.blackHoles.get(key) : undefined;
           if (bh) {
@@ -847,33 +935,16 @@ export function BlackHoleField(): JSX.Element {
             });
           }
         }}
+        onPointerOver={(e) => {
+          e.stopPropagation();
+          handleHoverInstance(e.instanceId);
+        }}
         onPointerMove={(e) => {
           e.stopPropagation();
-          if (e.instanceId === undefined) return;
-          const key = instanceKeysRef.current[e.instanceId];
-          if (!key) return;
-          if (hoveredBh?.key === key) return;
-          const bh = sceneBuffer.blackHoles.get(key);
-          if (!bh || bh.dissolvingAtSec !== null) return;
-          const resolvedHost = sceneBuffer.hostnames.get(bh.ip) ?? bh.hostname;
-          document.body.style.cursor = 'pointer';
-          setHoveredBh({
-            key,
-            hostId: bh.hostId,
-            ip: bh.ip,
-            hostname: resolvedHost,
-            absorbedPackets: bh.absorbedPackets,
-            simulated: bh.simulated,
-            x: bh.x,
-            y: bh.y,
-            z: bh.z,
-          });
+          handleHoverInstance(e.instanceId);
         }}
         onPointerOut={() => {
-          if (hoveredBh !== null) {
-            setHoveredBh(null);
-            document.body.style.cursor = 'auto';
-          }
+          clearHoverTargetByKind('blackhole');
         }}
       />
 
@@ -932,7 +1003,7 @@ export function BlackHoleField(): JSX.Element {
               toneMapped={false}
             />
           </mesh>
-          {!cinematicHidden && (
+          {!cinematicHidden && hoveredBhKey !== selectedBlackHoleInfo.key && (
             <Html
               position={[0, 4.6, 0]}
               center
@@ -949,26 +1020,6 @@ export function BlackHoleField(): JSX.Element {
             </Html>
           )}
         </group>
-      )}
-
-      {/* Hover Tooltip for Unselected Black Hole */}
-      {!cinematicHidden && hoveredBh && hoveredBh.key !== selectedBlackHoleInfo?.key && (
-        <Html
-          position={[hoveredBh.x, hoveredBh.y + 3.5, hoveredBh.z]}
-          center
-          zIndexRange={[6, 0]}
-          style={{ pointerEvents: 'none' }}
-        >
-          <div className="px-2.5 py-1 rounded font-mono text-[10px] whitespace-nowrap bg-slate-950/92 text-amber-100 border border-amber-500/60 shadow-[0_0_14px_rgba(249,115,22,0.35)]">
-            <div className="font-semibold text-amber-300">
-              블랙홀 차단 · {hoveredBh.hostname ?? hoveredBh.ip} · 흡수{' '}
-              <span className="tabular-nums">{hoveredAbsorbedDisplay.toLocaleString()}</span> pkts
-            </div>
-            {hoveredBh.hostname && (
-              <div className="text-slate-400 tabular-nums mt-0.5">{hoveredBh.ip}</div>
-            )}
-          </div>
-        </Html>
       )}
     </group>
   );

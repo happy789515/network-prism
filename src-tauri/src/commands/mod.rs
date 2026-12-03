@@ -11,9 +11,11 @@ use crate::hub::HostHub;
 use crate::mapper::{HostResolver, ProcessMapper};
 use crate::models::{
     now_epoch_ms, BlockIpResultDto, BlockedIpDto, CaptureHealth, CaptureMode, CaptureStatusDto,
-    HostInfoDto, KillProcessResultDto, PacketTickBatch, ProtocolKind, RawPacketMeta,
-    RegisterHostRequestDto, SimulationPreset, UpdateHostRequestDto, LOCAL_HOST_ID,
+    FileConflictPolicy, HostInfoDto, KillProcessResultDto, PacketTickBatch, ProtocolKind,
+    RawPacketMeta, RegisterHostRequestDto, RemoteDirListingDto, RemoteFileEntryDto,
+    SimulationPreset, TransferJobDto, UpdateHostRequestDto, LOCAL_HOST_ID,
 };
+use crate::transfer::TransferManager;
 use parking_lot::{Mutex, RwLock};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -39,6 +41,7 @@ pub struct AppState {
     started: AtomicBool,
     hosts_loaded: AtomicBool,
     pub hub: Arc<HostHub>,
+    pub transfer: Arc<TransferManager>,
 }
 
 fn resolve_target_host_id(host_id: Option<String>) -> String {
@@ -56,6 +59,7 @@ impl AppState {
         let blocked_ips = new_blocked_ip_map();
         let channel_slot = Arc::new(RwLock::new(None));
         let hub = Arc::new(HostHub::new(Arc::clone(&channel_slot)));
+        let transfer = Arc::new(TransferManager::new());
 
         Self {
             packet_tx,
@@ -83,6 +87,7 @@ impl AppState {
             started: AtomicBool::new(false),
             hosts_loaded: AtomicBool::new(false),
             hub,
+            transfer,
         }
     }
 
@@ -138,6 +143,7 @@ impl AppState {
     }
 
     pub fn shutdown(&self) {
+        self.transfer.shutdown_all();
         self.hub.shutdown_sync();
         if let Some(cancel) = self.active_cancel.lock().take() {
             cancel.cancel();
@@ -1023,6 +1029,107 @@ pub async fn set_multi_galaxy_demo(
     state.ensure_started();
     state.mock_source.set_demo_cross_traffic(enabled);
     Ok(state.hub.set_multi_galaxy_demo(enabled))
+}
+
+#[tauri::command]
+pub async fn list_remote_dir(
+    host_id: String,
+    path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<RemoteDirListingDto, String> {
+    state.transfer.list_remote_dir(&state.hub, &host_id, path).await
+}
+
+#[tauri::command]
+pub async fn create_remote_dir(
+    host_id: String,
+    parent_path: String,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<RemoteFileEntryDto, String> {
+    state
+        .transfer
+        .create_remote_dir(&state.hub, &host_id, parent_path, name)
+        .await
+}
+
+#[tauri::command]
+pub async fn start_file_upload(
+    host_id: String,
+    local_path: String,
+    remote_dir: String,
+    conflict_policy: FileConflictPolicy,
+    state: State<'_, AppState>,
+) -> Result<TransferJobDto, String> {
+    state
+        .transfer
+        .start_file_upload(
+            Arc::clone(&state.hub),
+            host_id,
+            local_path,
+            remote_dir,
+            conflict_policy,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn start_file_download(
+    host_id: String,
+    remote_path: String,
+    local_save_path: String,
+    conflict_policy: FileConflictPolicy,
+    state: State<'_, AppState>,
+) -> Result<TransferJobDto, String> {
+    state
+        .transfer
+        .start_file_download(
+            Arc::clone(&state.hub),
+            host_id,
+            remote_path,
+            local_save_path,
+            conflict_policy,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn cancel_file_transfer(
+    transfer_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.transfer.cancel_transfer(&transfer_id)
+}
+
+#[tauri::command]
+pub async fn list_active_transfers(
+    state: State<'_, AppState>,
+) -> Result<Vec<TransferJobDto>, String> {
+    Ok(state.transfer.list_active_transfers())
+}
+
+#[tauri::command]
+pub async fn get_default_download_dir(
+    host_id: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let label = state.hub.host_label(&host_id);
+    state
+        .transfer
+        .get_default_download_dir(&host_id, label.as_deref())
+}
+
+#[tauri::command]
+pub async fn set_default_download_dir(
+    dir_path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.transfer.set_default_download_dir(dir_path)
+}
+
+#[tauri::command]
+pub async fn open_local_folder(path: String) -> Result<(), String> {
+    TransferManager::open_local_folder(path)
 }
 
 #[tauri::command]

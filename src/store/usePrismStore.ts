@@ -76,6 +76,7 @@ export interface PrismStoreState {
   multiGalaxyDemo: boolean;
   hostRegisterOpen: boolean;
   hostEditTargetId: string | null;
+  filterPanelOpen: boolean;
   cinematicMode: boolean;
   cinematicHidden: boolean;
   protocolFilter: ProtocolFilterState;
@@ -108,6 +109,8 @@ export interface PrismStoreState {
   setUniverseView: () => void;
   setHostRegisterOpen: (open: boolean) => void;
   openHostEdit: (hostId: string) => void;
+  setFilterPanelOpen: (open: boolean) => void;
+  toggleFilterPanel: () => void;
   toggleCinematicMode: () => void;
   setCinematicHidden: (hidden: boolean) => void;
   setMode: (mode: CaptureMode) => Promise<void>;
@@ -1248,6 +1251,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       multiGalaxyDemo: false,
       hostRegisterOpen: false,
       hostEditTargetId: null,
+      filterPanelOpen: true,
       cinematicMode: false,
       cinematicHidden: false,
       protocolFilter: {
@@ -1710,6 +1714,23 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           hostEditTargetId: hostId,
           ...(state.cinematicHidden ? { cinematicHidden: false } : {}),
         }));
+      },
+
+      setFilterPanelOpen: (open: boolean) => {
+        set((state) => ({
+          filterPanelOpen: open,
+          ...(open && state.cinematicHidden ? { cinematicHidden: false } : {}),
+        }));
+      },
+
+      toggleFilterPanel: () => {
+        set((state) => {
+          const nextOpen = !state.filterPanelOpen;
+          return {
+            filterPanelOpen: nextOpen,
+            ...(nextOpen && state.cinematicHidden ? { cinematicHidden: false } : {}),
+          };
+        });
       },
 
       toggleCinematicMode: () => {

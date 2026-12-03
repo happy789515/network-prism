@@ -99,6 +99,26 @@ export interface PlanetCollisionEvent {
   onImpact?: () => void;
 }
 
+export interface ActiveTransferVfxState {
+  transferId: string;
+  hostId: string;
+  direction: 'upload' | 'download';
+  progress: number; // 0..1
+  bytesPerSec: number;
+  status: 'queued' | 'transferring' | 'verifying' | 'completed' | 'failed' | 'cancelled';
+  completedAtSec: number | null;
+}
+
+export interface UpsertActiveTransferInput {
+  transferId: string;
+  hostId: string;
+  direction: 'upload' | 'download';
+  totalBytes: number;
+  transferredBytes: number;
+  bytesPerSec: number;
+  status: ActiveTransferVfxState['status'];
+}
+
 export interface PrismSceneBuffer {
   pendingPhotons: PendingPhotonEntry[];
   satellites: Map<string, SatelliteRuntime>;
@@ -107,6 +127,7 @@ export interface PrismSceneBuffer {
   hostnames: Map<string, string>;
   latestSummary: TickSummaryDto;
   activeCollisions: Map<string, PlanetCollisionEvent>;
+  activeTransfers: Map<string, ActiveTransferVfxState>;
   destroyedPids: Map<string, number>;
   galaxyOrigins: Map<string, [number, number, number]>;
   hostSummaries: Map<string, TickSummaryDto>;
@@ -122,6 +143,54 @@ export interface PrismSceneBuffer {
   playbackSpeed: number;
   photonPoolResetSeq: number;
   temporalPulseSec: number;
+  windowMinimized: boolean;
+  upsertActiveTransfer: (job: UpsertActiveTransferInput) => void;
+  pruneCompletedTransfers: (nowSec: number, ttlSec?: number) => void;
+}
+
+function isTerminalTransferStatus(status: ActiveTransferVfxState['status']): boolean {
+  return status === 'completed' || status === 'failed' || status === 'cancelled';
+}
+
+export function upsertActiveTransfer(job: UpsertActiveTransferInput): void {
+  const existing = sceneBuffer.activeTransfers.get(job.transferId);
+  const progress =
+    job.totalBytes > 0
+      ? Math.max(0, Math.min(1, job.transferredBytes / job.totalBytes))
+      : job.status === 'completed'
+        ? 1
+        : 0;
+  const terminal = isTerminalTransferStatus(job.status);
+  const completedAtSec = terminal
+    ? (existing?.completedAtSec ?? performance.now() / 1000)
+    : null;
+
+  if (existing) {
+    existing.hostId = job.hostId;
+    existing.direction = job.direction;
+    existing.progress = progress;
+    existing.bytesPerSec = job.bytesPerSec;
+    existing.status = job.status;
+    existing.completedAtSec = completedAtSec;
+  } else {
+    sceneBuffer.activeTransfers.set(job.transferId, {
+      transferId: job.transferId,
+      hostId: job.hostId,
+      direction: job.direction,
+      progress,
+      bytesPerSec: job.bytesPerSec,
+      status: job.status,
+      completedAtSec,
+    });
+  }
+}
+
+export function pruneCompletedTransfers(nowSec: number, ttlSec = 2.6): void {
+  for (const [transferId, entry] of sceneBuffer.activeTransfers) {
+    if (entry.completedAtSec !== null && nowSec - entry.completedAtSec >= ttlSec) {
+      sceneBuffer.activeTransfers.delete(transferId);
+    }
+  }
 }
 
 export const sceneBuffer: PrismSceneBuffer = {
@@ -139,6 +208,7 @@ export const sceneBuffer: PrismSceneBuffer = {
     activeRemoteStars: 0,
   },
   activeCollisions: new Map(),
+  activeTransfers: new Map(),
   destroyedPids: new Map(),
   galaxyOrigins: new Map([[LOCAL_HOST_ID, [0, 0, 0]]]),
   hostSummaries: new Map(),
@@ -154,7 +224,21 @@ export const sceneBuffer: PrismSceneBuffer = {
   playbackSpeed: 1,
   photonPoolResetSeq: 0,
   temporalPulseSec: -999,
+  windowMinimized: false,
+  upsertActiveTransfer,
+  pruneCompletedTransfers,
 };
+
+/**
+ * Updates minimized state (distinct from merely losing focus). When truly
+ * minimized to the taskbar, visual-only photon spawns are skipped/flushed so
+ * resuming rendering never stalls on a stale backlog while DVR & node maps
+ * continue recording normally.
+ */
+export function setWindowMinimized(minimized: boolean): void {
+  sceneBuffer.windowMinimized = minimized;
+  sceneBuffer.pendingPhotons.length = 0;
+}
 
 function getGalaxyOrigin(hostId: string): [number, number, number] {
   return sceneBuffer.galaxyOrigins.get(hostId) ?? DEFAULT_ORIGIN;
@@ -248,6 +332,11 @@ export function syncHostsToSceneBuffer(hosts: HostInfoDto[]): void {
   for (const [key, ev] of sceneBuffer.activeCollisions) {
     if (!validHostIds.has(ev.hostId)) {
       sceneBuffer.activeCollisions.delete(key);
+    }
+  }
+  for (const [transferId, tr] of sceneBuffer.activeTransfers) {
+    if (!validHostIds.has(tr.hostId)) {
+      sceneBuffer.activeTransfers.delete(transferId);
     }
   }
   for (const key of sceneBuffer.destroyedPids.keys()) {
@@ -864,20 +953,22 @@ export function ingestTickBatch(batch: PacketTickBatch): void {
     }
   }
 
-  const queue = sceneBuffer.pendingPhotons;
-  for (let i = 0; i < batch.photons.length; i += 1) {
-    const photon = batch.photons[i];
-    if (sceneBuffer.destroyedPids.has(satKey(hostId, photon.pid))) {
-      continue;
+  if (!sceneBuffer.windowMinimized) {
+    const queue = sceneBuffer.pendingPhotons;
+    for (let i = 0; i < batch.photons.length; i += 1) {
+      const photon = batch.photons[i];
+      if (sceneBuffer.destroyedPids.has(satKey(hostId, photon.pid))) {
+        continue;
+      }
+      queue.push({
+        ...photon,
+        hostId,
+        galaxyOrigin: origin,
+      });
     }
-    queue.push({
-      ...photon,
-      hostId,
-      galaxyOrigin: origin,
-    });
-  }
-  if (queue.length > MAX_PHOTON_QUEUE) {
-    queue.splice(0, queue.length - MAX_PHOTON_QUEUE);
+    if (queue.length > MAX_PHOTON_QUEUE) {
+      queue.splice(0, queue.length - MAX_PHOTON_QUEUE);
+    }
   }
 
   const staleCutoff = nowMs - STALE_NODE_TTL_MS;

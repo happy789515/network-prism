@@ -8,10 +8,12 @@ import {
   Disc3,
   Flame,
   Globe,
+  HardDriveUpload,
   History,
   Pencil,
   RefreshCw,
   RotateCcw,
+  Server,
   ShieldAlert,
   ShieldCheck,
   ShieldOff,
@@ -23,6 +25,7 @@ import {
 } from 'lucide-react';
 import { LOCAL_HOST_ID } from '../types/network';
 import { satKey, sceneBuffer, starKey } from '../store/ringBuffer';
+import { useFileTransferStore } from '../store/useFileTransferStore';
 import { usePrismStore } from '../store/usePrismStore';
 import { DeleteHostConfirmModal } from './DeleteHostConfirmModal';
 import {
@@ -61,6 +64,8 @@ export function NodeInspector(): JSX.Element | null {
   const disconnectHost = usePrismStore((s) => s.disconnectHost);
   const removeHost = usePrismStore((s) => s.removeHost);
   const openHostEdit = usePrismStore((s) => s.openHostEdit);
+  const setHostRegisterOpen = usePrismStore((s) => s.setHostRegisterOpen);
+  const openFileTransferForHost = useFileTransferStore((s) => s.openDrawerForHost);
 
   const isReplay = dvrMode === 'replay';
 
@@ -304,7 +309,19 @@ export function NodeInspector(): JSX.Element | null {
           </div>
 
           {!isLocalHost && targetHost && (
-            <div className="rounded-xl border border-cyan-500/20 bg-slate-900/55 p-2.5 space-y-2">
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  void openFileTransferForHost(targetHost.hostId);
+                }}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-cyan-400/55 bg-gradient-to-r from-cyan-500/20 via-sky-500/15 to-emerald-500/20 px-3 py-2.5 text-xs font-bold text-cyan-50 shadow-[0_0_18px_rgba(0,240,255,0.18)] transition hover:border-cyan-300/85 hover:from-cyan-500/30 hover:to-emerald-500/30"
+              >
+                <HardDriveUpload className="h-4 w-4 text-cyan-300 shrink-0" />
+                <span>파일 탐색 & 전송</span>
+              </button>
+
+              <div className="rounded-xl border border-cyan-500/20 bg-slate-900/55 p-2.5 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-200/80">
                   호스트 관리
@@ -450,6 +467,7 @@ export function NodeInspector(): JSX.Element | null {
                 </div>
               )}
             </div>
+            </>
           )}
         </div>
       );
@@ -959,6 +977,37 @@ export function NodeInspector(): JSX.Element | null {
             </span>
           </div>
         </div>
+
+        {/* File Transfer Shortcut for Registered Host IP or Quick Register */}
+        {(() => {
+          const matchedHost = hosts.find(
+            (h) => h.hostId !== LOCAL_HOST_ID && h.hostIps.includes(star.ip),
+          );
+          if (matchedHost) {
+            return (
+              <button
+                type="button"
+                onClick={() => {
+                  void openFileTransferForHost(matchedHost.hostId);
+                }}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-cyan-400/55 bg-gradient-to-r from-cyan-500/20 to-emerald-500/20 px-3 py-2 text-xs font-semibold text-cyan-50 shadow-[0_0_16px_rgba(0,240,255,0.16)] transition hover:border-cyan-300/80 hover:from-cyan-500/30 hover:to-emerald-500/30"
+              >
+                <HardDriveUpload className="h-3.5 w-3.5 text-cyan-300 shrink-0" />
+                <span className="truncate">파일 탐색 · {matchedHost.label}</span>
+              </button>
+            );
+          }
+          return (
+            <button
+              type="button"
+              onClick={() => setHostRegisterOpen(true)}
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-700/80 bg-slate-900/65 px-3 py-2 text-xs font-medium text-slate-200 transition hover:border-cyan-400/55 hover:bg-cyan-500/15 hover:text-cyan-100"
+            >
+              <Server className="h-3.5 w-3.5 text-cyan-300 shrink-0" />
+              <span>원격 호스트로 등록하여 파일 전송</span>
+            </button>
+          );
+        })()}
 
         {/* 2-Step Armed Black Hole IP Block */}
         {isReplay && isLocalHost ? (

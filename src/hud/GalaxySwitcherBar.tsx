@@ -1,10 +1,20 @@
-import { Globe2, Server, SlidersHorizontal, Sparkles } from 'lucide-react';
+import {
+  Filter,
+  Globe2,
+  HardDriveUpload,
+  Server,
+  Settings,
+  SlidersHorizontal,
+  Sparkles,
+} from 'lucide-react';
 import {
   LOCAL_HOST_ID,
   type HostConnectionHealth,
   type HostInfoDto,
 } from '../types/network';
+import { isActiveStatus, useFileTransferStore } from '../store/useFileTransferStore';
 import { usePrismStore } from '../store/usePrismStore';
+import { useSettingsStore } from '../store/useSettingsStore';
 
 function getHealthDotClass(health: HostConnectionHealth): string {
   switch (health) {
@@ -63,6 +73,35 @@ export function GalaxySwitcherBar(): JSX.Element {
   const setUniverseView = usePrismStore((s) => s.setUniverseView);
   const setMultiGalaxyDemo = usePrismStore((s) => s.setMultiGalaxyDemo);
   const setHostRegisterOpen = usePrismStore((s) => s.setHostRegisterOpen);
+  const filterPanelOpen = usePrismStore((s) => s.filterPanelOpen);
+  const toggleFilterPanel = usePrismStore((s) => s.toggleFilterPanel);
+
+  const settingsOpen = useSettingsStore((s) => s.settingsOpen);
+  const toggleSettingsOpen = useSettingsStore((s) => s.toggleSettingsOpen);
+
+  const drawerOpen = useFileTransferStore((s) => s.drawerOpen);
+  const drawerMinimized = useFileTransferStore((s) => s.drawerMinimized);
+  const transfers = useFileTransferStore((s) => s.transfers);
+  const transferOrder = useFileTransferStore((s) => s.transferOrder);
+  const openDrawerForHost = useFileTransferStore((s) => s.openDrawerForHost);
+  const closeDrawer = useFileTransferStore((s) => s.closeDrawer);
+
+  let activeTransferCount = 0;
+  let activeTotalBytes = 0;
+  let activeTransferredBytes = 0;
+  for (const id of transferOrder) {
+    const job = transfers[id];
+    if (job && isActiveStatus(job.status)) {
+      activeTransferCount += 1;
+      activeTotalBytes += Math.max(0, job.totalBytes);
+      activeTransferredBytes += Math.max(0, Math.min(job.totalBytes, job.transferredBytes));
+    }
+  }
+  const activeTransferPct =
+    activeTransferCount > 0 && activeTotalBytes > 0
+      ? Math.min(100, Math.round((activeTransferredBytes / activeTotalBytes) * 100))
+      : 0;
+  const isTransferDrawerExpanded = drawerOpen && !drawerMinimized;
 
   return (
     <nav
@@ -136,8 +175,56 @@ export function GalaxySwitcherBar(): JSX.Element {
         })}
       </div>
 
-      {/* Right Actions: Demo Galaxies Toggle + Manage Galaxies */}
+      {/* Right Actions: Filter Panel + File Transfer + Demo Galaxies + Manage Galaxies + Settings */}
       <div className="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          onClick={toggleFilterPanel}
+          aria-pressed={filterPanelOpen}
+          title={
+            filterPanelOpen
+              ? '프리즘 필터 & 워프 패널 닫기'
+              : '프리즘 필터 & 워프 패널 열기'
+          }
+          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+            filterPanelOpen
+              ? 'border-cyan-400/75 bg-cyan-500/20 text-cyan-50 shadow-[0_0_14px_rgba(0,240,255,0.22)]'
+              : 'border-slate-700/80 bg-slate-900/75 text-slate-300 hover:border-cyan-400/50 hover:text-cyan-100'
+          }`}
+        >
+          <Filter
+            className={`h-3.5 w-3.5 ${filterPanelOpen ? 'text-cyan-300' : 'text-slate-400'}`}
+          />
+          <span>필터</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            if (isTransferDrawerExpanded) {
+              closeDrawer();
+            } else {
+              void openDrawerForHost(activeHostId);
+            }
+          }}
+          title="원격 은하 호스트와 파일을 탐색·업로드·다운로드합니다."
+          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+            isTransferDrawerExpanded || activeTransferCount > 0
+              ? 'border-cyan-400/75 bg-gradient-to-r from-cyan-500/25 to-emerald-500/20 text-cyan-50 shadow-[0_0_14px_rgba(0,240,255,0.25)]'
+              : 'border-slate-700/80 bg-slate-900/75 text-slate-200 hover:border-cyan-400/50 hover:text-cyan-100'
+          }`}
+        >
+          <HardDriveUpload className="h-3.5 w-3.5 text-cyan-300" />
+          <span>파일 전송</span>
+          {activeTransferCount > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-cyan-300/55 bg-cyan-500/25 px-1.5 py-0 font-mono text-[9px] font-bold text-cyan-100 tabular-nums">
+              <span>{activeTransferCount}</span>
+              <span>·</span>
+              <span>{activeTransferPct}%</span>
+            </span>
+          )}
+        </button>
+
         <button
           type="button"
           onClick={() => {
@@ -164,6 +251,21 @@ export function GalaxySwitcherBar(): JSX.Element {
         >
           <SlidersHorizontal className="h-3.5 w-3.5 text-cyan-300" />
           <span>Manage Galaxies</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={toggleSettingsOpen}
+          aria-pressed={settingsOpen}
+          title="설정 열기 (시각화 · 성능 · 파일 전송 · HUD 레이아웃)"
+          className={`group inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+            settingsOpen
+              ? 'border-cyan-400/80 bg-cyan-500/25 text-cyan-50 shadow-[0_0_14px_rgba(0,240,255,0.28)]'
+              : 'border-slate-700/80 bg-slate-900/75 text-slate-200 hover:border-cyan-400/55 hover:text-cyan-100'
+          }`}
+        >
+          <Settings className="h-3.5 w-3.5 text-cyan-300 transition-transform duration-300 group-hover:rotate-45" />
+          <span>설정</span>
         </button>
       </div>
     </nav>

@@ -11,9 +11,11 @@ use crate::models::{
     ProtocolKind, RawPacketMeta, RegisterHostRequestDto, RemoteAgentStatus, SshAuthMode,
     SshTunnelConfigDto, UpdateHostRequestDto, LOCAL_HOST_ID,
 };
+use crate::transfer::agent::AgentTransferInbound;
+use crate::transfer::demo_fs::DemoVirtualFs;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
-use prism_core::protocol::{AgentClientMessage, AgentServerMessage};
+use prism_core::protocol::{decode_file_chunk_frame, AgentClientMessage, AgentServerMessage};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::ipc::Channel;
@@ -291,15 +293,52 @@ struct HostRecord {
     cached_blocked_ips: HashMap<Ipv4Addr, BlockedIpDto>,
 }
 
-struct ActiveRemoteConn {
+pub struct ActiveRemoteConn {
     generation: u64,
     cancel: CancelSignal,
-    outbound_tx: mpsc::Sender<AgentClientMessage>,
+    outbound_tx: mpsc::Sender<Message>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<AgentServerMessage>>>>,
+    allow_file_transfer: AtomicBool,
+    transfer_streams: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<AgentTransferInbound>>>>,
     ssh_child: Arc<tokio::sync::Mutex<Option<tokio::process::Child>>>,
     ssh_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     excluded_pids: Arc<RwLock<HashSet<u32>>>,
     ssh_pid: Mutex<Option<u32>>,
+}
+
+impl ActiveRemoteConn {
+    pub fn supports_file_transfer(&self) -> bool {
+        self.allow_file_transfer.load(Ordering::Acquire)
+    }
+
+    pub fn register_transfer_stream(
+        &self,
+        transfer_id: String,
+        tx: mpsc::UnboundedSender<AgentTransferInbound>,
+    ) {
+        self.transfer_streams.lock().insert(transfer_id, tx);
+    }
+
+    pub fn unregister_transfer_stream(&self, transfer_id: &str) {
+        self.transfer_streams.lock().remove(transfer_id);
+    }
+}
+
+pub enum HostTransferTarget {
+    Demo {
+        host_label: String,
+        fs: Arc<RwLock<DemoVirtualFs>>,
+    },
+    Agent {
+        host_label: String,
+        conn: Arc<ActiveRemoteConn>,
+        sftp_fallback: Option<(SshTunnelConfigDto, Option<String>)>,
+    },
+    Sftp {
+        host_label: String,
+        cfg: SshTunnelConfigDto,
+        password: Option<String>,
+    },
 }
 
 struct DemoGalaxyState {
@@ -309,6 +348,7 @@ struct DemoGalaxyState {
     blocked_ips: BlockedIpMap,
     evict_queue: Arc<Mutex<Vec<u32>>>,
     evict_ip_queue: Arc<Mutex<Vec<Ipv4Addr>>>,
+    virtual_fs: Arc<RwLock<DemoVirtualFs>>,
     cancel: CancelSignal,
     agg_handle: tokio::task::JoinHandle<()>,
 }
@@ -1020,8 +1060,9 @@ impl HostHub {
 
         let generation = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let cancel = CancelSignal::new();
-        let (outbound_tx, outbound_rx) = mpsc::channel::<AgentClientMessage>(64);
+        let (outbound_tx, outbound_rx) = mpsc::channel::<Message>(128);
         let pending = Arc::new(Mutex::new(HashMap::new()));
+        let transfer_streams = Arc::new(Mutex::new(HashMap::new()));
         let ssh_child = Arc::new(tokio::sync::Mutex::new(None));
         let ssh_task = Arc::new(tokio::sync::Mutex::new(None));
 
@@ -1030,6 +1071,8 @@ impl HostHub {
             cancel: cancel.clone(),
             outbound_tx,
             pending: Arc::clone(&pending),
+            allow_file_transfer: AtomicBool::new(false),
+            transfer_streams,
             ssh_child: Arc::clone(&ssh_child),
             ssh_task: Arc::clone(&ssh_task),
             excluded_pids: Arc::clone(&self.excluded_pids),
@@ -1436,6 +1479,7 @@ impl HostHub {
             blocked_ips: Arc::clone(&blocked_ips),
             evict_queue,
             evict_ip_queue,
+            virtual_fs: Arc::new(RwLock::new(DemoVirtualFs::new_for_host(host_id, os))),
             cancel: cancel.clone(),
             agg_handle,
         });
@@ -1955,16 +1999,111 @@ impl HostHub {
             .unwrap_or_default()
     }
 
+    pub fn next_request_id(&self) -> String {
+        format!("req-{}", self.next_seq.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn host_label(&self, host_id: &str) -> Option<String> {
+        self.hosts.read().get(host_id).map(|r| r.info.label.clone())
+    }
+
+    pub fn resolve_transfer_target(&self, host_id: &str) -> Result<HostTransferTarget, String> {
+        let rec = self
+            .hosts
+            .read()
+            .get(host_id)
+            .cloned()
+            .ok_or_else(|| format!("등록되지 않은 원격 호스트입니다: '{host_id}'"))?;
+
+        if let Some(demo) = self.demo_galaxies.read().get(host_id).cloned() {
+            return Ok(HostTransferTarget::Demo {
+                host_label: rec.info.label,
+                fs: Arc::clone(&demo.virtual_fs),
+            });
+        }
+
+        let ssh_fallback = if rec.info.transport == HostTransportMode::SshTunnel {
+            rec.info
+                .ssh_config
+                .clone()
+                .map(|cfg| (cfg, rec.ssh_password.clone()))
+        } else {
+            None
+        };
+
+        if let Some(conn) = self.active_conns.read().get(host_id).cloned() {
+            if conn.supports_file_transfer() {
+                return Ok(HostTransferTarget::Agent {
+                    host_label: rec.info.label,
+                    conn,
+                    sftp_fallback: ssh_fallback,
+                });
+            }
+        }
+
+        if let Some((cfg, password)) = ssh_fallback {
+            return Ok(HostTransferTarget::Sftp {
+                host_label: rec.info.label,
+                cfg,
+                password,
+            });
+        }
+
+        if self.active_conns.read().contains_key(host_id) {
+            return Err("연결된 원격 에이전트가 파일 전송을 지원하지 않거나 비활성화(--disable-file-transfer)되어 있습니다.".to_string());
+        }
+
+        Err(format!(
+            "원격 호스트 '{}'에 연결되어 있지 않습니다. 먼저 호스트를 연결하세요.",
+            rec.info.label
+        ))
+    }
+
+    pub async fn send_agent_request(
+        &self,
+        conn: &Arc<ActiveRemoteConn>,
+        request_id: String,
+        msg: AgentClientMessage,
+    ) -> Result<AgentServerMessage, String> {
+        self.send_control_request(conn, request_id, msg).await
+    }
+
+    pub async fn send_agent_fire_and_forget(
+        &self,
+        conn: &Arc<ActiveRemoteConn>,
+        msg: AgentClientMessage,
+    ) -> Result<(), String> {
+        let json = serde_json::to_string(&msg)
+            .map_err(|e| format!("에이전트 메시지 직렬화 실패: {e}"))?;
+        conn.outbound_tx
+            .send(Message::Text(json))
+            .await
+            .map_err(|_| "원격 에이전트 연결이 종료되었습니다.".to_string())
+    }
+
+    pub async fn send_agent_binary(
+        &self,
+        conn: &Arc<ActiveRemoteConn>,
+        frame: Vec<u8>,
+    ) -> Result<(), String> {
+        conn.outbound_tx
+            .send(Message::Binary(frame))
+            .await
+            .map_err(|_| "원격 에이전트 연결이 종료되었습니다.".to_string())
+    }
+
     async fn send_control_request(
         &self,
         conn: &Arc<ActiveRemoteConn>,
         request_id: String,
         msg: AgentClientMessage,
     ) -> Result<AgentServerMessage, String> {
+        let json = serde_json::to_string(&msg)
+            .map_err(|e| format!("Failed to serialize control message: {e}"))?;
         let (tx, rx) = oneshot::channel();
         conn.pending.lock().insert(request_id.clone(), tx);
 
-        if conn.outbound_tx.send(msg).await.is_err() {
+        if conn.outbound_tx.send(Message::Text(json)).await.is_err() {
             conn.pending.lock().remove(&request_id);
             return Err("Remote agent connection closed".to_string());
         }
@@ -2170,7 +2309,7 @@ async fn run_remote_connection(
     host_id: String,
     record: HostRecord,
     conn: Arc<ActiveRemoteConn>,
-    mut outbound_rx: mpsc::Receiver<AgentClientMessage>,
+    mut outbound_rx: mpsc::Receiver<Message>,
     hosts: Arc<RwLock<HashMap<String, HostRecord>>>,
     host_order: Arc<RwLock<Vec<String>>>,
     active_conns: Arc<RwLock<HashMap<String, Arc<ActiveRemoteConn>>>>,
@@ -2809,12 +2948,10 @@ async fn run_remote_connection(
             }
             maybe_out = outbound_rx.recv() => {
                 match maybe_out {
-                    Some(cmd) => {
-                        if let Ok(json) = serde_json::to_string(&cmd) {
-                            if ws_tx.send(Message::Text(json)).await.is_err() {
-                                disconnect_reason = Some((HostConnectionHealth::Disconnected, "Send failed".to_string()));
-                                break;
-                            }
+                    Some(msg) => {
+                        if ws_tx.send(msg).await.is_err() {
+                            disconnect_reason = Some((HostConnectionHealth::Disconnected, "Send failed".to_string()));
+                            break;
                         }
                     }
                     None => break,
@@ -2836,6 +2973,17 @@ async fn run_remote_connection(
                             );
                         }
                     }
+                    Some(Ok(Message::Binary(bin))) => {
+                        if let Ok((transfer_id, seq, payload)) = decode_file_chunk_frame(&bin) {
+                            let tx = conn.transfer_streams.lock().get(transfer_id).cloned();
+                            if let Some(stream_tx) = tx {
+                                let _ = stream_tx.send(AgentTransferInbound::Chunk {
+                                    seq,
+                                    data: payload.to_vec(),
+                                });
+                            }
+                        }
+                    }
                     Some(Ok(Message::Close(_))) | None => {
                         disconnect_reason = Some((HostConnectionHealth::Disconnected, "Remote agent disconnected".to_string()));
                         break;
@@ -2851,6 +2999,7 @@ async fn run_remote_connection(
     }
 
     conn.pending.lock().clear();
+    conn.transfer_streams.lock().clear();
     cleanup_ssh_child(&conn).await;
 
     let is_still_current = remove_conn_if_current(&active_conns, &host_id, &conn);
@@ -2879,12 +3028,15 @@ fn handle_server_message(
             host_ips,
             simulated,
             allow_control,
+            allow_file_transfer,
             blocked_ips,
             ..
         } => {
             if !is_conn_current(active_conns, host_id, conn) {
                 return;
             }
+            conn.allow_file_transfer
+                .store(allow_file_transfer, Ordering::Release);
             let updated = {
                 let mut map = hosts.write();
                 if let Some(rec) = map.get_mut(host_id) {
@@ -2920,9 +3072,52 @@ fn handle_server_message(
         AgentServerMessage::KillProcessResult { ref request_id, .. }
         | AgentServerMessage::BlockIpResult { ref request_id, .. }
         | AgentServerMessage::UnblockIpResult { ref request_id, .. }
-        | AgentServerMessage::ClearBlockedIpsResult { ref request_id, .. } => {
+        | AgentServerMessage::ClearBlockedIpsResult { ref request_id, .. }
+        | AgentServerMessage::ListDirResult { ref request_id, .. }
+        | AgentServerMessage::CreateDirResult { ref request_id, .. }
+        | AgentServerMessage::UploadReady { ref request_id, .. }
+        | AgentServerMessage::DownloadReady { ref request_id, .. } => {
             if let Some(tx) = conn.pending.lock().remove(request_id) {
                 let _ = tx.send(msg);
+            }
+        }
+        AgentServerMessage::TransferAck {
+            transfer_id,
+            seq,
+            received_bytes,
+        } => {
+            let tx = conn.transfer_streams.lock().get(&transfer_id).cloned();
+            if let Some(stream_tx) = tx {
+                let _ = stream_tx.send(AgentTransferInbound::Ack {
+                    seq,
+                    received_bytes,
+                });
+            }
+        }
+        AgentServerMessage::TransferDone {
+            ref request_id,
+            ref transfer_id,
+            ok,
+            ref remote_path,
+            ref sha256,
+            total_bytes,
+            ref error,
+        } => {
+            if let Some(rid) = request_id.as_ref() {
+                if let Some(tx) = conn.pending.lock().remove(rid) {
+                    let _ = tx.send(msg);
+                    return;
+                }
+            }
+            let tx = conn.transfer_streams.lock().get(transfer_id).cloned();
+            if let Some(stream_tx) = tx {
+                let _ = stream_tx.send(AgentTransferInbound::Done {
+                    ok,
+                    remote_path: remote_path.clone(),
+                    sha256: sha256.clone(),
+                    total_bytes,
+                    error: error.clone(),
+                });
             }
         }
         AgentServerMessage::Pong { .. } => {}
@@ -3975,6 +4170,7 @@ mod tests {
                         host_ips: vec!["10.99.0.5".to_string()],
                         simulated: true,
                         allow_control: true,
+                        allow_file_transfer: true,
                         blocked_ips: vec![],
                     };
                     let _ = ws
@@ -4489,6 +4685,8 @@ mod tests {
             cancel: CancelSignal::new(),
             outbound_tx: tx1,
             pending: Arc::new(Mutex::new(HashMap::new())),
+            allow_file_transfer: AtomicBool::new(false),
+            transfer_streams: Arc::new(Mutex::new(HashMap::new())),
             ssh_child: Arc::new(tokio::sync::Mutex::new(None)),
             ssh_task: Arc::new(tokio::sync::Mutex::new(None)),
             excluded_pids: hub.excluded_pids(),
@@ -4501,6 +4699,8 @@ mod tests {
             cancel: CancelSignal::new(),
             outbound_tx: tx2,
             pending: Arc::new(Mutex::new(HashMap::new())),
+            allow_file_transfer: AtomicBool::new(false),
+            transfer_streams: Arc::new(Mutex::new(HashMap::new())),
             ssh_child: Arc::new(tokio::sync::Mutex::new(None)),
             ssh_task: Arc::new(tokio::sync::Mutex::new(None)),
             excluded_pids: hub.excluded_pids(),

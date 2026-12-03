@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useFrame } from '@react-three/fiber';
 import { Html } from '@react-three/drei';
 import * as THREE from 'three';
@@ -12,6 +12,14 @@ import {
 } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
 import { computeSatellitePosition, hasRecentLink } from './prismPalette';
+import {
+  clearHoverTargetByKind,
+  getHoverTargetSnapshot,
+  hoverLiveState,
+  setHoverTarget,
+  subscribeHoverTarget,
+  updateHoverLiveTransform,
+} from './hoverTargetState';
 
 const MAX_SATELLITES = 384;
 const MAX_VISIBLE_LABELS = 8;
@@ -31,6 +39,13 @@ const _orbitQuat = new THREE.Quaternion();
 const _orbitMatrix = new THREE.Matrix4();
 const _orbitColor = new THREE.Color();
 const _labelPos = new THREE.Vector3();
+const _identityQuat = new THREE.Quaternion();
+const _hoverTmpPos = new THREE.Vector3();
+
+function getHoveredProcessKeySnapshot(): string | null {
+  const cur = getHoverTargetSnapshot();
+  return cur?.kind === 'process' ? cur.bufferKey : null;
+}
 
 function formatBytesPerSec(bytesPerSec: number): string {
   if (bytesPerSec >= 1_048_576) return `${(bytesPerSec / 1_048_576).toFixed(1)} MB/s`;
@@ -170,13 +185,30 @@ function SatelliteLabel({
 export function ProcessSatellites(): JSX.Element {
   const coreMeshRef = useRef<THREE.InstancedMesh>(null);
   const haloMeshRef = useRef<THREE.InstancedMesh>(null);
+  const hitMeshRef = useRef<THREE.InstancedMesh>(null);
   const trailArcMeshRef = useRef<THREE.InstancedMesh>(null);
   const highlightOrbitMeshRef = useRef<THREE.InstancedMesh>(null);
 
   const instanceKeysRef = useRef<string[]>(new Array<string>(MAX_SATELLITES).fill(''));
   const favoriteSetRef = useRef<Set<string>>(new Set());
   const favNameCacheRef = useRef<Map<string, boolean>>(new Map());
-  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+  const hoverAnimRef = useRef<{
+    curKey: string | null;
+    curBoost: number;
+    prevKey: string | null;
+    prevBoost: number;
+  }>({
+    curKey: null,
+    curBoost: 0,
+    prevKey: null,
+    prevBoost: 0,
+  });
+
+  const hoveredKey = useSyncExternalStore(
+    subscribeHoverTarget,
+    getHoveredProcessKeySnapshot,
+    getHoveredProcessKeySnapshot,
+  );
 
   const processes = usePrismStore((s) => s.processes);
   const activeHostId = usePrismStore((s) => s.activeHostId);
@@ -200,29 +232,54 @@ export function ProcessSatellites(): JSX.Element {
 
   const coreGeometry = useMemo(() => new THREE.IcosahedronGeometry(0.45, 2), []);
   const haloGeometry = useMemo(() => new THREE.TorusGeometry(0.84, 0.045, 10, 48), []);
+  const hitGeometry = useMemo(() => new THREE.SphereGeometry(1, 12, 12), []);
+  const hitMaterial = useMemo(
+    () =>
+      new THREE.MeshBasicMaterial({
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        colorWrite: false,
+      }),
+    [],
+  );
   const trailArcGeometry = useMemo(() => createTrailingArcGeometry(), []);
   const highlightOrbitGeometry = useMemo(() => new THREE.TorusGeometry(1, 0.0065, 6, 96), []);
 
   useEffect(() => {
-    const bound = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 480);
+    const bound = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 1200);
     if (coreMeshRef.current) coreMeshRef.current.boundingSphere = bound;
     if (haloMeshRef.current) haloMeshRef.current.boundingSphere = bound;
+    if (hitMeshRef.current) {
+      hitMeshRef.current.boundingSphere = bound;
+      hitMeshRef.current.count = 0;
+    }
 
     return () => {
-      document.body.style.cursor = 'auto';
+      clearHoverTargetByKind('process');
       coreGeometry.dispose();
       haloGeometry.dispose();
+      hitGeometry.dispose();
+      hitMaterial.dispose();
       trailArcGeometry.dispose();
       highlightOrbitGeometry.dispose();
     };
-  }, [coreGeometry, haloGeometry, trailArcGeometry, highlightOrbitGeometry]);
+  }, [
+    coreGeometry,
+    haloGeometry,
+    hitGeometry,
+    hitMaterial,
+    trailArcGeometry,
+    highlightOrbitGeometry,
+  ]);
 
   const selectedSatKey =
     selectedNode?.kind === 'process'
       ? satKey(selectedNode.hostId ?? activeHostId, Number(selectedNode.id))
       : null;
 
-  // Show labels only for activeHostId (in 'galaxy' mode) or selected/hovered satellites
+  // Show labels only for activeHostId (in 'galaxy' mode) or selected satellites
+  // (hovered satellite displays the unified HoverTargetReticle pill instead)
   const labeledSatellites = useMemo(() => {
     const query = processSearch.trim().toLowerCase();
     const chosen: SatelliteLabelEntry[] = [];
@@ -240,13 +297,6 @@ export function ProcessSatellites(): JSX.Element {
       const selSat = sceneBuffer.satellites.get(selectedSatKey);
       if (selSat) {
         pushEntry(selSat.hostId, selSat);
-      }
-    }
-
-    if (hoveredKey) {
-      const hovSat = sceneBuffer.satellites.get(hoveredKey);
-      if (hovSat) {
-        pushEntry(hovSat.hostId, hovSat);
       }
     }
 
@@ -297,19 +347,50 @@ export function ProcessSatellites(): JSX.Element {
     activeHostId,
     viewMode,
     selectedSatKey,
-    hoveredKey,
     processSearch,
     killingPids,
     favoriteLowerSet,
   ]);
 
-  useFrame((state) => {
+  const handleHoverInstance = (instanceId: number | undefined) => {
+    if (instanceId === undefined) return;
+    const key = instanceKeysRef.current[instanceId];
+    if (!key) return;
+    const hoverId = `process:${key}`;
+    if (hoverLiveState.current?.id === hoverId) return;
+    const sat = sceneBuffer.satellites.get(key);
+    if (!sat) return;
+
+    computeSatellitePosition(sat, sceneBuffer.cosmosTimeSec, _hoverTmpPos);
+    const isFav = favoriteSetRef.current.has(sat.name.toLowerCase());
+    const rate = sat.bytesInPerSec + sat.bytesOutPerSec;
+
+    setHoverTarget({
+      id: hoverId,
+      kind: 'process',
+      bufferKey: key,
+      hostId: sat.hostId,
+      label: sat.name,
+      sublabel: `#${sat.pid} · ${formatBytesPerSec(rate)}`,
+      badge: 'PROCESS',
+      accentHex: isFav ? '#fbbf24' : '#34d399',
+      isFavorite: isFav,
+      x: _hoverTmpPos.x,
+      y: _hoverTmpPos.y,
+      z: _hoverTmpPos.z,
+      visualRadius: 0.9,
+    });
+  };
+
+  useFrame((state, delta) => {
     const coreMesh = coreMeshRef.current;
     const haloMesh = haloMeshRef.current;
+    const hitMesh = hitMeshRef.current;
     const trailArcMesh = trailArcMeshRef.current;
     const highlightOrbitMesh = highlightOrbitMeshRef.current;
-    if (!coreMesh || !haloMesh || !trailArcMesh || !highlightOrbitMesh) return;
+    if (!coreMesh || !haloMesh || !hitMesh || !trailArcMesh || !highlightOrbitMesh) return;
 
+    const dt = Math.min(delta, 0.05);
     const elapsedSec = state.clock.elapsedTime;
     const cosmosSec = sceneBuffer.cosmosTimeSec;
     const nowMs =
@@ -330,6 +411,37 @@ export function ProcessSatellites(): JSX.Element {
     const selRemoteIp = sel?.kind === 'remote' ? sel.id : null;
     const favSet = favoriteSetRef.current;
     const favCache = favNameCacheRef.current;
+
+    // Smoothly damp hover boost on current & previous hovered satellite (Zero-GC)
+    const activeHoverKey =
+      hoverLiveState.current?.kind === 'process' ? hoverLiveState.current.bufferKey : null;
+    const hoverAnim = hoverAnimRef.current;
+    if (activeHoverKey !== hoverAnim.curKey) {
+      const oldCurKey = hoverAnim.curKey;
+      const oldCurBoost = hoverAnim.curBoost;
+      const nextBoost =
+        activeHoverKey !== null && activeHoverKey === hoverAnim.prevKey
+          ? hoverAnim.prevBoost
+          : 0;
+      if (oldCurKey !== null) {
+        hoverAnim.prevKey = oldCurKey;
+        hoverAnim.prevBoost = oldCurBoost;
+      }
+      hoverAnim.curKey = activeHoverKey;
+      hoverAnim.curBoost = nextBoost;
+    }
+    hoverAnim.curBoost = THREE.MathUtils.lerp(
+      hoverAnim.curBoost,
+      hoverAnim.curKey !== null ? 1 : 0,
+      1 - Math.exp(-dt * 14),
+    );
+    if (hoverAnim.prevKey !== null) {
+      hoverAnim.prevBoost = THREE.MathUtils.lerp(hoverAnim.prevBoost, 0, 1 - Math.exp(-dt * 10));
+      if (hoverAnim.prevBoost < 0.005) {
+        hoverAnim.prevKey = null;
+        hoverAnim.prevBoost = 0;
+      }
+    }
 
     let idx = 0;
     let highlightOrbitIdx = 0;
@@ -385,7 +497,13 @@ export function ProcessSatellites(): JSX.Element {
       const ttlFade = ageMs > 12_000 ? Math.max(0.18, 1 - (ageMs - 12_000) / 13_000) : 1;
 
       const isSelected = selProcessKey === key;
-      const isHovered = hoveredKey === key;
+      const isHovered = activeHoverKey === key;
+      const hoverBoost =
+        key === hoverAnim.curKey
+          ? hoverAnim.curBoost
+          : key === hoverAnim.prevKey
+            ? hoverAnim.prevBoost
+            : 0;
       const matchesSearch =
         query.length === 0 ||
         sat.name.toLowerCase().includes(query) ||
@@ -406,11 +524,13 @@ export function ProcessSatellites(): JSX.Element {
           dimFactor = isPeerOfSelectedRemote || isIncoming ? 1.25 : isFavorite ? 0.55 : 0.24;
         }
       }
+      if (hoverBoost > 0.01) {
+        dimFactor = Math.max(dimFactor, 0.65 + hoverBoost * 0.72);
+      }
 
-      const finalScale =
-        logScale *
-        (isSelected ? 1.32 : isHovered ? 1.15 : isFavorite ? 1.08 : 1.0) *
-        (0.75 + 0.25 * ttlFade);
+      const baseScaleMult = isSelected ? 1.32 : isFavorite ? 1.08 : 1.0;
+      const hoverScaleMult = 1 + hoverBoost * (isSelected ? 0.1 : 0.24);
+      const finalScale = logScale * baseScaleMult * hoverScaleMult * (0.75 + 0.25 * ttlFade);
 
       // Core icosahedron transform
       _satEuler.set(cosmosSec * 0.45 + idx, cosmosSec * 0.7 + sat.orbitAngle, 0);
@@ -418,6 +538,23 @@ export function ProcessSatellites(): JSX.Element {
       _satScale.setScalar(finalScale);
       _satMatrix.compose(_satPos, _satQuat, _satScale);
       coreMesh.setMatrixAt(idx, _satMatrix);
+
+      // Generously expanded invisible hit sphere (~2.8x visual radius, min floor 2.2 units)
+      const visualCoreRadius = 0.45 * finalScale;
+      const hitRadius = Math.min(3.8, Math.max(visualCoreRadius * 2.8, 2.2));
+      _satScale.setScalar(hitRadius);
+      _satMatrix.compose(_satPos, _identityQuat, _satScale);
+      hitMesh.setMatrixAt(idx, _satMatrix);
+
+      if (isHovered) {
+        updateHoverLiveTransform(
+          `process:${key}`,
+          _satPos.x,
+          _satPos.y,
+          _satPos.z,
+          Math.max(visualCoreRadius, 0.84 * finalScale),
+        );
+      }
 
       // Core HDR color
       const intensity =
@@ -438,14 +575,20 @@ export function ProcessSatellites(): JSX.Element {
       } else if (isPeerOfSelectedRemote) {
         _satColor.setRGB(0.2 * intensity, 1.55 * intensity, 2.0 * intensity);
       } else {
-        _satColor.setRGB(0.28 * intensity, 1.05 * intensity, 1.75 * intensity);
+        _satColor.setRGB(
+          (0.28 + hoverBoost * 0.25) * intensity,
+          (1.05 + hoverBoost * 0.65) * intensity,
+          (1.75 + hoverBoost * 0.45) * intensity,
+        );
       }
       coreMesh.setColorAt(idx, _satColor);
 
       // Equatorial ring halo transform (warm gold accent for favorited satellites)
       _satEuler.set(Math.PI / 2 - sat.inclination, 0, cosmosSec * 0.9 + sat.orbitAngle);
       _satQuat.setFromEuler(_satEuler);
-      _satScale.setScalar(finalScale * (isSelected ? 1.18 : isFavorite ? 1.14 : 1.0));
+      _satScale.setScalar(
+        finalScale * (isSelected ? 1.18 : isFavorite ? 1.14 : 1.0) * (1 + hoverBoost * 0.12),
+      );
       _satMatrix.compose(_satPos, _satQuat, _satScale);
       haloMesh.setMatrixAt(idx, _satMatrix);
 
@@ -459,7 +602,7 @@ export function ProcessSatellites(): JSX.Element {
         const favBright = Math.max(dimFactor, 0.72) * ttlFade;
         _satColor.setRGB(2.45 * favBright, 1.78 * favBright, 0.34 * favBright);
       } else if (isSelected || isHovered) {
-        _satColor.setRGB(0.0, 1.9 * ttlFade, 2.3 * ttlFade);
+        _satColor.setRGB(0.15 * ttlFade, 2.1 * ttlFade, 2.35 * ttlFade);
       } else {
         _satColor.setRGB(0.18 * intensity, 0.85 * intensity, 1.45 * intensity);
       }
@@ -485,7 +628,7 @@ export function ProcessSatellites(): JSX.Element {
         const favArc = Math.max(dimFactor, 0.7) * ttlFade;
         _orbitColor.setRGB(1.95 * favArc, 1.42 * favArc, 0.3 * favArc);
       } else {
-        const arcBright = (isHovered ? 1.35 : 0.78 * dimFactor) * ttlFade;
+        const arcBright = (isHovered ? 1.45 : 0.78 * dimFactor) * ttlFade;
         _orbitColor.setRGB(0.14 * arcBright, 0.95 * arcBright, 1.55 * arcBright);
       }
       trailArcMesh.setColorAt(idx, _orbitColor);
@@ -499,8 +642,8 @@ export function ProcessSatellites(): JSX.Element {
         highlightOrbitMesh.setMatrixAt(highlightOrbitIdx, _orbitMatrix);
 
         if (isSelected || isHovered) {
-          const bright = isSelected ? 1.55 : 1.15;
-          _orbitColor.setRGB(0.15 * bright, 1.32 * bright, 1.85 * bright);
+          const bright = isSelected ? 1.55 : 1.25;
+          _orbitColor.setRGB(0.15 * bright, 1.42 * bright, 1.85 * bright);
         } else {
           // Favorited satellite gold 360° orbit ring
           const favOrbit = Math.max(dimFactor, 0.65) * ttlFade;
@@ -515,11 +658,13 @@ export function ProcessSatellites(): JSX.Element {
 
     coreMesh.count = idx;
     haloMesh.count = idx;
+    hitMesh.count = idx;
     trailArcMesh.count = idx;
     highlightOrbitMesh.count = highlightOrbitIdx;
 
     coreMesh.instanceMatrix.needsUpdate = true;
     haloMesh.instanceMatrix.needsUpdate = true;
+    hitMesh.instanceMatrix.needsUpdate = true;
     trailArcMesh.instanceMatrix.needsUpdate = true;
     if (coreMesh.instanceColor) coreMesh.instanceColor.needsUpdate = true;
     if (haloMesh.instanceColor) haloMesh.instanceColor.needsUpdate = true;
@@ -533,14 +678,24 @@ export function ProcessSatellites(): JSX.Element {
 
   return (
     <group name="process-satellites">
-      {/* Satellite cores (clickable) */}
+      {/* Satellite cores (visual only; raycast handled by expanded hitMesh) */}
       <instancedMesh
         ref={coreMeshRef}
         args={[coreGeometry, undefined, MAX_SATELLITES]}
         frustumCulled={false}
+        raycast={() => null}
+      >
+        <meshBasicMaterial color="#ffffff" toneMapped={false} />
+      </instancedMesh>
+
+      {/* Generously expanded invisible hit spheres for effortless picking & hovering */}
+      <instancedMesh
+        ref={hitMeshRef}
+        args={[hitGeometry, hitMaterial, MAX_SATELLITES]}
+        frustumCulled={false}
         onClick={(e) => {
           e.stopPropagation();
-          if (e.instanceId === undefined) return;
+          if (e.delta > 8 || e.instanceId === undefined) return;
           const key = instanceKeysRef.current[e.instanceId];
           const sat = key ? sceneBuffer.satellites.get(key) : undefined;
           if (sat) {
@@ -551,24 +706,18 @@ export function ProcessSatellites(): JSX.Element {
             });
           }
         }}
+        onPointerOver={(e) => {
+          e.stopPropagation();
+          handleHoverInstance(e.instanceId);
+        }}
         onPointerMove={(e) => {
           e.stopPropagation();
-          if (e.instanceId === undefined) return;
-          const key = instanceKeysRef.current[e.instanceId];
-          if (key && key !== hoveredKey) {
-            setHoveredKey(key);
-            document.body.style.cursor = 'pointer';
-          }
+          handleHoverInstance(e.instanceId);
         }}
         onPointerOut={() => {
-          if (hoveredKey !== null) {
-            setHoveredKey(null);
-            document.body.style.cursor = 'auto';
-          }
+          clearHoverTargetByKind('process');
         }}
-      >
-        <meshBasicMaterial color="#ffffff" toneMapped={false} />
-      </instancedMesh>
+      />
 
       {/* Satellite equatorial glowing rings */}
       <instancedMesh
@@ -621,27 +770,32 @@ export function ProcessSatellites(): JSX.Element {
         />
       </instancedMesh>
 
-      {/* Crisp floating labels for active galaxy (or selected/hovered in universe view) */}
+      {/* Crisp floating labels for active galaxy (suppresses duplicate pill when hovered) */}
       {!cinematicHidden &&
-        labeledSatellites.map((entry) => (
-          <SatelliteLabel
-            key={entry.satKeyStr}
-            satKeyStr={entry.satKeyStr}
-            hostId={entry.hostId}
-            process={entry.process}
-            isSelected={selectedSatKey === entry.satKeyStr}
-            isHovered={hoveredKey === entry.satKeyStr}
-            isFavorite={favoriteLowerSet.has(entry.process.name.toLowerCase())}
-            isIncomingCollision={
-              (entry.hostId === activeHostId &&
-                killingPids[entry.process.pid] === 'incoming') ||
-              Boolean(
-                sceneBuffer.activeCollisions.get(entry.satKeyStr) &&
-                  !sceneBuffer.activeCollisions.get(entry.satKeyStr)?.impacted,
-              )
-            }
-          />
-        ))}
+        labeledSatellites.map((entry) => {
+          const isIncomingCollision =
+            (entry.hostId === activeHostId &&
+              killingPids[entry.process.pid] === 'incoming') ||
+            Boolean(
+              sceneBuffer.activeCollisions.get(entry.satKeyStr) &&
+                !sceneBuffer.activeCollisions.get(entry.satKeyStr)?.impacted,
+            );
+          if (hoveredKey === entry.satKeyStr && !isIncomingCollision) {
+            return null;
+          }
+          return (
+            <SatelliteLabel
+              key={entry.satKeyStr}
+              satKeyStr={entry.satKeyStr}
+              hostId={entry.hostId}
+              process={entry.process}
+              isSelected={selectedSatKey === entry.satKeyStr}
+              isHovered={hoveredKey === entry.satKeyStr}
+              isFavorite={favoriteLowerSet.has(entry.process.name.toLowerCase())}
+              isIncomingCollision={isIncomingCollision}
+            />
+          );
+        })}
     </group>
   );
 }

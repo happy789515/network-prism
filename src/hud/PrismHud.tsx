@@ -1,19 +1,31 @@
 import { useEffect, useRef } from 'react';
-import { Disc3, History, RotateCcw, ShieldOff, X } from 'lucide-react';
+import {
+  ArrowDownLeft,
+  ArrowUpRight,
+  Disc3,
+  FolderOpen,
+  History,
+  RotateCcw,
+  ShieldOff,
+  X,
+} from 'lucide-react';
 import { LOCAL_HOST_ID } from '../types/network';
+import { useFileTransferStore } from '../store/useFileTransferStore';
 import { usePrismStore } from '../store/usePrismStore';
+import { useSettingsStore } from '../store/useSettingsStore';
 import { ControlDock } from './ControlDock';
 import { ElevationBanner } from './ElevationBanner';
 import { FavoritesBar } from './FavoritesBar';
+import { FileTransferDrawer } from './FileTransferDrawer';
 import { FilterPanel } from './FilterPanel';
 import { GalaxySwitcherBar } from './GalaxySwitcherBar';
 import { HostRegisterModal } from './HostRegisterModal';
-import { formatReplayOffset } from './hudUtils';
+import { formatReplayOffset, formatTotalBytes } from './hudUtils';
 import { NodeInspector } from './NodeInspector';
+import { SettingsModal } from './SettingsModal';
 import { TimelineScrubberBar } from './TimelineScrubberBar';
 import { TopTelemetryBar } from './TopTelemetryBar';
-
-const CINEMATIC_IDLE_TIMEOUT_MS = 5000;
+import { TransferQueueDock } from './TransferQueueDock';
 
 export function PrismHud(): JSX.Element {
   const hudRef = useRef<HTMLDivElement>(null);
@@ -36,6 +48,19 @@ export function PrismHud(): JSX.Element {
   const paused = usePrismStore((s) => s.paused);
   const dvrSpeed = usePrismStore((s) => s.dvrSpeed);
   const dvrSnapshot = usePrismStore((s) => s.dvrSnapshot);
+
+  const drawerOpen = useFileTransferStore((s) => s.drawerOpen);
+  const drawerMinimized = useFileTransferStore((s) => s.drawerMinimized);
+  const lastCompletedTransfer = useFileTransferStore((s) => s.lastCompletedTransfer);
+  const initTransferListener = useFileTransferStore((s) => s.initTransferListener);
+  const clearCompletedToast = useFileTransferStore((s) => s.clearCompletedToast);
+  const openLocalFolder = useFileTransferStore((s) => s.openLocalFolder);
+
+  const cinematicAutoHide = useSettingsStore((s) => s.cinematicAutoHide);
+  const cinematicIdleSec = useSettingsStore((s) => s.cinematicIdleSec);
+  const settingsOpen = useSettingsStore((s) => s.settingsOpen);
+
+  const fileDrawerExpanded = drawerOpen && !drawerMinimized;
 
   const blockedCount = Object.keys(blockedIps).length;
   const isReplay = dvrMode === 'replay';
@@ -62,11 +87,30 @@ export function PrismHud(): JSX.Element {
   }, [lastBlockResult, clearBlockResult]);
 
   useEffect(() => {
-    if (!cinematicMode || hostRegisterOpen) {
+    void initTransferListener();
+  }, [initTransferListener]);
+
+  useEffect(() => {
+    if (!lastCompletedTransfer) return;
+    const timerId = setTimeout(() => {
+      clearCompletedToast();
+    }, 7500);
+    return () => clearTimeout(timerId);
+  }, [lastCompletedTransfer, clearCompletedToast]);
+
+  useEffect(() => {
+    if (
+      !cinematicMode ||
+      !cinematicAutoHide ||
+      hostRegisterOpen ||
+      settingsOpen ||
+      fileDrawerExpanded
+    ) {
       setCinematicHidden(false);
       return;
     }
 
+    const idleTimeoutMs = Math.max(1000, cinematicIdleSec * 1000);
     let timerId: ReturnType<typeof setTimeout> | null = null;
 
     const armIdleTimer = () => {
@@ -82,7 +126,7 @@ export function PrismHud(): JSX.Element {
           document.activeElement.blur();
         }
         setCinematicHidden(true);
-      }, CINEMATIC_IDLE_TIMEOUT_MS);
+      }, idleTimeoutMs);
     };
 
     const handleWakeAndReset = () => {
@@ -112,7 +156,15 @@ export function PrismHud(): JSX.Element {
       window.removeEventListener('keydown', handleWakeAndReset, { capture: true });
       window.removeEventListener('wheel', handleWheel, { capture: true });
     };
-  }, [cinematicMode, hostRegisterOpen, setCinematicHidden]);
+  }, [
+    cinematicMode,
+    cinematicAutoHide,
+    cinematicIdleSec,
+    hostRegisterOpen,
+    settingsOpen,
+    fileDrawerExpanded,
+    setCinematicHidden,
+  ]);
 
   const killHostLabel =
     lastKillResult?.hostId && lastKillResult.hostId !== LOCAL_HOST_ID
@@ -154,7 +206,7 @@ export function PrismHud(): JSX.Element {
         }`}
       >
         {/* Top Telemetry + Galaxy Switcher + Pinned Favorites Bar + Elevation Fallback Notice + Temporal Chip + Result Toasts */}
-        <div className="flex flex-col">
+        <div className="shrink-0 flex flex-col">
           <TopTelemetryBar />
           <GalaxySwitcherBar />
           <FavoritesBar />
@@ -296,16 +348,87 @@ export function PrismHud(): JSX.Element {
               </button>
             </div>
           )}
+
+          {lastCompletedTransfer && (
+            <div
+              role="status"
+              className={`pointer-events-auto mx-auto mt-2 w-full max-w-xl rounded-xl backdrop-blur-md border px-3.5 py-2.5 flex items-center justify-between gap-3 transition-all ${
+                lastCompletedTransfer.direction === 'upload'
+                  ? 'bg-slate-950/88 border-emerald-400/50 shadow-[0_0_24px_rgba(52,211,153,0.24)]'
+                  : 'bg-slate-950/88 border-amber-400/50 shadow-[0_0_24px_rgba(250,204,21,0.22)]'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span
+                  className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${
+                    lastCompletedTransfer.direction === 'upload'
+                      ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
+                      : 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+                  }`}
+                >
+                  {lastCompletedTransfer.direction === 'upload' ? (
+                    <ArrowUpRight className="h-4 w-4" />
+                  ) : (
+                    <ArrowDownLeft className="h-4 w-4" />
+                  )}
+                </span>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
+                    <span className="truncate">{lastCompletedTransfer.fileName}</span>
+                    <span className="rounded border border-cyan-500/35 bg-cyan-500/15 px-1.5 py-0 font-mono text-[10px] text-cyan-200 shrink-0">
+                      {lastCompletedTransfer.hostLabel}
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-400 tabular-nums shrink-0">
+                      {formatTotalBytes(lastCompletedTransfer.totalBytes)}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-300 leading-snug mt-0.5 truncate">
+                    {lastCompletedTransfer.direction === 'upload'
+                      ? `업로드 완료 → ${lastCompletedTransfer.remotePath}`
+                      : `다운로드 완료 → ${lastCompletedTransfer.localPath}`}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {lastCompletedTransfer.direction === 'download' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void openLocalFolder(lastCompletedTransfer.localPath);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-cyan-400/50 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-100 hover:bg-cyan-500/25 transition"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    <span>로컬 폴더 열기</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={clearCompletedToast}
+                  aria-label="전송 완료 알림 닫기"
+                  className="rounded-md p-1 text-slate-400 hover:bg-slate-800/70 hover:text-slate-100 transition"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
-        {/* Middle Floating Panels: Left Filter & Warp, Right Slide-in Node Inspector */}
+        {/* Middle Floating Panels: Left Filter & Warp, Right Node Inspector or File Transfer Drawer */}
         <div className="flex-1 min-h-0 flex items-start justify-between gap-3 py-3">
-          <FilterPanel />
-          <NodeInspector />
+          <div className="h-full min-h-0 flex items-start">
+            <FilterPanel />
+          </div>
+          <div className="h-full min-h-0 flex items-start justify-end gap-2.5">
+            {!fileDrawerExpanded && <NodeInspector />}
+            <FileTransferDrawer />
+          </div>
         </div>
 
-        {/* Bottom Capture Mode & Simulation Preset Dock + Action Pills */}
-        <div className="flex flex-col items-center gap-2">
+        {/* Bottom Capture Mode & Simulation Preset Dock + Action Pills + Transfer Queue Dock */}
+        <div className="shrink-0 flex flex-col items-center gap-2">
+          <TransferQueueDock />
           {((status.mode === 'simulation' && killedMockCount > 0) ||
             blockedCount > 0) && (
             <div className="flex flex-wrap items-center justify-center gap-2">
@@ -345,6 +468,7 @@ export function PrismHud(): JSX.Element {
       </div>
 
       <HostRegisterModal />
+      <SettingsModal />
     </>
   );
 }

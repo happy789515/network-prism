@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import { Html } from '@react-three/drei';
 import * as THREE from 'three';
@@ -9,6 +9,13 @@ import {
 } from '../types/network';
 import { sceneBuffer } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
+import { useSettingsStore } from '../store/useSettingsStore';
+import {
+  clearHoverTarget,
+  hoverLiveState,
+  setHoverTarget,
+  updateHoverLiveTransform,
+} from './hoverTargetState';
 
 const REFERENCE_ORBIT_RADII = [8, 12, 16] as const;
 
@@ -190,6 +197,84 @@ const CHRONO_INNER_FRAGMENT_SHADER = /* glsl */ `
   }
 `;
 
+const TRANSFER_RING_INNER_RADIUS = 4.68;
+const TRANSFER_RING_OUTER_RADIUS = 5.28;
+
+const TRANSFER_PROGRESS_FRAGMENT_SHADER = /* glsl */ `
+  uniform float uTime;
+  uniform float uMix;
+  uniform float uProgress;
+  uniform float uVerifying;
+  uniform vec3 uColorA;
+  uniform vec3 uColorB;
+
+  varying vec2 vLocalPos;
+
+  void main() {
+    if (uMix <= 0.004) discard;
+
+    float r = length(vLocalPos);
+    float radial = clamp((r - 4.68) / 0.60, 0.0, 1.0);
+    float edgeSoft = smoothstep(0.0, 0.08, radial) * (1.0 - smoothstep(0.92, 1.0, radial));
+
+    // Start 0% at front (+Z when rotated PI/2 around X -> angle = PI/2) and sweep clockwise
+    float angle = atan(vLocalPos.y, vLocalPos.x) - 1.57079632679;
+    float normAngle = fract(angle / 6.28318530718);
+
+    // 48 subtle orbital capacity ticks around full 360 deg
+    float phase48 = abs(fract(normAngle * 48.0) - 0.5) * 2.0;
+    float trackTicks = (1.0 - smoothstep(0.22, 0.42, phase48))
+                     * smoothstep(0.18, 0.30, radial)
+                     * (1.0 - smoothstep(0.70, 0.82, radial));
+    float innerRail = exp(-pow((radial - 0.12) * 18.0, 2.0)) * 0.52;
+    float outerRail = exp(-pow((radial - 0.88) * 18.0, 2.0)) * 0.62;
+    float trackMask = (trackTicks * 0.32 + innerRail * 0.45 + outerRail * 0.45);
+
+    // Active filled progress arc (0 -> uProgress), closing seamlessly at 100%
+    float clampedProg = clamp(uProgress, 0.0, 1.0);
+    float rawArcFill = (1.0 - smoothstep(max(0.0, clampedProg - 0.014), clampedProg + 0.004, normAngle))
+                     * step(0.001, clampedProg);
+    float arcFill = mix(rawArcFill, 1.0, smoothstep(0.985, 0.999, clampedProg));
+    float bandCore = smoothstep(0.16, 0.36, radial) * (1.0 - smoothstep(0.64, 0.84, radial));
+    float bandGlow = sin(radial * 3.14159265);
+
+    // Travelling energy shimmer along the filled portion
+    float travelWave = 0.78 + 0.28 * sin((normAngle * 14.0 - uTime * 2.6) * 6.2831853);
+    float filledBand = arcFill * (bandCore * 1.15 + bandGlow * 0.48) * travelWave;
+
+    // Bright comet tip right at the progress head
+    float tipDist = abs(normAngle - clampedProg);
+    tipDist = min(tipDist, 1.0 - tipDist);
+    float tipGlow = exp(-pow(tipDist * 38.0, 2.0))
+                  * bandGlow
+                  * step(0.005, clampedProg)
+                  * (1.0 - smoothstep(0.985, 1.0, clampedProg) * 0.5);
+
+    // Verifying (SHA-256) twin orbital scanner sweep
+    float scanAngleA = fract(normAngle - uTime * 0.95);
+    float scanDistA = min(scanAngleA, 1.0 - scanAngleA);
+    float scanAngleB = fract(normAngle - uTime * 0.95 + 0.5);
+    float scanDistB = min(scanAngleB, 1.0 - scanAngleB);
+    float verifySweep = uVerifying
+                      * (exp(-scanDistA * 18.0) + exp(-scanDistB * 18.0))
+                      * bandGlow * 1.15;
+
+    vec3 arcGrad = mix(uColorA, uColorB, clamp(normAngle / max(clampedProg, 0.05), 0.0, 1.0));
+    vec3 trackColor = mix(uColorA, uColorB, 0.35) * 0.42;
+    vec3 tipColor = vec3(2.4, 2.5, 2.7);
+
+    vec3 hdr = trackColor * trackMask
+             + arcGrad * filledBand
+             + tipColor * tipGlow * 1.25
+             + mix(uColorB, tipColor, 0.45) * verifySweep;
+
+    float alpha = clamp((trackMask * 0.48 + filledBand * 0.85 + tipGlow * 0.95 + verifySweep * 0.75) * edgeSoft * uMix, 0.0, 1.0);
+    if (alpha <= 0.003) discard;
+
+    gl_FragColor = vec4(hdr * uMix, alpha);
+  }
+`;
+
 interface GalaxyTheme {
   inner: [number, number, number];
   core: [number, number, number];
@@ -279,29 +364,42 @@ function getHealthDotClass(health: HostConnectionHealth): string {
 interface GalaxyCoreStarProps {
   host: HostInfoDto;
   sphereGeometry: THREE.SphereGeometry;
+  hitSphereGeometry: THREE.SphereGeometry;
+  hitMaterial: THREE.MeshBasicMaterial;
   coronaGeometry: THREE.SphereGeometry;
   reticleGeometry: THREE.RingGeometry;
+  transferRingGeometry: THREE.RingGeometry;
   referenceRingGeometries: THREE.TorusGeometry[];
 }
 
 function GalaxyCoreStar({
   host,
   sphereGeometry,
+  hitSphereGeometry,
+  hitMaterial,
   coronaGeometry,
   reticleGeometry,
+  transferRingGeometry,
   referenceRingGeometries,
 }: GalaxyCoreStarProps): JSX.Element {
   const isLocal = host.hostId === LOCAL_HOST_ID;
+  const hoverId = `core:${host.hostId}`;
 
+  const coreMeshRef = useRef<THREE.Mesh>(null);
+  const hitSphereRef = useRef<THREE.Mesh>(null);
   const coronaMeshRef = useRef<THREE.Mesh>(null);
   const ringRef = useRef<THREE.Mesh>(null);
   const chronoGroupRef = useRef<THREE.Group>(null);
   const innerChronoRef = useRef<THREE.Mesh>(null);
+  const transferRingRef = useRef<THREE.Mesh>(null);
   const smoothPulseRef = useRef(0.2);
+  const hoverBoostRef = useRef(0);
   const coreTimeRef = useRef(0);
   const chronoMixRef = useRef(0);
   const chronoPausedRef = useRef(0);
-  const [hovered, setHovered] = useState(false);
+  const transferMixRef = useRef(0);
+  const transferProgressRef = useRef(0);
+  const transferVerifyRef = useRef(0);
 
   const selectedNode = usePrismStore((s) => s.selectedNode);
   const activeHostId = usePrismStore((s) => s.activeHostId);
@@ -395,9 +493,40 @@ function GalaxyCoreStar({
     };
   }, [isLocal]);
 
+  const transferRingAssets = useMemo(() => {
+    // Upload target (remote host) -> Electric Cyan to Emerald HDR
+    // Download target (My PC / local) -> Solar Gold to Neon Magenta HDR
+    const colorA = isLocal
+      ? new THREE.Vector3(2.55, 2.0, 0.22)
+      : new THREE.Vector3(0.0, 2.25, 2.55);
+    const colorB = isLocal
+      ? new THREE.Vector3(2.25, 0.85, 2.5)
+      : new THREE.Vector3(0.45, 2.35, 1.45);
+    const uniforms = {
+      uTime: { value: 0 },
+      uMix: { value: 0 },
+      uProgress: { value: 0 },
+      uVerifying: { value: 0 },
+      uColorA: { value: colorA },
+      uColorB: { value: colorB },
+    };
+    const material = new THREE.ShaderMaterial({
+      vertexShader: CHRONO_RING_VERTEX_SHADER,
+      fragmentShader: TRANSFER_PROGRESS_FRAGMENT_SHADER,
+      uniforms,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    return { uniforms, material };
+  }, [isLocal]);
+
   useEffect(() => {
     return () => {
-      document.body.style.cursor = 'auto';
+      clearHoverTarget(hoverId);
+      transferRingAssets.material.dispose();
       if (chronoAssets) {
         chronoAssets.outerGeo.dispose();
         chronoAssets.outerMat.dispose();
@@ -405,7 +534,7 @@ function GalaxyCoreStar({
         chronoAssets.innerMat.dispose();
       }
     };
-  }, [chronoAssets]);
+  }, [hoverId, chronoAssets, transferRingAssets]);
 
   useFrame((_, delta) => {
     const dt = Math.min(delta, 0.05);
@@ -424,22 +553,105 @@ function GalaxyCoreStar({
     const totalRate = summary ? summary.bytesInPerSec + summary.bytesOutPerSec : 0;
     const normalizedRate = Math.min(Math.log10(1 + totalRate) / 7.5, 1.25);
 
+    // Aggregate incoming file transfer progress for this receiving CoreStar (Zero-GC, Zero React state)
+    const wallNowSec = performance.now() / 1000;
+    let activeTransferCount = 0;
+    let progressSum = 0;
+    let hasVerifying = false;
+    let hasFreshCompleted = false;
+
+    const vfxEnabled = useSettingsStore.getState().transferVfxEnabled;
+    const transfers = vfxEnabled ? sceneBuffer.activeTransfers : null;
+    if (transfers && transfers.size > 0) {
+      for (const tr of transfers.values()) {
+        const isReceivingHere = isLocal
+          ? tr.direction === 'download'
+          : tr.direction === 'upload' && tr.hostId === host.hostId;
+        if (!isReceivingHere) continue;
+
+        if (
+          tr.status === 'queued' ||
+          tr.status === 'transferring' ||
+          tr.status === 'verifying'
+        ) {
+          activeTransferCount += 1;
+          progressSum += Math.max(0, Math.min(1, tr.progress));
+          if (tr.status === 'verifying') {
+            hasVerifying = true;
+          }
+        } else if (
+          tr.status === 'completed' &&
+          tr.completedAtSec !== null &&
+          wallNowSec - tr.completedAtSec < 0.55
+        ) {
+          hasFreshCompleted = true;
+        }
+      }
+    }
+
+    const transferActive = activeTransferCount > 0 || hasFreshCompleted;
+    const targetTransferMix = transferActive ? 1.0 : 0.0;
+    const targetTransferProg =
+      activeTransferCount > 0
+        ? progressSum / activeTransferCount
+        : hasFreshCompleted
+          ? 1.0
+          : transferProgressRef.current;
+
+    transferMixRef.current = THREE.MathUtils.lerp(
+      transferMixRef.current,
+      targetTransferMix,
+      1 - Math.exp(-dt * (transferActive ? 7.5 : 4.2)),
+    );
+    if (transferMixRef.current < 0.004 && !transferActive) {
+      transferProgressRef.current = 0;
+    } else {
+      transferProgressRef.current = THREE.MathUtils.lerp(
+        transferProgressRef.current,
+        targetTransferProg,
+        1 - Math.exp(-dt * 9.0),
+      );
+    }
+    transferVerifyRef.current = THREE.MathUtils.lerp(
+      transferVerifyRef.current,
+      hasVerifying ? 1.0 : 0.0,
+      1 - Math.exp(-dt * 8.0),
+    );
+
+    if (transferRingRef.current) {
+      const ringVisible = transferMixRef.current > 0.005;
+      transferRingRef.current.visible = ringVisible;
+      if (ringVisible) {
+        transferRingAssets.uniforms.uTime.value = coreTime;
+        transferRingAssets.uniforms.uMix.value = transferMixRef.current;
+        transferRingAssets.uniforms.uProgress.value = transferProgressRef.current;
+        transferRingAssets.uniforms.uVerifying.value = transferVerifyRef.current;
+      }
+    }
+
     smoothPulseRef.current = THREE.MathUtils.lerp(
       smoothPulseRef.current,
-      theme.dimmed ? 0.05 : 0.15 + normalizedRate * 0.85,
+      (theme.dimmed ? 0.05 : 0.15 + normalizedRate * 0.85) + transferMixRef.current * 0.28,
       1 - Math.exp(-dt * 4.5),
     );
 
     const pulse = smoothPulseRef.current;
-    const baseHighlight = isSelected
-      ? 1.24
-      : hasOtherSelection
-        ? 0.68
-        : hovered
-          ? 1.14
+    const isHovered = hoverLiveState.current?.id === hoverId;
+    hoverBoostRef.current = THREE.MathUtils.lerp(
+      hoverBoostRef.current,
+      isHovered ? 1 : 0,
+      1 - Math.exp(-dt * 12),
+    );
+    const hoverBoost = hoverBoostRef.current;
+
+    const baseHighlight =
+      (isSelected
+        ? 1.24
+        : hasOtherSelection
+          ? 0.68
           : isActiveGalaxy
             ? 1.04
-            : 0.96;
+            : 0.96) + hoverBoost * 0.24;
     const highlightTarget = theme.dimmed ? baseHighlight * 0.58 : baseHighlight;
 
     coreUniforms.uTime.value = coreTime;
@@ -454,8 +666,28 @@ function GalaxyCoreStar({
     coronaUniforms.uPulse.value = pulse;
     coronaUniforms.uHighlight.value = coreUniforms.uHighlight.value;
 
+    const coreScale = 1 + hoverBoost * 0.11;
+    if (coreMeshRef.current) {
+      coreMeshRef.current.scale.setScalar(coreScale);
+    }
+
+    if (hitSphereRef.current) {
+      const hitScale = sceneBuffer.viewMode === 'universe' ? 1.85 : 1.0;
+      hitSphereRef.current.scale.setScalar(hitScale);
+    }
+
+    if (isHovered) {
+      updateHoverLiveTransform(
+        hoverId,
+        host.galaxyOrigin[0],
+        host.galaxyOrigin[1],
+        host.galaxyOrigin[2],
+        2.65 * coreScale,
+      );
+    }
+
     if (coronaMeshRef.current) {
-      const coronaScale = 1 + Math.sin(coreTime * 2.1) * 0.025 + pulse * 0.08;
+      const coronaScale = 1 + Math.sin(coreTime * 2.1) * 0.025 + pulse * 0.08 + hoverBoost * 0.12;
       coronaMeshRef.current.scale.setScalar(coronaScale);
     }
 
@@ -525,25 +757,8 @@ function GalaxyCoreStar({
         ))}
       </group>
 
-      {/* Photosphere core */}
-      <mesh
-        geometry={sphereGeometry}
-        onClick={(e) => {
-          e.stopPropagation();
-          const store = usePrismStore.getState();
-          store.selectNode({ kind: 'core', id: host.hostId, hostId: host.hostId });
-          store.focusGalaxy(host.hostId);
-        }}
-        onPointerOver={(e) => {
-          e.stopPropagation();
-          setHovered(true);
-          document.body.style.cursor = 'pointer';
-        }}
-        onPointerOut={() => {
-          setHovered(false);
-          document.body.style.cursor = 'auto';
-        }}
-      >
+      {/* Photosphere core (visual only; raycast handled by expanded hit sphere) */}
+      <mesh ref={coreMeshRef} geometry={sphereGeometry} raycast={() => null}>
         <shaderMaterial
           vertexShader={CORE_VERTEX_SHADER}
           fragmentShader={CORE_FRAGMENT_SHADER}
@@ -551,6 +766,40 @@ function GalaxyCoreStar({
           toneMapped={false}
         />
       </mesh>
+
+      {/* Expanded invisible hit sphere (~1.73x core radius, covering corona; scales 1.85x in Universe view) */}
+      <mesh
+        ref={hitSphereRef}
+        geometry={hitSphereGeometry}
+        material={hitMaterial}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (e.delta > 8) return;
+          const store = usePrismStore.getState();
+          store.selectNode({ kind: 'core', id: host.hostId, hostId: host.hostId });
+          store.focusGalaxy(host.hostId);
+        }}
+        onPointerOver={(e) => {
+          e.stopPropagation();
+          setHoverTarget({
+            id: hoverId,
+            kind: 'core',
+            bufferKey: host.hostId,
+            hostId: host.hostId,
+            label: host.label,
+            sublabel: `${osLabel} · ${host.health.toUpperCase()}`,
+            badge: 'CORE STAR',
+            accentHex: theme.reticleSelected,
+            x: host.galaxyOrigin[0],
+            y: host.galaxyOrigin[1],
+            z: host.galaxyOrigin[2],
+            visualRadius: 2.65,
+          });
+        }}
+        onPointerOut={() => {
+          clearHoverTarget(hoverId);
+        }}
+      />
 
       {/* Outer Fresnel corona aura */}
       <mesh ref={coronaMeshRef} geometry={coronaGeometry} raycast={() => null}>
@@ -566,8 +815,8 @@ function GalaxyCoreStar({
         />
       </mesh>
 
-      {/* Selection / hover orbital reticle */}
-      {(isSelected || hovered) && (
+      {/* Selection orbital reticle */}
+      {isSelected && (
         <mesh
           ref={ringRef}
           geometry={reticleGeometry}
@@ -575,15 +824,25 @@ function GalaxyCoreStar({
           raycast={() => null}
         >
           <meshBasicMaterial
-            color={isSelected ? theme.reticleSelected : theme.reticleHover}
+            color={theme.reticleSelected}
             transparent
-            opacity={isSelected ? 0.85 : 0.45}
+            opacity={0.85}
             side={THREE.DoubleSide}
             depthWrite={false}
             toneMapped={false}
           />
         </mesh>
       )}
+
+      {/* Orbital Transfer Progress Ring (0% -> 100% HDR arc around receiving CoreStar) */}
+      <mesh
+        ref={transferRingRef}
+        geometry={transferRingGeometry}
+        material={transferRingAssets.material}
+        rotation={[Math.PI / 2, 0, 0]}
+        visible={false}
+        raycast={() => null}
+      />
 
       {/* Holographic Chrono-Ring VFX (ONLY on 'local' during DVR replay / time-freeze) */}
       {chronoAssets && (
@@ -645,15 +904,30 @@ export function CoreStar(): JSX.Element {
 
   const sharedAssets = useMemo(() => {
     const sphereGeometry = new THREE.SphereGeometry(2.05, 48, 48);
+    const hitSphereGeometry = new THREE.SphereGeometry(3.55, 16, 16);
+    const hitMaterial = new THREE.MeshBasicMaterial({
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      colorWrite: false,
+    });
     const coronaGeometry = new THREE.SphereGeometry(3.15, 32, 32);
     const reticleGeometry = new THREE.RingGeometry(3.45, 3.62, 64);
+    const transferRingGeometry = new THREE.RingGeometry(
+      TRANSFER_RING_INNER_RADIUS,
+      TRANSFER_RING_OUTER_RADIUS,
+      96,
+    );
     const referenceRingGeometries = REFERENCE_ORBIT_RADII.map(
       (r) => new THREE.TorusGeometry(r, 0.018, 6, 128),
     );
     return {
       sphereGeometry,
+      hitSphereGeometry,
+      hitMaterial,
       coronaGeometry,
       reticleGeometry,
+      transferRingGeometry,
       referenceRingGeometries,
     };
   }, []);
@@ -661,8 +935,11 @@ export function CoreStar(): JSX.Element {
   useEffect(() => {
     return () => {
       sharedAssets.sphereGeometry.dispose();
+      sharedAssets.hitSphereGeometry.dispose();
+      sharedAssets.hitMaterial.dispose();
       sharedAssets.coronaGeometry.dispose();
       sharedAssets.reticleGeometry.dispose();
+      sharedAssets.transferRingGeometry.dispose();
       for (let i = 0; i < sharedAssets.referenceRingGeometries.length; i += 1) {
         sharedAssets.referenceRingGeometries[i].dispose();
       }
@@ -676,8 +953,11 @@ export function CoreStar(): JSX.Element {
           key={host.hostId}
           host={host}
           sphereGeometry={sharedAssets.sphereGeometry}
+          hitSphereGeometry={sharedAssets.hitSphereGeometry}
+          hitMaterial={sharedAssets.hitMaterial}
           coronaGeometry={sharedAssets.coronaGeometry}
           reticleGeometry={sharedAssets.reticleGeometry}
+          transferRingGeometry={sharedAssets.transferRingGeometry}
           referenceRingGeometries={sharedAssets.referenceRingGeometries}
         />
       ))}

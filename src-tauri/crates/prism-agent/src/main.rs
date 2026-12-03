@@ -18,13 +18,26 @@ use prism_core::firewall::{
 };
 use prism_core::mapper::{HostResolver, ProcessMapper};
 use prism_core::models::{
-    now_epoch_ms, BlockIpResultDto, HostOs, KillProcessResultDto, PacketDirection, PacketTickBatch,
-    ProtocolKind, RawPacketMeta, SimulationPreset,
+    now_epoch_ms, BlockIpResultDto, FileConflictPolicy, HostOs, KillProcessResultDto,
+    PacketDirection, PacketTickBatch, ProtocolKind, RawPacketMeta, RemoteDirListingDto,
+    RemoteFileEntryDto, SimulationPreset, TransferTransport,
 };
-use prism_core::protocol::{constant_time_eq, AgentClientMessage, AgentServerMessage};
+use prism_core::protocol::{
+    constant_time_eq, decode_file_chunk_frame, encode_file_chunk_frame, AgentClientMessage,
+    AgentServerMessage,
+};
+use prism_core::transfer::{
+    compute_fs_parent_path, display_clean_path, encode_hex_lower, finalize_part_file,
+    metadata_to_entry_dto, part_temp_path, resolve_conflict_fs_path, resolve_sandboxed_path,
+    sort_remote_entries, validate_single_entry_name, DEFAULT_TRANSFER_CHUNK_SIZE,
+    MAX_IN_FLIGHT_CHUNKS, MAX_TRANSFER_CHUNK_SIZE,
+};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, Notify};
 use tokio_tungstenite::accept_hdr_async;
@@ -97,6 +110,14 @@ struct Cli {
     /// Disable remote process kill and IP block control commands (read-only telemetry)
     #[arg(long, default_value_t = false)]
     disable_control: bool,
+
+    /// Disable remote file listing, upload, and download commands
+    #[arg(long, default_value_t = false)]
+    disable_file_transfer: bool,
+
+    /// Restrict remote file transfer operations strictly inside this root directory
+    #[arg(long)]
+    file_root: Option<PathBuf>,
 }
 
 fn default_host_id() -> String {
@@ -569,9 +590,63 @@ struct AgentConfig {
     os: HostOs,
     token: String,
     allow_control: bool,
+    allow_file_transfer: bool,
+    file_root: Option<PathBuf>,
     simulated: bool,
     host_ips: Vec<String>,
     bound_interface_ip: Option<Ipv4Addr>,
+}
+
+struct ActiveAgentUpload {
+    part_path: PathBuf,
+    final_path: PathBuf,
+    overwrite: bool,
+    file: Option<tokio::fs::File>,
+    hasher: Sha256,
+    received_bytes: u64,
+    expected_bytes: u64,
+    finalized: bool,
+}
+
+impl Drop for ActiveAgentUpload {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.finalized {
+            let _ = std::fs::remove_file(&self.part_path);
+        }
+    }
+}
+
+struct ActiveAgentDownload {
+    cancel: CancelSignal,
+    ack_tx: mpsc::UnboundedSender<u64>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ActiveAgentDownload {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.task.abort();
+    }
+}
+
+struct ConnectionTransferState {
+    uploads: HashMap<String, ActiveAgentUpload>,
+    downloads: HashMap<String, ActiveAgentDownload>,
+}
+
+impl ConnectionTransferState {
+    fn new() -> Self {
+        Self {
+            uploads: HashMap::new(),
+            downloads: HashMap::new(),
+        }
+    }
+
+    async fn cleanup_all(&mut self) {
+        self.uploads.clear();
+        self.downloads.clear();
+    }
 }
 
 struct AgentState {
@@ -595,6 +670,8 @@ impl AgentState {
         mode: CliCaptureMode,
         preset: SimulationPreset,
         allow_control: bool,
+        allow_file_transfer: bool,
+        file_root: Option<PathBuf>,
     ) -> Result<Arc<Self>, String> {
         let (packet_tx, mut raw_packet_rx) = mpsc::channel::<RawPacketMeta>(8192);
         let (filtered_packet_tx, packet_rx) = mpsc::channel::<RawPacketMeta>(8192);
@@ -715,6 +792,8 @@ impl AgentState {
                 os: detect_os(),
                 token,
                 allow_control,
+                allow_file_transfer,
+                file_root,
                 simulated,
                 host_ips,
                 bound_interface_ip: bound_ip,
@@ -745,16 +824,24 @@ impl AgentState {
             host_ips: self.config.host_ips.clone(),
             simulated: self.config.simulated,
             allow_control: self.config.allow_control,
+            allow_file_transfer: self.config.allow_file_transfer,
             blocked_ips,
         }
     }
 
-    async fn handle_client_message(&self, msg: AgentClientMessage) -> AgentServerMessage {
+    async fn handle_client_message(
+        &self,
+        msg: AgentClientMessage,
+        transfers: &mut ConnectionTransferState,
+        outbound_tx: &mpsc::Sender<Message>,
+    ) -> Option<AgentServerMessage> {
         match msg {
-            AgentClientMessage::Ping { timestamp_ms } => AgentServerMessage::Pong { timestamp_ms },
+            AgentClientMessage::Ping { timestamp_ms } => {
+                Some(AgentServerMessage::Pong { timestamp_ms })
+            }
             AgentClientMessage::KillProcess { request_id, pid } => {
                 let result = self.dispatch_kill_process(pid).await;
-                AgentServerMessage::KillProcessResult { request_id, result }
+                Some(AgentServerMessage::KillProcessResult { request_id, result })
             }
             AgentClientMessage::BlockIp {
                 request_id,
@@ -765,19 +852,677 @@ impl AgentState {
                 let result = self
                     .dispatch_block_ip(ip, hostname, primary_protocol)
                     .await;
-                AgentServerMessage::BlockIpResult { request_id, result }
+                Some(AgentServerMessage::BlockIpResult { request_id, result })
             }
             AgentClientMessage::UnblockIp { request_id, ip } => {
                 let result = self.dispatch_unblock_ip(ip).await;
-                AgentServerMessage::UnblockIpResult { request_id, result }
+                Some(AgentServerMessage::UnblockIpResult { request_id, result })
             }
             AgentClientMessage::ClearBlockedIps { request_id } => {
                 let results = self.dispatch_clear_blocked_ips().await;
-                AgentServerMessage::ClearBlockedIpsResult {
+                Some(AgentServerMessage::ClearBlockedIpsResult {
                     request_id,
                     results,
+                })
+            }
+            AgentClientMessage::ListDir { request_id, path } => {
+                Some(self.dispatch_list_dir(request_id, path).await)
+            }
+            AgentClientMessage::CreateDir {
+                request_id,
+                parent_path,
+                name,
+            } => Some(self.dispatch_create_dir(request_id, parent_path, name).await),
+            AgentClientMessage::UploadStart {
+                request_id,
+                transfer_id,
+                remote_dir,
+                file_name,
+                total_bytes,
+                conflict_policy,
+            } => Some(
+                self.dispatch_upload_start(
+                    request_id,
+                    transfer_id,
+                    remote_dir,
+                    file_name,
+                    total_bytes,
+                    conflict_policy,
+                    transfers,
+                )
+                .await,
+            ),
+            AgentClientMessage::UploadFinish {
+                request_id,
+                transfer_id,
+                sha256,
+            } => Some(
+                self.dispatch_upload_finish(request_id, transfer_id, sha256, transfers)
+                    .await,
+            ),
+            AgentClientMessage::DownloadStart {
+                request_id,
+                transfer_id,
+                remote_path,
+                chunk_size,
+            } => Some(
+                self.dispatch_download_start(
+                    request_id,
+                    transfer_id,
+                    remote_path,
+                    chunk_size,
+                    transfers,
+                    outbound_tx.clone(),
+                )
+                .await,
+            ),
+            AgentClientMessage::TransferAck {
+                transfer_id, seq, ..
+            } => {
+                if let Some(dl) = transfers.downloads.get(&transfer_id) {
+                    let _ = dl.ack_tx.send(seq);
+                }
+                None
+            }
+            AgentClientMessage::CancelTransfer { transfer_id } => {
+                if let Some(upload) = transfers.uploads.remove(&transfer_id) {
+                    let received = upload.received_bytes;
+                    drop(upload);
+                    return Some(AgentServerMessage::TransferDone {
+                        request_id: None,
+                        transfer_id,
+                        ok: false,
+                        remote_path: None,
+                        sha256: None,
+                        total_bytes: received,
+                        error: Some("cancelled".to_string()),
+                    });
+                }
+                if let Some(dl) = transfers.downloads.remove(&transfer_id) {
+                    dl.cancel.cancel();
+                }
+                None
+            }
+        }
+    }
+
+    async fn handle_binary_chunk(
+        &self,
+        raw: &[u8],
+        transfers: &mut ConnectionTransferState,
+    ) -> Option<AgentServerMessage> {
+        let (transfer_id, seq, payload) = match decode_file_chunk_frame(raw) {
+            Ok(parts) => parts,
+            Err(_) => return None,
+        };
+        let Some(upload) = transfers.uploads.get_mut(transfer_id) else {
+            return None;
+        };
+        let write_res = match upload.file.as_mut() {
+            Some(f) => f.write_all(payload).await,
+            None => Err(std::io::Error::other("upload file handle closed")),
+        };
+        if let Err(err) = write_res {
+            let tid = transfer_id.to_string();
+            let _ = transfers.uploads.remove(&tid);
+            return Some(AgentServerMessage::TransferDone {
+                request_id: None,
+                transfer_id: tid,
+                ok: false,
+                remote_path: None,
+                sha256: None,
+                total_bytes: 0,
+                error: Some(format!("원격 파일 쓰기 실패: {err}")),
+            });
+        }
+        upload.hasher.update(payload);
+        upload.received_bytes = upload.received_bytes.saturating_add(payload.len() as u64);
+        Some(AgentServerMessage::TransferAck {
+            transfer_id: transfer_id.to_string(),
+            seq,
+            received_bytes: upload.received_bytes,
+        })
+    }
+
+    async fn dispatch_list_dir(
+        &self,
+        request_id: String,
+        path: Option<String>,
+    ) -> AgentServerMessage {
+        if !self.config.allow_file_transfer {
+            return AgentServerMessage::ListDirResult {
+                request_id,
+                ok: false,
+                listing: None,
+                error: Some("이 에이전트는 파일 전송 기능이 비활성화되어 있습니다 (--disable-file-transfer).".to_string()),
+            };
+        }
+
+        let host_id = self.config.host_id.clone();
+        let file_root = self.config.file_root.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<RemoteDirListingDto, String> {
+            let dir_path = resolve_sandboxed_path(path.as_deref(), file_root.as_deref())?;
+            if !dir_path.is_dir() {
+                return Err(format!("디렉터리가 아닙니다: {}", display_clean_path(&dir_path)));
+            }
+            let read_dir = std::fs::read_dir(&dir_path)
+                .map_err(|e| format!("디렉터리 읽기 실패 ('{}'): {e}", display_clean_path(&dir_path)))?;
+            let mut entries = Vec::new();
+            for item in read_dir.flatten() {
+                let name = item.file_name().to_string_lossy().into_owned();
+                let entry_path = item.path();
+                if let Ok(meta) = std::fs::metadata(&entry_path) {
+                    entries.push(metadata_to_entry_dto(&entry_path, name, &meta));
                 }
             }
+            sort_remote_entries(&mut entries);
+            let parent_path = compute_fs_parent_path(&dir_path, file_root.as_deref());
+            let separator = std::path::MAIN_SEPARATOR.to_string();
+            Ok(RemoteDirListingDto {
+                host_id,
+                transport: TransferTransport::Agent,
+                current_path: display_clean_path(&dir_path),
+                parent_path,
+                separator,
+                entries,
+            })
+        })
+        .await
+        .map_err(|e| format!("디렉터리 목록 작업 실패: {e}"))
+        .and_then(|r| r);
+
+        match res {
+            Ok(listing) => AgentServerMessage::ListDirResult {
+                request_id,
+                ok: true,
+                listing: Some(listing),
+                error: None,
+            },
+            Err(err) => AgentServerMessage::ListDirResult {
+                request_id,
+                ok: false,
+                listing: None,
+                error: Some(err),
+            },
+        }
+    }
+
+    async fn dispatch_create_dir(
+        &self,
+        request_id: String,
+        parent_path: String,
+        name: String,
+    ) -> AgentServerMessage {
+        if !self.config.allow_file_transfer {
+            return AgentServerMessage::CreateDirResult {
+                request_id,
+                ok: false,
+                entry: None,
+                error: Some("이 에이전트는 파일 전송 기능이 비활성화되어 있습니다 (--disable-file-transfer).".to_string()),
+            };
+        }
+
+        let file_root = self.config.file_root.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<RemoteFileEntryDto, String> {
+            let safe_name = validate_single_entry_name(&name)?;
+            let parent = resolve_sandboxed_path(Some(&parent_path), file_root.as_deref())?;
+            if !parent.is_dir() {
+                return Err(format!("상위 디렉터리가 존재하지 않습니다: {}", display_clean_path(&parent)));
+            }
+            let target = parent.join(&safe_name);
+            let verified = resolve_sandboxed_path(
+                target.to_str(),
+                file_root.as_deref(),
+            )?;
+            if verified.exists() {
+                return Err(format!("이미 존재하는 경로입니다: {safe_name}"));
+            }
+            std::fs::create_dir(&verified)
+                .map_err(|e| format!("폴더 생성 실패 ('{safe_name}'): {e}"))?;
+            let meta = std::fs::metadata(&verified)
+                .map_err(|e| format!("생성된 폴더 메타데이터 조회 실패: {e}"))?;
+            Ok(metadata_to_entry_dto(&verified, safe_name, &meta))
+        })
+        .await
+        .map_err(|e| format!("폴더 생성 작업 실패: {e}"))
+        .and_then(|r| r);
+
+        match res {
+            Ok(entry) => AgentServerMessage::CreateDirResult {
+                request_id,
+                ok: true,
+                entry: Some(entry),
+                error: None,
+            },
+            Err(err) => AgentServerMessage::CreateDirResult {
+                request_id,
+                ok: false,
+                entry: None,
+                error: Some(err),
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_upload_start(
+        &self,
+        request_id: String,
+        transfer_id: String,
+        remote_dir: String,
+        file_name: String,
+        total_bytes: u64,
+        conflict_policy: FileConflictPolicy,
+        transfers: &mut ConnectionTransferState,
+    ) -> AgentServerMessage {
+        if !self.config.allow_file_transfer {
+            return AgentServerMessage::UploadReady {
+                request_id,
+                transfer_id,
+                ok: false,
+                resolved_remote_path: None,
+                chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+                error: Some("이 에이전트는 파일 전송 기능이 비활성화되어 있습니다 (--disable-file-transfer).".to_string()),
+            };
+        }
+
+        let safe_name = match validate_single_entry_name(&file_name) {
+            Ok(n) => n,
+            Err(err) => {
+                return AgentServerMessage::UploadReady {
+                    request_id,
+                    transfer_id,
+                    ok: false,
+                    resolved_remote_path: None,
+                    chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+                    error: Some(err),
+                };
+            }
+        };
+
+        let dir_path = match resolve_sandboxed_path(Some(&remote_dir), self.config.file_root.as_deref()) {
+            Ok(p) if p.is_dir() => p,
+            Ok(p) => {
+                return AgentServerMessage::UploadReady {
+                    request_id,
+                    transfer_id,
+                    ok: false,
+                    resolved_remote_path: None,
+                    chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+                    error: Some(format!("대상 경로가 디렉터리가 아닙니다: {}", display_clean_path(&p))),
+                };
+            }
+            Err(err) => {
+                return AgentServerMessage::UploadReady {
+                    request_id,
+                    transfer_id,
+                    ok: false,
+                    resolved_remote_path: None,
+                    chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+                    error: Some(err),
+                };
+            }
+        };
+
+        let final_path = resolve_conflict_fs_path(&dir_path, &safe_name, conflict_policy);
+        if let Some(root) = self.config.file_root.as_deref() {
+            if let Err(err) = resolve_sandboxed_path(final_path.to_str(), Some(root)) {
+                return AgentServerMessage::UploadReady {
+                    request_id,
+                    transfer_id,
+                    ok: false,
+                    resolved_remote_path: None,
+                    chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+                    error: Some(err),
+                };
+            }
+        }
+
+        let part_path = part_temp_path(&final_path, &transfer_id);
+        let file = match tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&part_path)
+            .await
+        {
+            Ok(f) => f,
+            Err(err) => {
+                return AgentServerMessage::UploadReady {
+                    request_id,
+                    transfer_id,
+                    ok: false,
+                    resolved_remote_path: None,
+                    chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+                    error: Some(format!("임시 파일 생성 실패: {err}")),
+                };
+            }
+        };
+
+        let resolved_display = display_clean_path(&final_path);
+        transfers.uploads.insert(
+            transfer_id.clone(),
+            ActiveAgentUpload {
+                part_path,
+                final_path,
+                overwrite: conflict_policy == FileConflictPolicy::Overwrite,
+                file: Some(file),
+                hasher: Sha256::new(),
+                received_bytes: 0,
+                expected_bytes: total_bytes,
+                finalized: false,
+            },
+        );
+
+        AgentServerMessage::UploadReady {
+            request_id,
+            transfer_id,
+            ok: true,
+            resolved_remote_path: Some(resolved_display),
+            chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE as u32,
+            error: None,
+        }
+    }
+
+    async fn dispatch_upload_finish(
+        &self,
+        request_id: String,
+        transfer_id: String,
+        expected_sha256: String,
+        transfers: &mut ConnectionTransferState,
+    ) -> AgentServerMessage {
+        let Some(mut upload) = transfers.uploads.remove(&transfer_id) else {
+            return AgentServerMessage::TransferDone {
+                request_id: Some(request_id),
+                transfer_id,
+                ok: false,
+                remote_path: None,
+                sha256: None,
+                total_bytes: 0,
+                error: Some("진행 중인 업로드 세션을 찾을 수 없습니다.".to_string()),
+            };
+        };
+
+        if let Some(mut f) = upload.file.take() {
+            if let Err(err) = f.flush().await {
+                return AgentServerMessage::TransferDone {
+                    request_id: Some(request_id),
+                    transfer_id,
+                    ok: false,
+                    remote_path: None,
+                    sha256: None,
+                    total_bytes: upload.received_bytes,
+                    error: Some(format!("원격 파일 플러시 실패: {err}")),
+                };
+            }
+        }
+
+        let actual_sha = encode_hex_lower(&upload.hasher.clone().finalize());
+        if upload.received_bytes != upload.expected_bytes {
+            return AgentServerMessage::TransferDone {
+                request_id: Some(request_id),
+                transfer_id,
+                ok: false,
+                remote_path: None,
+                sha256: Some(actual_sha),
+                total_bytes: upload.received_bytes,
+                error: Some(format!(
+                    "전송 바이트 수 불일치 (예상 {}B, 수신 {}B)",
+                    upload.expected_bytes, upload.received_bytes
+                )),
+            };
+        }
+        if !expected_sha256.is_empty() && !actual_sha.eq_ignore_ascii_case(expected_sha256.trim()) {
+            return AgentServerMessage::TransferDone {
+                request_id: Some(request_id),
+                transfer_id,
+                ok: false,
+                remote_path: None,
+                sha256: Some(actual_sha),
+                total_bytes: upload.received_bytes,
+                error: Some("SHA-256 무결성 검증에 실패했습니다.".to_string()),
+            };
+        }
+
+        if let Err(err) = finalize_part_file(&upload.part_path, &upload.final_path, upload.overwrite).await {
+            return AgentServerMessage::TransferDone {
+                request_id: Some(request_id),
+                transfer_id,
+                ok: false,
+                remote_path: None,
+                sha256: Some(actual_sha),
+                total_bytes: upload.received_bytes,
+                error: Some(err),
+            };
+        }
+        upload.finalized = true;
+
+        AgentServerMessage::TransferDone {
+            request_id: Some(request_id),
+            transfer_id,
+            ok: true,
+            remote_path: Some(display_clean_path(&upload.final_path)),
+            sha256: Some(actual_sha),
+            total_bytes: upload.received_bytes,
+            error: None,
+        }
+    }
+
+    async fn dispatch_download_start(
+        &self,
+        request_id: String,
+        transfer_id: String,
+        remote_path: String,
+        chunk_size: u32,
+        transfers: &mut ConnectionTransferState,
+        outbound_tx: mpsc::Sender<Message>,
+    ) -> AgentServerMessage {
+        if !self.config.allow_file_transfer {
+            return AgentServerMessage::DownloadReady {
+                request_id,
+                transfer_id,
+                ok: false,
+                file_name: None,
+                resolved_remote_path: None,
+                total_bytes: 0,
+                error: Some("이 에이전트는 파일 전송 기능이 비활성화되어 있습니다 (--disable-file-transfer).".to_string()),
+            };
+        }
+
+        let resolved = match resolve_sandboxed_path(Some(&remote_path), self.config.file_root.as_deref()) {
+            Ok(p) => p,
+            Err(err) => {
+                return AgentServerMessage::DownloadReady {
+                    request_id,
+                    transfer_id,
+                    ok: false,
+                    file_name: None,
+                    resolved_remote_path: None,
+                    total_bytes: 0,
+                    error: Some(err),
+                };
+            }
+        };
+
+        let meta = match tokio::fs::metadata(&resolved).await {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => {
+                return AgentServerMessage::DownloadReady {
+                    request_id,
+                    transfer_id,
+                    ok: false,
+                    file_name: None,
+                    resolved_remote_path: None,
+                    total_bytes: 0,
+                    error: Some("디렉터리는 직접 다운로드할 수 없습니다. 파일을 선택하세요.".to_string()),
+                };
+            }
+            Err(err) => {
+                return AgentServerMessage::DownloadReady {
+                    request_id,
+                    transfer_id,
+                    ok: false,
+                    file_name: None,
+                    resolved_remote_path: None,
+                    total_bytes: 0,
+                    error: Some(format!("원격 파일 열기 실패: {err}")),
+                };
+            }
+        };
+
+        let mut file = match tokio::fs::File::open(&resolved).await {
+            Ok(f) => f,
+            Err(err) => {
+                return AgentServerMessage::DownloadReady {
+                    request_id,
+                    transfer_id,
+                    ok: false,
+                    file_name: None,
+                    resolved_remote_path: None,
+                    total_bytes: 0,
+                    error: Some(format!("원격 파일 읽기 권한 없음: {err}")),
+                };
+            }
+        };
+
+        let total_bytes = meta.len();
+        let file_name = resolved
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download.bin")
+            .to_string();
+        let resolved_display = display_clean_path(&resolved);
+        let eff_chunk = (chunk_size as usize).clamp(16 * 1024, MAX_TRANSFER_CHUNK_SIZE);
+
+        let cancel = CancelSignal::new();
+        let cancel_c = cancel.clone();
+        let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<u64>();
+        let tid_task = transfer_id.clone();
+        let resolved_display_task = resolved_display.clone();
+
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0u8; eff_chunk];
+            let mut hasher = Sha256::new();
+            let mut seq: u64 = 0;
+            let mut sent_bytes: u64 = 0;
+            let mut last_acked: u64 = 0;
+            let mut cancel_rx = cancel_c.subscribe();
+
+            // Yield briefly so DownloadReady Text frame is guaranteed to reach the client first.
+            tokio::task::yield_now().await;
+
+            loop {
+                if cancel_c.is_cancelled() {
+                    let done = AgentServerMessage::TransferDone {
+                        request_id: None,
+                        transfer_id: tid_task,
+                        ok: false,
+                        remote_path: Some(resolved_display_task),
+                        sha256: None,
+                        total_bytes: sent_bytes,
+                        error: Some("cancelled".to_string()),
+                    };
+                    if let Ok(json) = serde_json::to_string(&done) {
+                        let _ = outbound_tx.send(Message::Text(json)).await;
+                    }
+                    return;
+                }
+
+                // Sliding-window flow control: wait until in-flight chunks < MAX_IN_FLIGHT_CHUNKS
+                while seq.saturating_sub(last_acked) >= MAX_IN_FLIGHT_CHUNKS as u64 {
+                    tokio::select! {
+                        _ = cancel_rx.changed() => {
+                            if *cancel_rx.borrow() {
+                                let done = AgentServerMessage::TransferDone {
+                                    request_id: None,
+                                    transfer_id: tid_task,
+                                    ok: false,
+                                    remote_path: Some(resolved_display_task),
+                                    sha256: None,
+                                    total_bytes: sent_bytes,
+                                    error: Some("cancelled".to_string()),
+                                };
+                                if let Ok(json) = serde_json::to_string(&done) {
+                                    let _ = outbound_tx.send(Message::Text(json)).await;
+                                }
+                                return;
+                            }
+                        }
+                        maybe_ack = ack_rx.recv() => {
+                            match maybe_ack {
+                                Some(ack_seq) => {
+                                    if ack_seq > last_acked {
+                                        last_acked = ack_seq;
+                                    }
+                                }
+                                None => return,
+                            }
+                        }
+                    }
+                }
+
+                let read_res = file.read(&mut buf).await;
+                match read_res {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        seq += 1;
+                        hasher.update(&buf[..n]);
+                        sent_bytes = sent_bytes.saturating_add(n as u64);
+                        if let Ok(frame) = encode_file_chunk_frame(&tid_task, seq, &buf[..n]) {
+                            if outbound_tx.send(Message::Binary(frame)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let done = AgentServerMessage::TransferDone {
+                            request_id: None,
+                            transfer_id: tid_task,
+                            ok: false,
+                            remote_path: Some(resolved_display_task),
+                            sha256: None,
+                            total_bytes: sent_bytes,
+                            error: Some(format!("원격 파일 읽기 오류: {err}")),
+                        };
+                        if let Ok(json) = serde_json::to_string(&done) {
+                            let _ = outbound_tx.send(Message::Text(json)).await;
+                        }
+                        return;
+                    }
+                }
+            }
+
+            let sha = encode_hex_lower(&hasher.finalize());
+            let done = AgentServerMessage::TransferDone {
+                request_id: None,
+                transfer_id: tid_task,
+                ok: true,
+                remote_path: Some(resolved_display_task),
+                sha256: Some(sha),
+                total_bytes: sent_bytes,
+                error: None,
+            };
+            if let Ok(json) = serde_json::to_string(&done) {
+                let _ = outbound_tx.send(Message::Text(json)).await;
+            }
+        });
+
+        transfers.downloads.insert(
+            transfer_id.clone(),
+            ActiveAgentDownload {
+                cancel,
+                ack_tx,
+                task,
+            },
+        );
+
+        AgentServerMessage::DownloadReady {
+            request_id,
+            transfer_id,
+            ok: true,
+            file_name: Some(file_name),
+            resolved_remote_path: Some(resolved_display),
+            total_bytes,
+            error: None,
         }
     }
 
@@ -1191,17 +1936,34 @@ async fn serve_connection(stream: TcpStream, peer: SocketAddr, state: Arc<AgentS
     }
 
     let mut tick_rx = state.tick_tx.subscribe();
-    let (reply_tx, mut reply_rx) = mpsc::channel::<AgentServerMessage>(64);
+    let (reply_tx, mut reply_rx) = mpsc::channel::<Message>(64);
 
     let state_reader = Arc::clone(&state);
+    let reply_tx_reader = reply_tx.clone();
     let reader_task = tokio::spawn(async move {
+        let mut transfers = ConnectionTransferState::new();
         while let Some(msg_res) = ws_rx.next().await {
             match msg_res {
                 Ok(Message::Text(text)) => {
                     if let Ok(client_msg) = serde_json::from_str::<AgentClientMessage>(&text) {
-                        let reply = state_reader.handle_client_message(client_msg).await;
-                        if reply_tx.send(reply).await.is_err() {
-                            break;
+                        if let Some(reply) = state_reader
+                            .handle_client_message(client_msg, &mut transfers, &reply_tx_reader)
+                            .await
+                        {
+                            if let Ok(json) = serde_json::to_string(&reply) {
+                                if reply_tx_reader.send(Message::Text(json)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Message::Binary(bin)) => {
+                    if let Some(reply) = state_reader.handle_binary_chunk(&bin, &mut transfers).await {
+                        if let Ok(json) = serde_json::to_string(&reply) {
+                            if reply_tx_reader.send(Message::Text(json)).await.is_err() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1209,6 +1971,7 @@ async fn serve_connection(stream: TcpStream, peer: SocketAddr, state: Arc<AgentS
                 _ => {}
             }
         }
+        transfers.cleanup_all().await;
     });
 
     let mut cancel_rx = state.cancel.subscribe();
@@ -1222,11 +1985,9 @@ async fn serve_connection(stream: TcpStream, peer: SocketAddr, state: Arc<AgentS
             }
             maybe_reply = reply_rx.recv() => {
                 match maybe_reply {
-                    Some(reply) => {
-                        if let Ok(json) = serde_json::to_string(&reply) {
-                            if ws_tx.send(Message::Text(json)).await.is_err() {
-                                break;
-                            }
+                    Some(msg) => {
+                        if ws_tx.send(msg).await.is_err() {
+                            break;
                         }
                     }
                     None => break,
@@ -1295,6 +2056,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| host_id.clone());
 
     let allow_control = !cli.disable_control;
+    let allow_file_transfer = !cli.disable_file_transfer;
+    let file_root = cli.file_root.clone();
     let state = AgentState::start(
         host_id.clone(),
         label.clone(),
@@ -1302,6 +2065,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.mode,
         cli.preset.into(),
         allow_control,
+        allow_file_transfer,
+        file_root,
     )?;
 
     let listener = TcpListener::bind(&cli.listen).await?;
@@ -1378,6 +2143,15 @@ mod tests {
         allow_control: bool,
         token: &str,
     ) -> (SocketAddr, Arc<AgentState>) {
+        spawn_test_agent_with_fs(allow_control, true, None, token).await
+    }
+
+    async fn spawn_test_agent_with_fs(
+        allow_control: bool,
+        allow_file_transfer: bool,
+        file_root: Option<PathBuf>,
+        token: &str,
+    ) -> (SocketAddr, Arc<AgentState>) {
         let state = AgentState::start(
             "test-agent".to_string(),
             "Test Agent".to_string(),
@@ -1385,6 +2159,8 @@ mod tests {
             CliCaptureMode::Simulation,
             SimulationPreset::DailyBrowsing,
             allow_control,
+            allow_file_transfer,
+            file_root,
         )
         .expect("agent starts in simulation");
 
@@ -1871,5 +2647,219 @@ mod tests {
         );
 
         assert!(resolve_observer_flows(None, direct_v4).is_empty());
+    }
+
+    #[tokio::test]
+    async fn websocket_agent_file_transfer_end_to_end_and_sandbox() {
+        let root = std::env::temp_dir().join(format!(
+            "prism-agent-ft-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let (addr, state) =
+            spawn_test_agent_with_fs(true, true, Some(root.clone()), "ft-secret").await;
+
+        let mut req = format!("ws://{addr}/").into_client_request().unwrap();
+        req.headers_mut()
+            .insert("Authorization", HeaderValue::from_static("Bearer ft-secret"));
+        let (mut ws, _) = connect_async(req).await.expect("WS connect succeeds");
+
+        // 1. Handshake advertises allow_file_transfer = true
+        let Message::Text(hs_txt) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected handshake");
+        };
+        assert!(matches!(
+            serde_json::from_str::<AgentServerMessage>(&hs_txt).unwrap(),
+            AgentServerMessage::Handshake {
+                allow_file_transfer: true,
+                ..
+            }
+        ));
+
+        async fn next_non_tick(
+            ws: &mut tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        ) -> Message {
+            loop {
+                let msg = ws.next().await.unwrap().unwrap();
+                if let Message::Text(ref t) = msg {
+                    if let Ok(AgentServerMessage::Tick { .. }) = serde_json::from_str(t) {
+                        continue;
+                    }
+                }
+                return msg;
+            }
+        }
+
+        // 2. CreateDir inside sandbox succeeds
+        let mkdir = AgentClientMessage::CreateDir {
+            request_id: "r1".to_string(),
+            parent_path: root.to_string_lossy().into_owned(),
+            name: "inbox".to_string(),
+        };
+        ws.send(Message::Text(serde_json::to_string(&mkdir).unwrap()))
+            .await
+            .unwrap();
+        let Message::Text(mk_txt) = next_non_tick(&mut ws).await else {
+            panic!("expected CreateDirResult");
+        };
+        let AgentServerMessage::CreateDirResult { ok, entry, .. } =
+            serde_json::from_str(&mk_txt).unwrap()
+        else {
+            panic!("unexpected msg: {mk_txt}");
+        };
+        assert!(ok);
+        let inbox_path = entry.unwrap().path;
+
+        // 3. Traversal outside --file-root is rejected
+        let bad_ls = AgentClientMessage::ListDir {
+            request_id: "r2".to_string(),
+            path: Some("../../..".to_string()),
+        };
+        ws.send(Message::Text(serde_json::to_string(&bad_ls).unwrap()))
+            .await
+            .unwrap();
+        let Message::Text(bad_txt) = next_non_tick(&mut ws).await else {
+            panic!("expected ListDirResult");
+        };
+        assert!(matches!(
+            serde_json::from_str::<AgentServerMessage>(&bad_txt).unwrap(),
+            AgentServerMessage::ListDirResult { ok: false, .. }
+        ));
+
+        // 4. Chunked binary upload + SHA-256 verification
+        let payload = b"0123456789abcdef-network-prism-upload-chunk! ".repeat(512);
+        let expected_sha = prism_core::transfer::sha256_hex(&payload);
+        let up_start = AgentClientMessage::UploadStart {
+            request_id: "r3".to_string(),
+            transfer_id: "tx-up-1".to_string(),
+            remote_dir: inbox_path.clone(),
+            file_name: "bundle.bin".to_string(),
+            total_bytes: payload.len() as u64,
+            conflict_policy: FileConflictPolicy::Overwrite,
+        };
+        ws.send(Message::Text(serde_json::to_string(&up_start).unwrap()))
+            .await
+            .unwrap();
+        let Message::Text(ready_txt) = next_non_tick(&mut ws).await else {
+            panic!("expected UploadReady");
+        };
+        let AgentServerMessage::UploadReady {
+            ok,
+            resolved_remote_path,
+            ..
+        } = serde_json::from_str(&ready_txt).unwrap()
+        else {
+            panic!("unexpected msg: {ready_txt}");
+        };
+        assert!(ok);
+        let remote_file_path = resolved_remote_path.unwrap();
+
+        let frame = encode_file_chunk_frame("tx-up-1", 1, &payload).unwrap();
+        ws.send(Message::Binary(frame)).await.unwrap();
+        let Message::Text(ack_txt) = next_non_tick(&mut ws).await else {
+            panic!("expected TransferAck");
+        };
+        assert!(matches!(
+            serde_json::from_str::<AgentServerMessage>(&ack_txt).unwrap(),
+            AgentServerMessage::TransferAck { seq: 1, .. }
+        ));
+
+        let finish = AgentClientMessage::UploadFinish {
+            request_id: "r4".to_string(),
+            transfer_id: "tx-up-1".to_string(),
+            sha256: expected_sha.clone(),
+        };
+        ws.send(Message::Text(serde_json::to_string(&finish).unwrap()))
+            .await
+            .unwrap();
+        let Message::Text(done_txt) = next_non_tick(&mut ws).await else {
+            panic!("expected TransferDone");
+        };
+        assert!(matches!(
+            serde_json::from_str::<AgentServerMessage>(&done_txt).unwrap(),
+            AgentServerMessage::TransferDone { ok: true, .. }
+        ));
+        assert_eq!(std::fs::read(&remote_file_path).unwrap(), payload);
+
+        // 5. Chunked binary download back from agent
+        let dl_start = AgentClientMessage::DownloadStart {
+            request_id: "r5".to_string(),
+            transfer_id: "tx-dl-1".to_string(),
+            remote_path: remote_file_path,
+            chunk_size: 16 * 1024,
+        };
+        ws.send(Message::Text(serde_json::to_string(&dl_start).unwrap()))
+            .await
+            .unwrap();
+        let mut downloaded = Vec::new();
+        let got_done_sha;
+        loop {
+            match next_non_tick(&mut ws).await {
+                Message::Text(txt) => match serde_json::from_str::<AgentServerMessage>(&txt).unwrap() {
+                    AgentServerMessage::DownloadReady { ok, .. } => assert!(ok),
+                    AgentServerMessage::TransferDone { ok, sha256, .. } => {
+                        assert!(ok);
+                        got_done_sha = sha256;
+                        break;
+                    }
+                    _ => {}
+                },
+                Message::Binary(bin) => {
+                    let (tid, seq, data) = decode_file_chunk_frame(&bin).unwrap();
+                    assert_eq!(tid, "tx-dl-1");
+                    downloaded.extend_from_slice(data);
+                    let ack = AgentClientMessage::TransferAck {
+                        transfer_id: "tx-dl-1".to_string(),
+                        seq,
+                        received_bytes: downloaded.len() as u64,
+                    };
+                    ws.send(Message::Text(serde_json::to_string(&ack).unwrap()))
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(downloaded, payload);
+        assert_eq!(got_done_sha.as_deref(), Some(expected_sha.as_str()));
+
+        // 6. Agent started with --disable-file-transfer refuses ListDir
+        let (addr2, state2) = spawn_test_agent_with_fs(true, false, None, "no-ft").await;
+        let mut req2 = format!("ws://{addr2}/").into_client_request().unwrap();
+        req2.headers_mut()
+            .insert("Authorization", HeaderValue::from_static("Bearer no-ft"));
+        let (mut ws2, _) = connect_async(req2).await.unwrap();
+        let Message::Text(hs2) = ws2.next().await.unwrap().unwrap() else {
+            panic!("expected handshake");
+        };
+        assert!(matches!(
+            serde_json::from_str::<AgentServerMessage>(&hs2).unwrap(),
+            AgentServerMessage::Handshake {
+                allow_file_transfer: false,
+                ..
+            }
+        ));
+        let ls2 = AgentClientMessage::ListDir {
+            request_id: "r6".to_string(),
+            path: None,
+        };
+        ws2.send(Message::Text(serde_json::to_string(&ls2).unwrap()))
+            .await
+            .unwrap();
+        let Message::Text(ls2_txt) = next_non_tick(&mut ws2).await else {
+            panic!("expected ListDirResult");
+        };
+        assert!(matches!(
+            serde_json::from_str::<AgentServerMessage>(&ls2_txt).unwrap(),
+            AgentServerMessage::ListDirResult { ok: false, .. }
+        ));
+
+        state.shutdown_cleanup();
+        state2.shutdown_cleanup();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

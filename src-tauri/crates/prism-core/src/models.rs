@@ -345,6 +345,85 @@ pub struct DeployAgentResultDto {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransferTransport {
+    Agent,
+    Sftp,
+    Demo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransferDirection {
+    Upload,
+    Download,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransferStatus {
+    Queued,
+    Transferring,
+    Verifying,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FileConflictPolicy {
+    #[default]
+    Overwrite,
+    Rename,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileEntryDto {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_ms: Option<u64>,
+    pub readonly: bool,
+    pub permissions: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDirListingDto {
+    pub host_id: String,
+    pub transport: TransferTransport,
+    pub current_path: String,
+    pub parent_path: Option<String>,
+    pub separator: String,
+    pub entries: Vec<RemoteFileEntryDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferJobDto {
+    pub transfer_id: String,
+    pub host_id: String,
+    pub host_label: String,
+    pub transport: TransferTransport,
+    pub direction: TransferDirection,
+    pub file_name: String,
+    pub local_path: String,
+    pub remote_path: String,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub bytes_per_sec: u64,
+    pub eta_seconds: Option<f64>,
+    pub status: TransferStatus,
+    pub error: Option<String>,
+    pub sha256: Option<String>,
+    pub started_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
 /// Header-only packet metadata emitted by any PacketSource implementation.
 /// Strictly excludes all L5+ application payload bytes (Rule 3).
 #[derive(Debug, Clone)]
@@ -656,5 +735,90 @@ mod tests {
         assert_eq!(parsed.token, None);
         assert_eq!(parsed.ssh_password, None);
         assert!(parsed.auto_connect);
+    }
+
+    #[test]
+    fn file_transfer_dtos_serialize_exact_camel_case_contract() {
+        assert_eq!(serde_json::to_string(&TransferTransport::Agent).unwrap(), "\"agent\"");
+        assert_eq!(serde_json::to_string(&TransferTransport::Sftp).unwrap(), "\"sftp\"");
+        assert_eq!(serde_json::to_string(&TransferTransport::Demo).unwrap(), "\"demo\"");
+        assert_eq!(serde_json::to_string(&TransferDirection::Upload).unwrap(), "\"upload\"");
+        assert_eq!(serde_json::to_string(&TransferDirection::Download).unwrap(), "\"download\"");
+        assert_eq!(serde_json::to_string(&TransferStatus::Queued).unwrap(), "\"queued\"");
+        assert_eq!(serde_json::to_string(&TransferStatus::Transferring).unwrap(), "\"transferring\"");
+        assert_eq!(serde_json::to_string(&TransferStatus::Verifying).unwrap(), "\"verifying\"");
+        assert_eq!(serde_json::to_string(&TransferStatus::Completed).unwrap(), "\"completed\"");
+        assert_eq!(serde_json::to_string(&TransferStatus::Failed).unwrap(), "\"failed\"");
+        assert_eq!(serde_json::to_string(&TransferStatus::Cancelled).unwrap(), "\"cancelled\"");
+        assert_eq!(serde_json::to_string(&FileConflictPolicy::Overwrite).unwrap(), "\"overwrite\"");
+        assert_eq!(serde_json::to_string(&FileConflictPolicy::Rename).unwrap(), "\"rename\"");
+
+        let entry = RemoteFileEntryDto {
+            name: "access.log".to_string(),
+            path: "/var/log/access.log".to_string(),
+            is_dir: false,
+            size: 4096,
+            modified_ms: Some(1_700_000_000_000),
+            readonly: false,
+            permissions: Some("rw-r--r--".to_string()),
+        };
+        let listing = RemoteDirListingDto {
+            host_id: "prod-1".to_string(),
+            transport: TransferTransport::Agent,
+            current_path: "/var/log".to_string(),
+            parent_path: Some("/var".to_string()),
+            separator: "/".to_string(),
+            entries: vec![entry],
+        };
+        let lval = serde_json::to_value(&listing).unwrap();
+        assert_eq!(lval["hostId"], "prod-1");
+        assert_eq!(lval["transport"], "agent");
+        assert_eq!(lval["currentPath"], "/var/log");
+        assert_eq!(lval["parentPath"], "/var");
+        assert_eq!(lval["separator"], "/");
+        assert_eq!(lval["entries"][0]["isDir"], false);
+        assert_eq!(lval["entries"][0]["modifiedMs"], 1_700_000_000_000u64);
+
+        let job = TransferJobDto {
+            transfer_id: "tx-1".to_string(),
+            host_id: "prod-1".to_string(),
+            host_label: "Prod Linux".to_string(),
+            transport: TransferTransport::Sftp,
+            direction: TransferDirection::Download,
+            file_name: "app.tar.gz".to_string(),
+            local_path: "C:\\Downloads\\app.tar.gz".to_string(),
+            remote_path: "/home/ubuntu/app.tar.gz".to_string(),
+            total_bytes: 1000,
+            transferred_bytes: 500,
+            bytes_per_sec: 250,
+            eta_seconds: Some(2.0),
+            status: TransferStatus::Transferring,
+            error: None,
+            sha256: None,
+            started_at_ms: 100,
+            updated_at_ms: 200,
+        };
+        let jval = serde_json::to_value(&job).unwrap();
+        for key in [
+            "transferId",
+            "hostId",
+            "hostLabel",
+            "transport",
+            "direction",
+            "fileName",
+            "localPath",
+            "remotePath",
+            "totalBytes",
+            "transferredBytes",
+            "bytesPerSec",
+            "etaSeconds",
+            "status",
+            "error",
+            "sha256",
+            "startedAtMs",
+            "updatedAtMs",
+        ] {
+            assert!(jval.get(key).is_some(), "missing camelCase key {key}");
+        }
     }
 }

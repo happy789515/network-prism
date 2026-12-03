@@ -1,11 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useFrame } from '@react-three/fiber';
 import { Html } from '@react-three/drei';
 import * as THREE from 'three';
-import { LOCAL_HOST_ID, type ProtocolKind } from '../types/network';
+import { LOCAL_HOST_ID } from '../types/network';
 import { sceneBuffer, starKey } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
 import { hasRecentLink, PROTOCOL_HEX, writeProtocolHdrColor } from './prismPalette';
+import {
+  clearHoverTargetByKind,
+  getHoverTargetSnapshot,
+  hoverLiveState,
+  setHoverTarget,
+  subscribeHoverTarget,
+  updateHoverLiveTransform,
+} from './hoverTargetState';
 
 const MAX_REMOTE_STARS = 1536;
 const MAX_FAVORITE_STAR_LABELS = 8;
@@ -19,16 +27,9 @@ const _starColor = new THREE.Color();
 const _goldCoreColor = new THREE.Color(2.45, 1.85, 0.48);
 const _goldHaloColor = new THREE.Color(1.85, 1.38, 0.34);
 
-interface HoveredStarInfo {
-  key: string;
-  hostId: string;
-  ip: string;
-  hostname: string | null;
-  protocol: ProtocolKind;
-  bytesPerSec: number;
-  x: number;
-  y: number;
-  z: number;
+function getHoveredRemoteKeySnapshot(): string | null {
+  const cur = getHoverTargetSnapshot();
+  return cur?.kind === 'remote' ? cur.bufferKey : null;
 }
 
 function formatRate(bytesPerSec: number): string {
@@ -45,9 +46,26 @@ function formatRate(bytesPerSec: number): string {
 export function OuterGalaxyStars(): JSX.Element {
   const coreMeshRef = useRef<THREE.InstancedMesh>(null);
   const haloMeshRef = useRef<THREE.InstancedMesh>(null);
+  const hitMeshRef = useRef<THREE.InstancedMesh>(null);
   const instanceKeysRef = useRef<string[]>(new Array<string>(MAX_REMOTE_STARS).fill(''));
   const favoriteRemotesSetRef = useRef<Set<string>>(new Set());
-  const [hoveredStar, setHoveredStar] = useState<HoveredStarInfo | null>(null);
+  const hoverAnimRef = useRef<{
+    curKey: string | null;
+    curBoost: number;
+    prevKey: string | null;
+    prevBoost: number;
+  }>({
+    curKey: null,
+    curBoost: 0,
+    prevKey: null,
+    prevBoost: 0,
+  });
+
+  const hoveredRemoteKey = useSyncExternalStore(
+    subscribeHoverTarget,
+    getHoveredRemoteKeySnapshot,
+    getHoveredRemoteKeySnapshot,
+  );
 
   const selectedNode = usePrismStore((s) => s.selectedNode);
   const activeHostId = usePrismStore((s) => s.activeHostId);
@@ -65,18 +83,35 @@ export function OuterGalaxyStars(): JSX.Element {
 
   const coreGeometry = useMemo(() => new THREE.SphereGeometry(0.42, 16, 16), []);
   const haloGeometry = useMemo(() => new THREE.SphereGeometry(0.72, 24, 24), []);
+  const hitGeometry = useMemo(() => new THREE.SphereGeometry(1, 12, 12), []);
+  const hitMaterial = useMemo(
+    () =>
+      new THREE.MeshBasicMaterial({
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        colorWrite: false,
+      }),
+    [],
+  );
 
   useEffect(() => {
-    const bound = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 520);
+    const bound = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 1200);
     if (coreMeshRef.current) coreMeshRef.current.boundingSphere = bound;
     if (haloMeshRef.current) haloMeshRef.current.boundingSphere = bound;
+    if (hitMeshRef.current) {
+      hitMeshRef.current.boundingSphere = bound;
+      hitMeshRef.current.count = 0;
+    }
 
     return () => {
-      document.body.style.cursor = 'auto';
+      clearHoverTargetByKind('remote');
       coreGeometry.dispose();
       haloGeometry.dispose();
+      hitGeometry.dispose();
+      hitMaterial.dispose();
     };
-  }, [coreGeometry, haloGeometry]);
+  }, [coreGeometry, haloGeometry, hitGeometry, hitMaterial]);
 
   const selectedRemoteInfo = useMemo(() => {
     if (selectedNode?.kind !== 'remote') return null;
@@ -151,11 +186,43 @@ export function OuterGalaxyStars(): JSX.Element {
     return labels;
   }, [favoriteRemotes, activeHostId, viewMode, remoteStarsList, selectedRemoteInfo, blockedIps]);
 
-  useFrame(() => {
+  const handleHoverInstance = (instanceId: number | undefined) => {
+    if (instanceId === undefined) return;
+    const key = instanceKeysRef.current[instanceId];
+    if (!key || sceneBuffer.blackHoles.has(key)) return;
+    const hoverId = `remote:${key}`;
+    if (hoverLiveState.current?.id === hoverId) return;
+    const star = sceneBuffer.remoteStars.get(key);
+    if (!star) return;
+
+    const resolvedHostname = sceneBuffer.hostnames.get(star.ip) ?? star.hostname;
+    const isFav = favoriteRemotesSetRef.current.has(star.ip);
+    const sublabel = `${resolvedHostname ? `${star.ip} · ` : ''}${star.primaryProtocol} · ${formatRate(star.bytesPerSec)}`;
+
+    setHoverTarget({
+      id: hoverId,
+      kind: 'remote',
+      bufferKey: key,
+      hostId: star.hostId,
+      label: resolvedHostname ?? star.ip,
+      sublabel,
+      badge: 'REMOTE STAR',
+      accentHex: isFav ? '#fbbf24' : PROTOCOL_HEX[star.primaryProtocol],
+      isFavorite: isFav,
+      x: star.x,
+      y: star.y,
+      z: star.z,
+      visualRadius: 0.9,
+    });
+  };
+
+  useFrame((_, delta) => {
     const coreMesh = coreMeshRef.current;
     const haloMesh = haloMeshRef.current;
-    if (!coreMesh || !haloMesh) return;
+    const hitMesh = hitMeshRef.current;
+    if (!coreMesh || !haloMesh || !hitMesh) return;
 
+    const dt = Math.min(delta, 0.05);
     const cosmosSec = sceneBuffer.cosmosTimeSec;
     const nowMs =
       sceneBuffer.latestSummary.timestampMs > 0
@@ -164,6 +231,7 @@ export function OuterGalaxyStars(): JSX.Element {
     const storeState = usePrismStore.getState();
     const sel = storeState.selectedNode;
     const protocolFilter = storeState.protocolFilter;
+    const isUniverseView = storeState.viewMode === 'universe';
     const fallbackHostId = storeState.activeHostId || LOCAL_HOST_ID;
     const selectedPid = sel?.kind === 'process' ? Number(sel.id) : null;
     const selectedProcessHostId =
@@ -173,6 +241,37 @@ export function OuterGalaxyStars(): JSX.Element {
     const favSet = favoriteRemotesSetRef.current;
     const blackHoles = sceneBuffer.blackHoles;
     const hostIpToHostId = sceneBuffer.hostIpToHostId;
+
+    // Smoothly damp hover boost on current & previous hovered remote star (Zero-GC)
+    const activeHoverKey =
+      hoverLiveState.current?.kind === 'remote' ? hoverLiveState.current.bufferKey : null;
+    const hoverAnim = hoverAnimRef.current;
+    if (activeHoverKey !== hoverAnim.curKey) {
+      const oldCurKey = hoverAnim.curKey;
+      const oldCurBoost = hoverAnim.curBoost;
+      const nextBoost =
+        activeHoverKey !== null && activeHoverKey === hoverAnim.prevKey
+          ? hoverAnim.prevBoost
+          : 0;
+      if (oldCurKey !== null) {
+        hoverAnim.prevKey = oldCurKey;
+        hoverAnim.prevBoost = oldCurBoost;
+      }
+      hoverAnim.curKey = activeHoverKey;
+      hoverAnim.curBoost = nextBoost;
+    }
+    hoverAnim.curBoost = THREE.MathUtils.lerp(
+      hoverAnim.curBoost,
+      hoverAnim.curKey !== null ? 1 : 0,
+      1 - Math.exp(-dt * 14),
+    );
+    if (hoverAnim.prevKey !== null) {
+      hoverAnim.prevBoost = THREE.MathUtils.lerp(hoverAnim.prevBoost, 0, 1 - Math.exp(-dt * 10));
+      if (hoverAnim.prevBoost < 0.005) {
+        hoverAnim.prevKey = null;
+        hoverAnim.prevBoost = 0;
+      }
+    }
 
     let idx = 0;
     for (const star of sceneBuffer.remoteStars.values()) {
@@ -203,7 +302,13 @@ export function OuterGalaxyStars(): JSX.Element {
       const protocolEnabled = protocolFilter[star.primaryProtocol];
 
       const isSelected = selectedRemoteKey === key;
-      const isHovered = hoveredStar?.key === key;
+      const isHovered = activeHoverKey === key;
+      const hoverBoost =
+        key === hoverAnim.curKey
+          ? hoverAnim.curBoost
+          : key === hoverAnim.prevKey
+            ? hoverAnim.prevBoost
+            : 0;
       const isFavorite = favSet.has(star.ip);
       const isConnectedToSelectedProcess =
         selectedPid !== null &&
@@ -247,15 +352,38 @@ export function OuterGalaxyStars(): JSX.Element {
         scaleMult = Math.min(Math.max(scaleMult, 1.18), 1.52);
       }
 
-      if (isHovered && !isSelected) {
-        intensity = Math.max(intensity, 1.35);
-        scaleMult = Math.min(scaleMult * 1.2, 1.52);
+      if (hoverBoost > 0.01) {
+        intensity = Math.max(intensity, 1.1 + hoverBoost * 0.55);
+        scaleMult = Math.min(
+          scaleMult * (1 + hoverBoost * (isSelected ? 0.1 : 0.28)),
+          1.72,
+        );
       }
 
       // Core star sphere
-      _starScale.setScalar(baseScale * scaleMult * (0.7 + 0.3 * ttlFade));
+      const coreFinalScale = baseScale * scaleMult * (0.7 + 0.3 * ttlFade);
+      _starScale.setScalar(coreFinalScale);
       _starMatrix.compose(_starPos, _starQuat, _starScale);
       coreMesh.setMatrixAt(idx, _starMatrix);
+
+      // Generously expanded invisible hit sphere (~2.8x visual radius, min floor 2.8; larger in Universe view)
+      const visualCoreRadius = 0.42 * coreFinalScale;
+      const hitRadius = isUniverseView
+        ? Math.min(7.5, Math.max(visualCoreRadius * 3.2, 4.4))
+        : Math.min(5.2, Math.max(visualCoreRadius * 2.8, 2.8));
+      _starScale.setScalar(hitRadius);
+      _starMatrix.compose(_starPos, _starQuat, _starScale);
+      hitMesh.setMatrixAt(idx, _starMatrix);
+
+      if (isHovered) {
+        updateHoverLiveTransform(
+          `remote:${key}`,
+          star.x,
+          star.y,
+          star.z,
+          Math.max(visualCoreRadius, 0.72 * coreFinalScale * 1.2),
+        );
+      }
 
       writeProtocolHdrColor(star.primaryProtocol, intensity, _starColor);
       if (isFavorite && protocolEnabled) {
@@ -264,14 +392,14 @@ export function OuterGalaxyStars(): JSX.Element {
       coreMesh.setColorAt(idx, _starColor);
 
       // Delicate translucent outer halo sphere (kept sub-bloom so close-ups stay crisp)
-      _starScale.multiplyScalar(isFavorite ? 1.55 : 1.45);
+      _starScale.setScalar(coreFinalScale * (isFavorite ? 1.55 : 1.45) * (1 + hoverBoost * 0.14));
       _starMatrix.compose(_starPos, _starQuat, _starScale);
       haloMesh.setMatrixAt(idx, _starMatrix);
 
       if (isFavorite && protocolEnabled) {
-        _starColor.copy(_goldHaloColor).multiplyScalar(0.28 * ttlFade * twinkle);
+        _starColor.copy(_goldHaloColor).multiplyScalar((0.28 + hoverBoost * 0.22) * ttlFade * twinkle);
       } else {
-        writeProtocolHdrColor(star.primaryProtocol, intensity * 0.32, _starColor);
+        writeProtocolHdrColor(star.primaryProtocol, intensity * (0.32 + hoverBoost * 0.2), _starColor);
       }
       haloMesh.setColorAt(idx, _starColor);
 
@@ -280,28 +408,35 @@ export function OuterGalaxyStars(): JSX.Element {
 
     coreMesh.count = idx;
     haloMesh.count = idx;
+    hitMesh.count = idx;
 
     coreMesh.instanceMatrix.needsUpdate = true;
     haloMesh.instanceMatrix.needsUpdate = true;
+    hitMesh.instanceMatrix.needsUpdate = true;
     if (coreMesh.instanceColor) coreMesh.instanceColor.needsUpdate = true;
     if (haloMesh.instanceColor) haloMesh.instanceColor.needsUpdate = true;
   });
 
-  const hoveredVisible =
-    hoveredStar !== null &&
-    hoveredStar.key !== selectedRemoteInfo?.key &&
-    !sceneBuffer.blackHoles.has(hoveredStar.key);
-
   return (
     <group name="outer-galaxy-stars">
-      {/* Star cores (clickable) */}
+      {/* Star cores (visual only; raycast handled by expanded hitMesh) */}
       <instancedMesh
         ref={coreMeshRef}
         args={[coreGeometry, undefined, MAX_REMOTE_STARS]}
         frustumCulled={false}
+        raycast={() => null}
+      >
+        <meshBasicMaterial color="#ffffff" toneMapped={false} />
+      </instancedMesh>
+
+      {/* Generously expanded invisible hit spheres for effortless picking & hovering */}
+      <instancedMesh
+        ref={hitMeshRef}
+        args={[hitGeometry, hitMaterial, MAX_REMOTE_STARS]}
+        frustumCulled={false}
         onClick={(e) => {
           e.stopPropagation();
-          if (e.instanceId === undefined) return;
+          if (e.delta > 8 || e.instanceId === undefined) return;
           const key = instanceKeysRef.current[e.instanceId];
           const star = key ? sceneBuffer.remoteStars.get(key) : undefined;
           if (star) {
@@ -312,37 +447,18 @@ export function OuterGalaxyStars(): JSX.Element {
             });
           }
         }}
+        onPointerOver={(e) => {
+          e.stopPropagation();
+          handleHoverInstance(e.instanceId);
+        }}
         onPointerMove={(e) => {
           e.stopPropagation();
-          if (e.instanceId === undefined) return;
-          const key = instanceKeysRef.current[e.instanceId];
-          if (!key || sceneBuffer.blackHoles.has(key)) return;
-          if (hoveredStar?.key === key) return;
-          const star = sceneBuffer.remoteStars.get(key);
-          if (!star) return;
-          const resolvedHostname = sceneBuffer.hostnames.get(star.ip) ?? star.hostname;
-          document.body.style.cursor = 'pointer';
-          setHoveredStar({
-            key,
-            hostId: star.hostId,
-            ip: star.ip,
-            hostname: resolvedHostname,
-            protocol: star.primaryProtocol,
-            bytesPerSec: star.bytesPerSec,
-            x: star.x,
-            y: star.y,
-            z: star.z,
-          });
+          handleHoverInstance(e.instanceId);
         }}
         onPointerOut={() => {
-          if (hoveredStar !== null) {
-            setHoveredStar(null);
-            document.body.style.cursor = 'auto';
-          }
+          clearHoverTargetByKind('remote');
         }}
-      >
-        <meshBasicMaterial color="#ffffff" toneMapped={false} />
-      </instancedMesh>
+      />
 
       {/* Additive glow halos */}
       <instancedMesh
@@ -361,22 +477,24 @@ export function OuterGalaxyStars(): JSX.Element {
         />
       </instancedMesh>
 
-      {/* Compact gold-star floating labels for active favorited remote stars (up to 8) */}
+      {/* Compact gold-star floating labels for active favorited remote stars (suppresses duplicate when hovered) */}
       {!cinematicHidden &&
-        favoritedStarLabels.map((fav) => (
-          <Html
-            key={fav.key}
-            position={[fav.x, fav.y + 1.55, fav.z]}
-            center
-            zIndexRange={[4, 0]}
-            style={{ pointerEvents: 'none' }}
-          >
-            <div className="px-1.5 py-0.5 rounded font-mono text-[10px] whitespace-nowrap bg-amber-950/80 text-amber-100 border border-amber-400/65 shadow-[0_0_10px_rgba(251,191,36,0.35)]">
-              <span className="mr-1 text-amber-400">★</span>
-              <span>{fav.label}</span>
-            </div>
-          </Html>
-        ))}
+        favoritedStarLabels.map((fav) =>
+          hoveredRemoteKey === fav.key ? null : (
+            <Html
+              key={fav.key}
+              position={[fav.x, fav.y + 1.55, fav.z]}
+              center
+              zIndexRange={[4, 0]}
+              style={{ pointerEvents: 'none' }}
+            >
+              <div className="px-1.5 py-0.5 rounded font-mono text-[10px] whitespace-nowrap bg-amber-950/80 text-amber-100 border border-amber-400/65 shadow-[0_0_10px_rgba(251,191,36,0.35)]">
+                <span className="mr-1 text-amber-400">★</span>
+                <span>{fav.label}</span>
+              </div>
+            </Html>
+          ),
+        )}
 
       {/* Selected remote star reticle + label */}
       {selectedRemoteInfo && (
@@ -396,7 +514,7 @@ export function OuterGalaxyStars(): JSX.Element {
               toneMapped={false}
             />
           </mesh>
-          {!cinematicHidden && (
+          {!cinematicHidden && hoveredRemoteKey !== selectedRemoteInfo.key && (
             <Html position={[0, 1.9, 0]} center zIndexRange={[5, 0]} style={{ pointerEvents: 'none' }}>
               <div className="px-2 py-0.5 rounded font-mono text-[10px] whitespace-nowrap bg-cyan-950/90 text-cyan-100 border border-cyan-400/75 shadow-[0_0_12px_rgba(0,240,255,0.4)]">
                 {selectedRemoteInfo.isFavorite && (
@@ -407,29 +525,6 @@ export function OuterGalaxyStars(): JSX.Element {
             </Html>
           )}
         </group>
-      )}
-
-      {/* Hover tooltip for remote star */}
-      {!cinematicHidden && hoveredVisible && hoveredStar && (
-        <Html
-          position={[hoveredStar.x, hoveredStar.y + 1.8, hoveredStar.z]}
-          center
-          zIndexRange={[5, 0]}
-          style={{ pointerEvents: 'none' }}
-        >
-          <div className="px-2 py-1 rounded font-mono text-[10px] whitespace-nowrap bg-slate-950/90 text-slate-100 border border-cyan-500/40 shadow-lg">
-            <div className="font-semibold text-cyan-200">
-              {favoriteRemoteSet.has(hoveredStar.ip) && (
-                <span className="mr-1 text-amber-400">★</span>
-              )}
-              {hoveredStar.hostname ?? hoveredStar.ip}
-            </div>
-            <div className="text-slate-400 tabular-nums">
-              {hoveredStar.hostname ? `${hoveredStar.ip} · ` : ''}
-              {hoveredStar.protocol} · {formatRate(hoveredStar.bytesPerSec)}
-            </div>
-          </div>
-        </Html>
       )}
     </group>
   );

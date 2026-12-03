@@ -6,6 +6,7 @@ import {
   Disc3,
   Filter,
   Globe,
+  GripVertical,
   Search,
   Server,
   ShieldOff,
@@ -26,6 +27,7 @@ import {
   PROTOCOL_META,
   PROTOCOL_ORDER,
 } from './hudUtils';
+import { RESIZE_EDGE_CURSOR, useDraggablePanel } from './useDraggablePanel';
 
 function getHostHealthDotClass(health: HostConnectionHealth): string {
   switch (health) {
@@ -100,10 +102,12 @@ function formatOriginCoords(origin: [number, number, number]): string {
   return `(${x}, ${y}, ${z})`;
 }
 
-export function FilterPanel(): JSX.Element {
+export function FilterPanel(): JSX.Element | null {
   const hosts = usePrismStore((s) => s.hosts);
   const activeHostId = usePrismStore((s) => s.activeHostId);
   const viewMode = usePrismStore((s) => s.viewMode);
+  const filterPanelOpen = usePrismStore((s) => s.filterPanelOpen);
+  const setFilterPanelOpen = usePrismStore((s) => s.setFilterPanelOpen);
   const protocolFilter = usePrismStore((s) => s.protocolFilter);
   const toggleProtocol = usePrismStore((s) => s.toggleProtocol);
   const processSearch = usePrismStore((s) => s.processSearch);
@@ -121,6 +125,26 @@ export function FilterPanel(): JSX.Element {
   const selectNode = usePrismStore((s) => s.selectNode);
 
   const [collapsed, setCollapsed] = useState(false);
+
+  const {
+    panelRef,
+    isFloating,
+    isDragging,
+    isResizing,
+    activeResizeEdge,
+    panelStyle,
+    dragHandleProps,
+    getResizeHandleProps,
+    bringToFront,
+  } = useDraggablePanel('filterPanel', {
+    minExpandedHeight: collapsed ? 0 : 220,
+    isCollapsed: collapsed,
+    resizeBounds: {
+      minWidth: 260,
+      maxWidth: 520,
+      minHeight: 220,
+    },
+  });
 
   const activeHost = hosts.find((h) => h.hostId === activeHostId) ?? hosts[0];
   const resolvedHostId = activeHost?.hostId ?? activeHostId ?? LOCAL_HOST_ID;
@@ -238,29 +262,66 @@ export function FilterPanel(): JSX.Element {
     return '표시할 원격 항성이 없습니다.';
   }, [isLocalHost, remoteStars.length, activeHostHealth, activeHostLabel]);
 
+  if (!filterPanelOpen) {
+    return null;
+  }
+
   return (
-    <aside className="pointer-events-auto w-72 lg:w-80 max-h-full flex flex-col rounded-2xl bg-slate-950/70 backdrop-blur-md border border-cyan-500/20 shadow-[0_0_25px_rgba(0,240,255,0.08)] overflow-hidden">
-      {/* Header */}
-      <div className="px-3.5 py-2.5 border-b border-cyan-500/15 space-y-1.5">
-        <div className="flex items-center justify-between gap-2">
+    <aside
+      ref={panelRef}
+      style={panelStyle}
+      onWheel={(e) => e.stopPropagation()}
+      onPointerDown={bringToFront}
+      aria-label="프리즘 필터 및 워프"
+      className={`relative pointer-events-auto w-72 lg:w-80 max-h-full flex flex-col rounded-2xl bg-slate-950/70 backdrop-blur-md border ${
+        isDragging || isResizing
+          ? 'border-cyan-300/70 shadow-[0_0_34px_rgba(0,240,255,0.22)]'
+          : 'border-cyan-500/20 shadow-[0_0_25px_rgba(0,240,255,0.08)]'
+      }`}
+    >
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden rounded-[15px]">
+        {/* Header */}
+      <div className="shrink-0 px-3.5 py-2.5 border-b border-cyan-500/15 space-y-1.5">
+        <div
+          {...dragHandleProps}
+          className={`flex items-center justify-between gap-2 select-none touch-none ${
+            isDragging ? 'cursor-grabbing' : 'cursor-grab'
+          }`}
+        >
           <div className="flex items-center gap-2 min-w-0">
+            <GripVertical
+              className="h-3.5 w-3.5 text-slate-500 shrink-0 -ml-1"
+              aria-hidden="true"
+            />
             <Filter className="h-3.5 w-3.5 text-cyan-300 shrink-0" />
             <span className="font-mono text-xs font-semibold tracking-wider uppercase text-cyan-100 truncate">
               프리즘 필터 & 워프
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => setCollapsed((v) => !v)}
-            aria-label={collapsed ? '필터 패널 펼치기' : '필터 패널 접기'}
-            className="rounded-md p-1 text-slate-400 hover:bg-slate-800/70 hover:text-cyan-200 transition shrink-0"
-          >
-            {collapsed ? (
-              <ChevronDown className="h-4 w-4" />
-            ) : (
-              <ChevronUp className="h-4 w-4" />
-            )}
-          </button>
+          <div data-no-drag className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCollapsed((v) => !v)}
+              title={collapsed ? '필터 패널 펼치기' : '필터 패널 접기'}
+              aria-label={collapsed ? '필터 패널 펼치기' : '필터 패널 접기'}
+              className="rounded-md p-1 text-slate-400 hover:bg-slate-800/70 hover:text-cyan-200 transition shrink-0"
+            >
+              {collapsed ? (
+                <ChevronDown className="h-4 w-4" />
+              ) : (
+                <ChevronUp className="h-4 w-4" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterPanelOpen(false)}
+              title="필터 패널 닫기"
+              aria-label="필터 패널 닫기"
+              className="rounded-md p-1 text-slate-400 hover:bg-slate-800/70 hover:text-cyan-200 transition shrink-0"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {/* Active Galaxy Host Banner */}
@@ -320,9 +381,12 @@ export function FilterPanel(): JSX.Element {
       </div>
 
       {!collapsed && (
-        <div className="flex flex-col min-h-0 overflow-hidden">
+        <div
+          onWheel={(e) => e.stopPropagation()}
+          className="flex-1 flex flex-col min-h-0 overflow-y-auto overscroll-contain cosmos-scrollbar"
+        >
           {/* Protocol Prism Toggles */}
-          <div className="px-3.5 pt-3 pb-2.5 border-b border-slate-800/80">
+          <div className="shrink-0 px-3.5 pt-3 pb-2.5 border-b border-slate-800/80">
             <div className="flex items-center justify-between mb-2">
               <span className="text-[10px] uppercase tracking-wider text-slate-400">
                 프로토콜 프리즘 스펙트럼
@@ -387,7 +451,10 @@ export function FilterPanel(): JSX.Element {
           </div>
 
           {/* Clickable Warp Lists */}
-          <div className="flex-1 min-h-0 overflow-y-auto cosmos-scrollbar px-3.5 py-2.5 space-y-3">
+          <div
+            onWheel={(e) => e.stopPropagation()}
+            className="flex-1 min-h-[120px] overflow-y-auto cosmos-scrollbar px-3.5 py-2.5 space-y-3"
+          >
             {/* Top Pinned Favorites Section */}
             {hasFavorites && (
               <div>
@@ -907,6 +974,142 @@ export function FilterPanel(): JSX.Element {
             </div>
           </div>
         </div>
+      )}
+      </div>
+
+      {/* Tactile SF Resize Handles */}
+      {!collapsed && (
+        <>
+          {/* Right edge (always available: docked left & floating) */}
+          <div
+            {...getResizeHandleProps('e')}
+            className={`group absolute inset-y-3 -right-1.5 z-20 w-2 select-none touch-none ${RESIZE_EDGE_CURSOR.e}`}
+          >
+            <span
+              className={`pointer-events-none absolute inset-y-2 left-[1px] w-[2px] rounded-full transition-all duration-150 ${
+                activeResizeEdge === 'e'
+                  ? 'bg-cyan-300 opacity-100 shadow-[0_0_10px_rgba(34,211,238,0.85)]'
+                  : 'bg-cyan-400/75 opacity-0 group-hover:opacity-100 shadow-[0_0_8px_rgba(34,211,238,0.55)]'
+              }`}
+            />
+          </div>
+
+          {/* Bottom edge (always available: docked & floating) */}
+          <div
+            {...getResizeHandleProps('s')}
+            className={`group absolute inset-x-4 -bottom-1.5 z-20 h-2 select-none touch-none ${RESIZE_EDGE_CURSOR.s}`}
+          >
+            <span
+              className={`pointer-events-none absolute inset-x-2 top-[1px] h-[2px] rounded-full transition-all duration-150 ${
+                activeResizeEdge === 's'
+                  ? 'bg-cyan-300 opacity-100 shadow-[0_0_10px_rgba(34,211,238,0.85)]'
+                  : 'bg-cyan-400/75 opacity-0 group-hover:opacity-100 shadow-[0_0_8px_rgba(34,211,238,0.55)]'
+              }`}
+            />
+          </div>
+
+          {/* Bottom-right corner diagonal grip (always available) */}
+          <div
+            {...getResizeHandleProps('se')}
+            className={`group absolute -bottom-0.5 -right-0.5 z-30 flex h-5 w-5 items-end justify-end p-1 select-none touch-none ${RESIZE_EDGE_CURSOR.se}`}
+          >
+            <svg
+              viewBox="0 0 12 12"
+              aria-hidden="true"
+              className={`h-2.5 w-2.5 transition-all duration-150 ${
+                activeResizeEdge === 'se'
+                  ? 'text-cyan-200 drop-shadow-[0_0_6px_rgba(34,211,238,0.95)] scale-110'
+                  : 'text-cyan-400/45 group-hover:text-cyan-200 group-hover:drop-shadow-[0_0_5px_rgba(34,211,238,0.75)]'
+              }`}
+            >
+              <path
+                d="M10.5 3.5L3.5 10.5M10.5 7.5L7.5 10.5"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+              />
+            </svg>
+          </div>
+
+          {/* Additional edges & corners when floating */}
+          {isFloating && (
+            <>
+              <div
+                {...getResizeHandleProps('w')}
+                className={`group absolute inset-y-3 -left-1.5 z-20 w-2 select-none touch-none ${RESIZE_EDGE_CURSOR.w}`}
+              >
+                <span
+                  className={`pointer-events-none absolute inset-y-2 right-[1px] w-[2px] rounded-full transition-all duration-150 ${
+                    activeResizeEdge === 'w'
+                      ? 'bg-cyan-300 opacity-100 shadow-[0_0_10px_rgba(34,211,238,0.85)]'
+                      : 'bg-cyan-400/75 opacity-0 group-hover:opacity-100 shadow-[0_0_8px_rgba(34,211,238,0.55)]'
+                  }`}
+                />
+              </div>
+
+              <div
+                {...getResizeHandleProps('n')}
+                className={`group absolute inset-x-4 -top-1.5 z-20 h-2 select-none touch-none ${RESIZE_EDGE_CURSOR.n}`}
+              >
+                <span
+                  className={`pointer-events-none absolute inset-x-2 bottom-[1px] h-[2px] rounded-full transition-all duration-150 ${
+                    activeResizeEdge === 'n'
+                      ? 'bg-cyan-300 opacity-100 shadow-[0_0_10px_rgba(34,211,238,0.85)]'
+                      : 'bg-cyan-400/75 opacity-0 group-hover:opacity-100 shadow-[0_0_8px_rgba(34,211,238,0.55)]'
+                  }`}
+                />
+              </div>
+
+              <div
+                {...getResizeHandleProps('sw')}
+                className={`group absolute -bottom-0.5 -left-0.5 z-30 flex h-5 w-5 items-end justify-start p-1 select-none touch-none ${RESIZE_EDGE_CURSOR.sw}`}
+              >
+                <svg
+                  viewBox="0 0 12 12"
+                  aria-hidden="true"
+                  className={`h-2.5 w-2.5 transition-all duration-150 ${
+                    activeResizeEdge === 'sw'
+                      ? 'text-cyan-200 drop-shadow-[0_0_6px_rgba(34,211,238,0.95)] scale-110'
+                      : 'text-cyan-400/40 group-hover:text-cyan-200 group-hover:drop-shadow-[0_0_5px_rgba(34,211,238,0.75)]'
+                  }`}
+                >
+                  <path
+                    d="M1.5 3.5L8.5 10.5M1.5 7.5L4.5 10.5"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              </div>
+
+              <div
+                {...getResizeHandleProps('nw')}
+                className={`group absolute -top-1 -left-1 z-30 h-3.5 w-3.5 select-none touch-none ${RESIZE_EDGE_CURSOR.nw}`}
+              >
+                <span
+                  className={`pointer-events-none absolute top-1 left-1 h-2 w-2 rounded-tl-md border-t-2 border-l-2 transition-opacity duration-150 ${
+                    activeResizeEdge === 'nw'
+                      ? 'border-cyan-300 opacity-100'
+                      : 'border-cyan-400/80 opacity-0 group-hover:opacity-100'
+                  }`}
+                />
+              </div>
+
+              <div
+                {...getResizeHandleProps('ne')}
+                className={`group absolute -top-1 -right-1 z-30 h-3.5 w-3.5 select-none touch-none ${RESIZE_EDGE_CURSOR.ne}`}
+              >
+                <span
+                  className={`pointer-events-none absolute top-1 right-1 h-2 w-2 rounded-tr-md border-t-2 border-r-2 transition-opacity duration-150 ${
+                    activeResizeEdge === 'ne'
+                      ? 'border-cyan-300 opacity-100'
+                      : 'border-cyan-400/80 opacity-0 group-hover:opacity-100'
+                  }`}
+                />
+              </div>
+            </>
+          )}
+        </>
       )}
     </aside>
   );
