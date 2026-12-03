@@ -9,17 +9,22 @@ import {
   Flame,
   Globe,
   History,
+  Pencil,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
   ShieldOff,
   Sparkles,
   Star,
+  Trash2,
+  Unplug,
   X,
 } from 'lucide-react';
 import { LOCAL_HOST_ID } from '../types/network';
 import { satKey, sceneBuffer, starKey } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
+import { DeleteHostConfirmModal } from './DeleteHostConfirmModal';
 import {
   classifyIpProtection,
   formatBytesPerSec,
@@ -52,6 +57,10 @@ export function NodeInspector(): JSX.Element | null {
   const toggleFavoriteRemote = usePrismStore((s) => s.toggleFavoriteRemote);
   const dvrMode = usePrismStore((s) => s.dvrMode);
   const returnToLive = usePrismStore((s) => s.returnToLive);
+  const connectHost = usePrismStore((s) => s.connectHost);
+  const disconnectHost = usePrismStore((s) => s.disconnectHost);
+  const removeHost = usePrismStore((s) => s.removeHost);
+  const openHostEdit = usePrismStore((s) => s.openHostEdit);
 
   const isReplay = dvrMode === 'replay';
 
@@ -59,6 +68,11 @@ export function NodeInspector(): JSX.Element | null {
   const [armedPid, setArmedPid] = useState<number | null>(null);
   const [armedIp, setArmedIp] = useState<string | null>(null);
   const [nowTickMs, setNowTickMs] = useState(() => Date.now());
+  const [hostActionBusy, setHostActionBusy] = useState<'disconnect' | 'reconnect' | 'delete' | null>(null);
+  const [hostActionError, setHostActionError] = useState<string | null>(null);
+  const [confirmDeleteHostOpen, setConfirmDeleteHostOpen] = useState(false);
+  const [reconnectPwdOpen, setReconnectPwdOpen] = useState(false);
+  const [reconnectPwdValue, setReconnectPwdValue] = useState('');
 
   const isOpen = selectedNode !== null;
   const targetHostId =
@@ -86,6 +100,10 @@ export function NodeInspector(): JSX.Element | null {
   useEffect(() => {
     setArmedPid(null);
     setArmedIp(null);
+    setHostActionError(null);
+    setConfirmDeleteHostOpen(false);
+    setReconnectPwdOpen(false);
+    setReconnectPwdValue('');
   }, [selectedNode?.kind, selectedNode?.id, selectedNode?.hostId]);
 
   useEffect(() => {
@@ -284,6 +302,155 @@ export function NodeInspector(): JSX.Element | null {
               </span>
             </div>
           </div>
+
+          {!isLocalHost && targetHost && (
+            <div className="rounded-xl border border-cyan-500/20 bg-slate-900/55 p-2.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-200/80">
+                  호스트 관리
+                </span>
+                <span className="font-mono text-[10px] text-slate-400 uppercase">
+                  {targetHost.health}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                {targetHost.health === 'connected' ||
+                targetHost.health === 'connecting' ||
+                targetHost.health === 'simulated' ? (
+                  <button
+                    type="button"
+                    disabled={hostActionBusy !== null}
+                    onClick={() => {
+                      setHostActionError(null);
+                      setHostActionBusy('disconnect');
+                      void disconnectHost(targetHost.hostId)
+                        .catch((err) => {
+                          setHostActionError(err instanceof Error ? err.message : String(err));
+                        })
+                        .finally(() => {
+                          setHostActionBusy(null);
+                        });
+                    }}
+                    className="inline-flex items-center justify-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/20 disabled:opacity-45 disabled:pointer-events-none transition"
+                  >
+                    <Unplug className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{hostActionBusy === 'disconnect' ? '해제 중...' : '연결 해제'}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={hostActionBusy !== null}
+                    onClick={() => {
+                      setHostActionError(null);
+                      if (
+                        !targetHost.isDemo &&
+                        targetHost.transport === 'ssh-tunnel' &&
+                        targetHost.sshConfig?.authMode === 'password' &&
+                        !targetHost.sshPasswordCached
+                      ) {
+                        setReconnectPwdOpen((prev) => !prev);
+                        return;
+                      }
+                      setHostActionBusy('reconnect');
+                      void connectHost(targetHost.hostId)
+                        .catch((err) => {
+                          setHostActionError(err instanceof Error ? err.message : String(err));
+                        })
+                        .finally(() => {
+                          setHostActionBusy(null);
+                        });
+                    }}
+                    className="inline-flex items-center justify-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2 py-1.5 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/20 disabled:opacity-45 disabled:pointer-events-none transition"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 shrink-0 ${hostActionBusy === 'reconnect' ? 'animate-spin' : ''}`} />
+                    <span className="truncate">{hostActionBusy === 'reconnect' ? '연결 중...' : '재연결'}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={hostActionBusy !== null || Boolean(targetHost.isDemo)}
+                  onClick={() => {
+                    setHostActionError(null);
+                    openHostEdit(targetHost.hostId);
+                  }}
+                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-cyan-500/35 bg-cyan-500/10 px-2 py-1.5 text-[11px] font-semibold text-cyan-100 hover:bg-cyan-500/20 disabled:opacity-45 disabled:pointer-events-none transition"
+                >
+                  <Pencil className="h-3.5 w-3.5 shrink-0" />
+                  <span>수정</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={hostActionBusy !== null}
+                  onClick={() => {
+                    setHostActionError(null);
+                    setConfirmDeleteHostOpen(true);
+                  }}
+                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/12 px-2 py-1.5 text-[11px] font-semibold text-rose-100 hover:bg-rose-500/25 disabled:opacity-45 disabled:pointer-events-none transition"
+                >
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>삭제</span>
+                </button>
+              </div>
+
+              {reconnectPwdOpen && (
+                <div className="rounded-lg border border-cyan-500/30 bg-slate-950/70 p-2 space-y-2">
+                  <div className="text-[11px] text-cyan-200/90">
+                    SSH 비밀번호를 입력해 재연결합니다.
+                  </div>
+                  <input
+                    type="password"
+                    value={reconnectPwdValue}
+                    onChange={(e) => setReconnectPwdValue(e.target.value)}
+                    placeholder="SSH 비밀번호"
+                    className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-cyan-400 focus:outline-none"
+                  />
+                  <div className="flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReconnectPwdOpen(false);
+                        setReconnectPwdValue('');
+                      }}
+                      className="rounded-md border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800 transition"
+                    >
+                      취소
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!reconnectPwdValue.trim() || hostActionBusy !== null}
+                      onClick={() => {
+                        setHostActionError(null);
+                        setHostActionBusy('reconnect');
+                        void connectHost(targetHost.hostId, reconnectPwdValue)
+                          .then(() => {
+                            setReconnectPwdOpen(false);
+                            setReconnectPwdValue('');
+                          })
+                          .catch((err) => {
+                            setHostActionError(err instanceof Error ? err.message : String(err));
+                          })
+                          .finally(() => {
+                            setHostActionBusy(null);
+                          });
+                      }}
+                      className="rounded-md border border-emerald-400/50 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-45 transition"
+                    >
+                      연결
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {hostActionError && (
+                <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-2.5 py-1.5 text-[11px] text-rose-200 break-words">
+                  {hostActionError}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       );
     }
@@ -927,6 +1094,30 @@ export function NodeInspector(): JSX.Element | null {
       <div className="flex-1 min-h-0 overflow-y-auto cosmos-scrollbar p-3.5">
         {renderBody()}
       </div>
+
+      {confirmDeleteHostOpen && targetHost && !isLocalHost && (
+        <DeleteHostConfirmModal
+          hostLabel={targetHost.label}
+          busy={hostActionBusy === 'delete'}
+          onCancel={() => setConfirmDeleteHostOpen(false)}
+          onConfirm={() => {
+            setHostActionError(null);
+            setHostActionBusy('delete');
+            void removeHost(targetHost.hostId)
+              .then(() => {
+                setConfirmDeleteHostOpen(false);
+                selectNode(null);
+              })
+              .catch((err) => {
+                setConfirmDeleteHostOpen(false);
+                setHostActionError(err instanceof Error ? err.message : String(err));
+              })
+              .finally(() => {
+                setHostActionBusy(null);
+              });
+          }}
+        />
+      )}
     </aside>
   );
 }

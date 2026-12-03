@@ -32,6 +32,7 @@ import {
   type SshAuthMode,
 } from '../types/network';
 import { usePrismStore } from '../store/usePrismStore';
+import { DeleteHostConfirmModal } from './DeleteHostConfirmModal';
 
 function generateRandomToken(byteLen = 18): string {
   const bytes = new Uint8Array(byteLen);
@@ -118,6 +119,7 @@ type ModalView = 'list' | 'register' | 'edit';
 
 export function HostRegisterModal(): JSX.Element | null {
   const hostRegisterOpen = usePrismStore((s) => s.hostRegisterOpen);
+  const hostEditTargetId = usePrismStore((s) => s.hostEditTargetId);
   const setHostRegisterOpen = usePrismStore((s) => s.setHostRegisterOpen);
   const hosts = usePrismStore((s) => s.hosts);
   const registerHost = usePrismStore((s) => s.registerHost);
@@ -156,6 +158,7 @@ export function HostRegisterModal(): JSX.Element | null {
   const [busyHostId, setBusyHostId] = useState<string | null>(null);
   const [reconnectPasswordTarget, setReconnectPasswordTarget] = useState<string | null>(null);
   const [reconnectPassword, setReconnectPassword] = useState('');
+  const [deleteConfirmHost, setDeleteConfirmHost] = useState<{ hostId: string; label: string } | null>(null);
 
   const remoteHosts = useMemo(
     () => hosts.filter((h) => h.hostId !== LOCAL_HOST_ID),
@@ -248,10 +251,17 @@ export function HostRegisterModal(): JSX.Element | null {
       setDeployStatusMsg(null);
       setReconnectPasswordTarget(null);
       setReconnectPassword('');
+      setDeleteConfirmHost(null);
       return;
     }
     setErrorMsg(null);
     void refreshHosts();
+    if (hostEditTargetId) {
+      const target = hosts.find((h) => h.hostId === hostEditTargetId);
+      if (target) {
+        startEditHost(target);
+      }
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setHostRegisterOpen(false);
@@ -259,7 +269,7 @@ export function HostRegisterModal(): JSX.Element | null {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hostRegisterOpen, refreshHosts, returnToListView, setHostRegisterOpen]);
+  }, [hostRegisterOpen, hostEditTargetId, refreshHosts, returnToListView, setHostRegisterOpen, startEditHost]);
 
   const parsedRemotePort = useMemo(() => {
     const num = Number(remoteAgentPort);
@@ -1176,7 +1186,9 @@ export function HostRegisterModal(): JSX.Element | null {
                           <button
                             type="button"
                             disabled={busy || isDemo}
-                            onClick={() => void handleHostAction(host.hostId, 'remove')}
+                            onClick={() =>
+                              setDeleteConfirmHost({ hostId: host.hostId, label: host.label })
+                            }
                             title={isDemo ? '데모 은하는 Demo Galaxies 토글로 해제하세요.' : '호스트 삭제'}
                             className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1.5 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-45 transition"
                           >
@@ -1269,6 +1281,20 @@ export function HostRegisterModal(): JSX.Element | null {
           )}
         </div>
       </div>
+
+      {deleteConfirmHost && (
+        <DeleteHostConfirmModal
+          hostLabel={deleteConfirmHost.label}
+          busy={busyHostId === deleteConfirmHost.hostId}
+          onCancel={() => setDeleteConfirmHost(null)}
+          onConfirm={() => {
+            const targetId = deleteConfirmHost.hostId;
+            void handleHostAction(targetId, 'remove').finally(() => {
+              setDeleteConfirmHost(null);
+            });
+          }}
+        />
+      )}
     </div>
   );
 }

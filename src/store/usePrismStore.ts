@@ -75,6 +75,7 @@ export interface PrismStoreState {
   viewMode: 'galaxy' | 'universe';
   multiGalaxyDemo: boolean;
   hostRegisterOpen: boolean;
+  hostEditTargetId: string | null;
   cinematicMode: boolean;
   cinematicHidden: boolean;
   protocolFilter: ProtocolFilterState;
@@ -106,6 +107,7 @@ export interface PrismStoreState {
   focusGalaxy: (hostId: string) => void;
   setUniverseView: () => void;
   setHostRegisterOpen: (open: boolean) => void;
+  openHostEdit: (hostId: string) => void;
   toggleCinematicMode: () => void;
   setCinematicHidden: (hidden: boolean) => void;
   setMode: (mode: CaptureMode) => Promise<void>;
@@ -1245,6 +1247,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       viewMode: 'galaxy',
       multiGalaxyDemo: false,
       hostRegisterOpen: false,
+      hostEditTargetId: null,
       cinematicMode: false,
       cinematicHidden: false,
       protocolFilter: {
@@ -1696,7 +1699,16 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       setHostRegisterOpen: (open: boolean) => {
         set((state) => ({
           hostRegisterOpen: open,
+          ...(open ? {} : { hostEditTargetId: null }),
           ...(open && state.cinematicHidden ? { cinematicHidden: false } : {}),
+        }));
+      },
+
+      openHostEdit: (hostId: string) => {
+        set((state) => ({
+          hostRegisterOpen: true,
+          hostEditTargetId: hostId,
+          ...(state.cinematicHidden ? { cinematicHidden: false } : {}),
         }));
       },
 
