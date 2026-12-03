@@ -1,4 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import {
   LOCAL_HOST_ID,
@@ -6,6 +7,7 @@ import {
   type BlockIpResultDto,
   type CaptureMode,
   type CaptureStatusDto,
+  type DeployAgentResultDto,
   type HostInfoDto,
   type KillProcessResultDto,
   type PacketDirection,
@@ -95,6 +97,7 @@ export interface PrismStoreState {
   removeHost: (hostId: string) => Promise<void>;
   connectHost: (hostId: string, sshPassword?: string) => Promise<void>;
   disconnectHost: (hostId: string) => Promise<void>;
+  deployRemoteAgent: (hostId: string, sshPassword?: string) => Promise<DeployAgentResultDto>;
   setMultiGalaxyDemo: (enabled: boolean) => Promise<void>;
   focusGalaxy: (hostId: string) => void;
   setUniverseView: () => void;
@@ -168,6 +171,10 @@ const DEFAULT_LOCAL_HOST: HostInfoDto = {
   allowControl: true,
   galaxyOrigin: [0, 0, 0],
   message: null,
+  isDemo: false,
+  agentStatus: 'unknown',
+  remoteAgentVersion: null,
+  expectedAgentVersion: null,
 };
 
 const UI_THROTTLE_MS = 200;
@@ -1030,6 +1037,10 @@ function buildDemoHosts(): HostInfoDto[] {
       allowControl: true,
       galaxyOrigin: computeMockGalaxyOrigin(0),
       message: 'Simulated Linux production galaxy',
+      isDemo: true,
+      agentStatus: 'unknown',
+      remoteAgentVersion: null,
+      expectedAgentVersion: null,
     },
     {
       hostId: 'sim-win-build',
@@ -1044,6 +1055,10 @@ function buildDemoHosts(): HostInfoDto[] {
       allowControl: true,
       galaxyOrigin: computeMockGalaxyOrigin(1),
       message: 'Simulated Windows build galaxy',
+      isDemo: true,
+      agentStatus: 'unknown',
+      remoteAgentVersion: null,
+      expectedAgentVersion: null,
     },
   ];
 }
@@ -1095,6 +1110,10 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       });
     };
 
+    const hydratedRemoteHosts = new Set<string>();
+    let hostsEventUnlisten: UnlistenFn | null = null;
+    let lastConnectingRefreshMs = 0;
+
     const hydrateBlockedIpsForHost = async (hostId: string) => {
       if (!isTauriRuntime()) return;
       try {
@@ -1142,6 +1161,13 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
 
       const state = get();
       const now = performance.now();
+      if (!isLocal && now - lastConnectingRefreshMs >= 1000) {
+        const hostEntry = state.hosts.find((h) => h.hostId === hostId);
+        if (!hostEntry || hostEntry.health === 'connecting' || hostEntry.health === 'disconnected') {
+          lastConnectingRefreshMs = now;
+          void get().refreshHosts();
+        }
+      }
       const shouldIngest = !state.paused && (state.dvrMode === 'live' || !isLocal);
 
       if (shouldIngest) {
@@ -1266,11 +1292,34 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           );
 
           try {
+            if (!hostsEventUnlisten) {
+              hostsEventUnlisten = await listen<HostInfoDto[]>('hosts-updated', (event) => {
+                if (!Array.isArray(event.payload)) return;
+                applyHostsList(event.payload);
+                for (const h of event.payload) {
+                  if (h.hostId === LOCAL_HOST_ID) continue;
+                  if (h.health === 'connected' || h.health === 'simulated') {
+                    if (!hydratedRemoteHosts.has(h.hostId)) {
+                      hydratedRemoteHosts.add(h.hostId);
+                      void hydrateBlockedIpsForHost(h.hostId);
+                    }
+                  } else {
+                    hydratedRemoteHosts.delete(h.hostId);
+                  }
+                }
+              });
+            }
+          } catch {
+            // Event listener may be unavailable in non-Tauri contexts.
+          }
+
+          try {
             const channel = new Channel<PacketTickBatch>();
             channel.onmessage = (batch) => {
               handleTickBatch(batch);
             };
             await invoke('subscribe_network_stream', { onTick: channel });
+            await get().refreshHosts();
             return;
           } catch (err) {
             streamStarted = false;
@@ -1369,6 +1418,10 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           galaxyOrigin: computeMockGalaxyOrigin(remoteCount),
           message: 'Browser preview host entry',
           sshPasswordCached: Boolean(req.sshPassword),
+          isDemo: false,
+          agentStatus: 'unknown',
+          remoteAgentVersion: null,
+          expectedAgentVersion: null,
         };
         applyHostsList([...currentHosts, created]);
         return created;
@@ -1443,6 +1496,24 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
             : h,
         );
         applyHostsList(nextHosts);
+      },
+
+      deployRemoteAgent: async (hostId: string, sshPassword?: string) => {
+        if (isTauriRuntime()) {
+          const result = await invoke<DeployAgentResultDto>('deploy_remote_agent', {
+            hostId,
+            sshPassword: sshPassword ?? null,
+          });
+          await get().refreshHosts();
+          return result;
+        }
+        return {
+          hostId,
+          ok: false,
+          arch: null,
+          setcapApplied: false,
+          message: '원격 에이전트 배포는 데스크톱 앱(Tauri) 환경에서만 지원됩니다.',
+        };
       },
 
       setMultiGalaxyDemo: async (enabled: boolean) => {

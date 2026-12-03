@@ -14,6 +14,7 @@ import {
   Shield,
   Terminal,
   Trash2,
+  UploadCloud,
   X,
 } from 'lucide-react';
 import {
@@ -21,6 +22,7 @@ import {
   type HostConnectionHealth,
   type HostOs,
   type HostTransportMode,
+  type RemoteAgentStatus,
   type SshAuthMode,
 } from '../types/network';
 import { usePrismStore } from '../store/usePrismStore';
@@ -76,6 +78,36 @@ function getHealthBadge(health: HostConnectionHealth): {
   }
 }
 
+function getAgentStatusBadge(
+  status: RemoteAgentStatus,
+  remoteVersion?: string | null,
+  expectedVersion?: string | null,
+): { label: string; className: string } | null {
+  switch (status) {
+    case 'not-installed':
+      return {
+        label: '에이전트 미설치',
+        className: 'border-rose-400/50 bg-rose-500/15 text-rose-200',
+      };
+    case 'outdated': {
+      const currentVer = remoteVersion ? `v${remoteVersion}` : '구버전';
+      const targetVer = expectedVersion ? ` → v${expectedVersion}` : '';
+      return {
+        label: `업데이트 필요 (${currentVer}${targetVer})`,
+        className: 'border-amber-400/50 bg-amber-500/15 text-amber-200',
+      };
+    }
+    case 'ready':
+      return {
+        label: `agent ${remoteVersion ? `v${remoteVersion}` : 'ready'}`,
+        className: 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200',
+      };
+    case 'unknown':
+    default:
+      return null;
+  }
+}
+
 export function HostRegisterModal(): JSX.Element | null {
   const hostRegisterOpen = usePrismStore((s) => s.hostRegisterOpen);
   const setHostRegisterOpen = usePrismStore((s) => s.setHostRegisterOpen);
@@ -84,6 +116,8 @@ export function HostRegisterModal(): JSX.Element | null {
   const removeHost = usePrismStore((s) => s.removeHost);
   const connectHost = usePrismStore((s) => s.connectHost);
   const disconnectHost = usePrismStore((s) => s.disconnectHost);
+  const deployRemoteAgent = usePrismStore((s) => s.deployRemoteAgent);
+  const refreshHosts = usePrismStore((s) => s.refreshHosts);
   const focusGalaxy = usePrismStore((s) => s.focusGalaxy);
 
   const [label, setLabel] = useState('');
@@ -103,6 +137,7 @@ export function HostRegisterModal(): JSX.Element | null {
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [deployStatusMsg, setDeployStatusMsg] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedSetcap, setCopiedSetcap] = useState(false);
   const [busyHostId, setBusyHostId] = useState<string | null>(null);
@@ -112,6 +147,7 @@ export function HostRegisterModal(): JSX.Element | null {
   useEffect(() => {
     if (!hostRegisterOpen) return;
     setErrorMsg(null);
+    void refreshHosts();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setHostRegisterOpen(false);
@@ -119,7 +155,7 @@ export function HostRegisterModal(): JSX.Element | null {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hostRegisterOpen, setHostRegisterOpen]);
+  }, [hostRegisterOpen, refreshHosts, setHostRegisterOpen]);
 
   const parsedRemotePort = useMemo(() => {
     const num = Number(remoteAgentPort);
@@ -142,7 +178,8 @@ export function HostRegisterModal(): JSX.Element | null {
     return `${binary} --label "${safeLabel}" --listen ${listenAddr} --token "${safeToken}"`;
   }, [os, label, token, transport, parsedRemotePort]);
 
-  const linuxSetcapCmd = 'sudo setcap cap_net_raw,cap_net_admin=eip $(which prism-agent)';
+  const linuxSetcapCmd =
+    'sudo setcap cap_net_raw,cap_net_admin,cap_dac_read_search,cap_sys_ptrace=eip $(which prism-agent)';
 
   if (!hostRegisterOpen) {
     return null;
@@ -235,14 +272,22 @@ export function HostRegisterModal(): JSX.Element | null {
 
   const handleHostAction = async (
     hostId: string,
-    action: 'connect' | 'disconnect' | 'remove',
+    action: 'connect' | 'disconnect' | 'remove' | 'deploy',
     password?: string,
   ) => {
     setBusyHostId(hostId);
     setErrorMsg(null);
+    setDeployStatusMsg(null);
     try {
       if (action === 'connect') {
         await connectHost(hostId, password);
+        if (reconnectPasswordTarget === hostId) {
+          setReconnectPasswordTarget(null);
+          setReconnectPassword('');
+        }
+      } else if (action === 'deploy') {
+        const res = await deployRemoteAgent(hostId, password);
+        setDeployStatusMsg(res.message);
         if (reconnectPasswordTarget === hostId) {
           setReconnectPasswordTarget(null);
           setReconnectPassword('');
@@ -300,13 +345,23 @@ export function HostRegisterModal(): JSX.Element | null {
           </button>
         </div>
 
+        {(errorMsg || deployStatusMsg) && (
+          <div className="px-5 pt-3 space-y-2">
+            {errorMsg && (
+              <div className="rounded-xl border border-rose-500/50 bg-rose-950/50 px-3.5 py-2.5 text-xs text-rose-200">
+                {errorMsg}
+              </div>
+            )}
+            {deployStatusMsg && (
+              <div className="rounded-xl border border-emerald-500/50 bg-emerald-950/50 px-3.5 py-2.5 text-xs text-emerald-200">
+                {deployStatusMsg}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Scrollable Content */}
         <div className="flex-1 min-h-0 overflow-y-auto cosmos-scrollbar p-5 space-y-5">
-          {errorMsg && (
-            <div className="rounded-xl border border-rose-500/50 bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-200">
-              {errorMsg}
-            </div>
-          )}
 
           {/* Register Form */}
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
@@ -673,6 +728,7 @@ export function HostRegisterModal(): JSX.Element | null {
             <div className="space-y-2">
               {hosts.map((host) => {
                 const isLocal = host.hostId === LOCAL_HOST_ID;
+                const isDemo = Boolean(host.isDemo);
                 const badge = getHealthBadge(host.health);
                 const isConnectedLike =
                   host.health === 'connected' ||
@@ -683,6 +739,33 @@ export function HostRegisterModal(): JSX.Element | null {
                   !isLocal &&
                   host.transport === 'ssh-tunnel' &&
                   host.sshConfig?.authMode === 'password';
+                const isLinuxSsh =
+                  !isLocal &&
+                  !isDemo &&
+                  host.transport === 'ssh-tunnel' &&
+                  host.os === 'linux';
+                const agentStatus = host.agentStatus ?? 'unknown';
+                const agentNeedsInstallOrUpdate =
+                  isLinuxSsh &&
+                  (agentStatus === 'not-installed' || agentStatus === 'outdated');
+                const agentBadge = isLinuxSsh
+                  ? getAgentStatusBadge(
+                      agentStatus,
+                      host.remoteAgentVersion,
+                      host.expectedAgentVersion,
+                    )
+                  : null;
+                const deployLabel =
+                  agentStatus === 'not-installed'
+                    ? '에이전트 설치'
+                    : agentStatus === 'outdated'
+                      ? '에이전트 업데이트'
+                      : '에이전트 설치/업데이트';
+                const deployBtnClassName = agentNeedsInstallOrUpdate
+                  ? agentStatus === 'outdated'
+                    ? 'inline-flex items-center gap-1 rounded-lg border border-amber-300/80 bg-amber-500/25 px-2.5 py-1.5 text-[11px] font-semibold text-amber-50 shadow-[0_0_12px_rgba(251,191,36,0.28)] hover:bg-amber-500/35 disabled:opacity-45 transition'
+                    : 'inline-flex items-center gap-1 rounded-lg border border-cyan-300/80 bg-cyan-500/25 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-50 shadow-[0_0_12px_rgba(34,211,238,0.28)] hover:bg-cyan-500/35 disabled:opacity-45 transition'
+                  : 'inline-flex items-center gap-1 rounded-lg border border-cyan-400/50 bg-cyan-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-100 hover:bg-cyan-500/25 disabled:opacity-45 transition';
                 const needsPasswordPrompt = isPasswordSsh && !host.sshPasswordCached;
                 const isPromptOpen = reconnectPasswordTarget === host.hostId;
 
@@ -716,10 +799,15 @@ export function HostRegisterModal(): JSX.Element | null {
                           <span className="rounded border border-slate-700 bg-slate-950/70 px-1.5 py-0.2 font-mono text-[9px] text-slate-300 uppercase">
                             {isLocal
                               ? 'LOCAL'
-                              : host.simulated
+                              : isDemo
                                 ? 'DEMO'
                                 : host.transport}
                           </span>
+                          {!isLocal && !isDemo && host.simulated && (
+                            <span className="rounded border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.2 font-mono text-[9px] font-bold text-amber-200 uppercase">
+                              SIM
+                            </span>
+                          )}
                           {!isLocal && host.transport === 'ssh-tunnel' && (
                             <span
                               className={`rounded border px-1.5 py-0.2 font-mono text-[9px] ${
@@ -729,6 +817,13 @@ export function HostRegisterModal(): JSX.Element | null {
                               }`}
                             >
                               {isPasswordSsh ? 'SSH 비밀번호' : 'SSH 키'}
+                            </span>
+                          )}
+                          {agentBadge && (
+                            <span
+                              className={`rounded border px-1.5 py-0.2 font-mono text-[9px] ${agentBadge.className}`}
+                            >
+                              {agentBadge.label}
                             </span>
                           )}
                           <span
@@ -758,10 +853,31 @@ export function HostRegisterModal(): JSX.Element | null {
 
                       {!isLocal && (
                         <div className="flex items-center gap-1.5 shrink-0">
+                          {isLinuxSsh && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                if (needsPasswordPrompt) {
+                                  setReconnectPasswordTarget(
+                                    isPromptOpen ? null : host.hostId,
+                                  );
+                                  setReconnectPassword('');
+                                } else {
+                                  void handleHostAction(host.hostId, 'deploy');
+                                }
+                              }}
+                              title="SSH로 최신 prism-agent 바이너리를 원격 서버(~/.local/bin/prism-agent)에 자동 설치/업데이트하고 실행합니다."
+                              className={deployBtnClassName}
+                            >
+                              <UploadCloud className={`h-3 w-3 ${busy ? 'animate-pulse' : ''}`} />
+                              <span>{busy ? '배포 중...' : deployLabel}</span>
+                            </button>
+                          )}
                           {isConnectedLike ? (
                             <button
                               type="button"
-                              disabled={busy || host.simulated}
+                              disabled={busy || isDemo}
                               onClick={() => void handleHostAction(host.hostId, 'disconnect')}
                               className="inline-flex items-center gap-1 rounded-lg border border-amber-400/45 bg-amber-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/25 disabled:opacity-45 transition"
                             >
@@ -771,7 +887,12 @@ export function HostRegisterModal(): JSX.Element | null {
                           ) : (
                             <button
                               type="button"
-                              disabled={busy}
+                              disabled={busy || agentNeedsInstallOrUpdate}
+                              title={
+                                agentNeedsInstallOrUpdate
+                                  ? '에이전트 설치 또는 업데이트가 필요합니다.'
+                                  : undefined
+                              }
                               onClick={() => {
                                 if (needsPasswordPrompt) {
                                   setReconnectPasswordTarget(
@@ -790,9 +911,9 @@ export function HostRegisterModal(): JSX.Element | null {
                           )}
                           <button
                             type="button"
-                            disabled={busy || host.simulated}
+                            disabled={busy || isDemo}
                             onClick={() => void handleHostAction(host.hostId, 'remove')}
-                            title={host.simulated ? '데모 은하는 Demo Galaxies 토글로 해제하세요.' : '호스트 삭제'}
+                            title={isDemo ? '데모 은하는 Demo Galaxies 토글로 해제하세요.' : '호스트 삭제'}
                             className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1.5 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-45 transition"
                           >
                             <Trash2 className="h-3 w-3" />
@@ -802,7 +923,7 @@ export function HostRegisterModal(): JSX.Element | null {
                       )}
                     </div>
 
-                    {!isLocal && !isConnectedLike && isPromptOpen && (
+                    {!isLocal && isPromptOpen && (
                       <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/80">
                         <div className="relative flex-1 min-w-[180px]">
                           <Lock className="h-3 w-3 text-amber-300 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -811,11 +932,11 @@ export function HostRegisterModal(): JSX.Element | null {
                             value={reconnectPassword}
                             onChange={(e) => setReconnectPassword(e.target.value)}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter' && reconnectPassword) {
+                              if (e.key === 'Enter' && reconnectPassword && !busy) {
                                 e.preventDefault();
                                 void handleHostAction(
                                   host.hostId,
-                                  'connect',
+                                  agentNeedsInstallOrUpdate ? 'deploy' : 'connect',
                                   reconnectPassword,
                                 );
                               }
@@ -827,7 +948,12 @@ export function HostRegisterModal(): JSX.Element | null {
                         </div>
                         <button
                           type="button"
-                          disabled={busy || !reconnectPassword}
+                          disabled={busy || !reconnectPassword || agentNeedsInstallOrUpdate}
+                          title={
+                            agentNeedsInstallOrUpdate
+                              ? '에이전트 설치 또는 업데이트가 필요합니다.'
+                              : undefined
+                          }
                           onClick={() =>
                             void handleHostAction(host.hostId, 'connect', reconnectPassword)
                           }
@@ -835,6 +961,18 @@ export function HostRegisterModal(): JSX.Element | null {
                         >
                           비밀번호로 연결
                         </button>
+                        {host.os === 'linux' && (
+                          <button
+                            type="button"
+                            disabled={busy || !reconnectPassword}
+                            onClick={() =>
+                              void handleHostAction(host.hostId, 'deploy', reconnectPassword)
+                            }
+                            className="rounded-lg border border-cyan-400/55 bg-cyan-500/20 px-3 py-1 text-[11px] font-semibold text-cyan-100 hover:bg-cyan-500/30 disabled:opacity-45 transition"
+                          >
+                            설치/업데이트 후 연결
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {

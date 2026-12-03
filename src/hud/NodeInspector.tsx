@@ -260,7 +260,7 @@ export function NodeInspector(): JSX.Element | null {
                 <div className="flex items-center justify-between">
                   <span className="text-slate-400">전송 방식</span>
                   <span className="font-mono text-slate-200 uppercase">
-                    {targetHost?.simulated ? 'Demo Simulation' : targetHost?.transport}
+                    {targetHost?.isDemo ? 'Demo Simulation' : targetHost?.transport}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">

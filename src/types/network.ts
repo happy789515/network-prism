@@ -14,6 +14,8 @@ export type HostConnectionHealth =
 
 export type SshAuthMode = 'key' | 'password';
 
+export type RemoteAgentStatus = 'unknown' | 'not-installed' | 'outdated' | 'ready';
+
 export interface SshTunnelConfigDto {
   sshHost: string;
   sshPort: number;
@@ -37,6 +39,10 @@ export interface HostInfoDto {
   galaxyOrigin: [number, number, number];
   message: string | null;
   sshPasswordCached?: boolean;
+  isDemo?: boolean;
+  agentStatus?: RemoteAgentStatus;
+  remoteAgentVersion?: string | null;
+  expectedAgentVersion?: string | null;
 }
 
 export interface RegisterHostRequestDto {
@@ -160,5 +166,13 @@ export interface BlockIpResultDto {
   success: boolean;
   simulated: boolean;
   blocked: boolean;
+  message: string;
+}
+
+export interface DeployAgentResultDto {
+  hostId: string;
+  ok: boolean;
+  arch: string | null;
+  setcapApplied: boolean;
   message: string;
 }
