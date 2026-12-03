@@ -1,4 +1,4 @@
-import { Globe2, Plus, Server, Sparkles } from 'lucide-react';
+import { Globe2, Server, SlidersHorizontal, Sparkles } from 'lucide-react';
 import {
   LOCAL_HOST_ID,
   type HostConnectionHealth,
@@ -136,7 +136,7 @@ export function GalaxySwitcherBar(): JSX.Element {
         })}
       </div>
 
-      {/* Right Actions: Demo Galaxies Toggle + Register Galaxy */}
+      {/* Right Actions: Demo Galaxies Toggle + Manage Galaxies */}
       <div className="flex items-center gap-1.5 shrink-0">
         <button
           type="button"
@@ -159,10 +159,11 @@ export function GalaxySwitcherBar(): JSX.Element {
         <button
           type="button"
           onClick={() => setHostRegisterOpen(true)}
-          className="inline-flex items-center gap-1 rounded-full border border-cyan-400/55 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-100 shadow-[0_0_12px_rgba(0,240,255,0.16)] transition hover:border-cyan-300/85 hover:bg-cyan-500/25"
+          title="원격 은하 호스트를 등록·수정·관리합니다."
+          className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/55 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-100 shadow-[0_0_12px_rgba(0,240,255,0.16)] transition hover:border-cyan-300/85 hover:bg-cyan-500/25"
         >
-          <Plus className="h-3.5 w-3.5 text-cyan-300" />
-          <span>Register Galaxy</span>
+          <SlidersHorizontal className="h-3.5 w-3.5 text-cyan-300" />
+          <span>Manage Galaxies</span>
         </button>
       </div>
     </nav>

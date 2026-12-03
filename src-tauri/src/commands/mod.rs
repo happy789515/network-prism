@@ -12,7 +12,7 @@ use crate::mapper::{HostResolver, ProcessMapper};
 use crate::models::{
     now_epoch_ms, BlockIpResultDto, BlockedIpDto, CaptureHealth, CaptureMode, CaptureStatusDto,
     HostInfoDto, KillProcessResultDto, PacketTickBatch, ProtocolKind, RawPacketMeta,
-    RegisterHostRequestDto, SimulationPreset, LOCAL_HOST_ID,
+    RegisterHostRequestDto, SimulationPreset, UpdateHostRequestDto, LOCAL_HOST_ID,
 };
 use parking_lot::{Mutex, RwLock};
 use std::net::Ipv4Addr;
@@ -963,6 +963,18 @@ pub async fn register_host(
     let auto_connect = req.auto_connect;
     let info = state.hub.register_host(req)?;
     if auto_connect {
+        return state.hub.connect_host(&info.host_id, None).await;
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn update_host(
+    req: UpdateHostRequestDto,
+    state: State<'_, AppState>,
+) -> Result<HostInfoDto, String> {
+    let (info, should_connect) = state.hub.update_host(req).await?;
+    if should_connect {
         return state.hub.connect_host(&info.host_id, None).await;
     }
     Ok(info)

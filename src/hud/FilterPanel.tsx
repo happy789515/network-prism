@@ -7,12 +7,18 @@ import {
   Filter,
   Globe,
   Search,
+  Server,
   ShieldOff,
   Sparkles,
   Star,
   X,
 } from 'lucide-react';
-import { sceneBuffer } from '../store/ringBuffer';
+import {
+  LOCAL_HOST_ID,
+  type HostConnectionHealth,
+  type HostInfoDto,
+} from '../types/network';
+import { sceneBuffer, starKey } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
 import {
   formatBytesPerSec,
@@ -21,7 +27,83 @@ import {
   PROTOCOL_ORDER,
 } from './hudUtils';
 
+function getHostHealthDotClass(health: HostConnectionHealth): string {
+  switch (health) {
+    case 'connected':
+      return 'bg-emerald-400 shadow-[0_0_8px_#34d399]';
+    case 'simulated':
+      return 'bg-cyan-400 shadow-[0_0_8px_#22d3ee]';
+    case 'connecting':
+      return 'bg-amber-400 shadow-[0_0_8px_#fbbf24] animate-pulse';
+    case 'auth-failed':
+    case 'error':
+      return 'bg-rose-400 shadow-[0_0_8px_#fb7185]';
+    case 'disconnected':
+    default:
+      return 'bg-slate-500';
+  }
+}
+
+function getHostHealthBadge(host: HostInfoDto): { text: string; className: string } {
+  switch (host.health) {
+    case 'connected':
+      return {
+        text: '연결됨',
+        className: 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200',
+      };
+    case 'simulated':
+      return {
+        text: '시뮬레이션',
+        className: 'border-cyan-400/40 bg-cyan-500/15 text-cyan-200',
+      };
+    case 'connecting':
+      return {
+        text: '연결 중',
+        className: 'border-amber-400/45 bg-amber-500/15 text-amber-200',
+      };
+    case 'auth-failed':
+      return {
+        text: '인증 실패',
+        className: 'border-rose-400/45 bg-rose-500/15 text-rose-200',
+      };
+    case 'error':
+      return {
+        text: '오류',
+        className: 'border-rose-400/45 bg-rose-500/15 text-rose-200',
+      };
+    case 'disconnected':
+    default:
+      return {
+        text: '연결 끊김',
+        className: 'border-slate-600/60 bg-slate-800/70 text-slate-300',
+      };
+  }
+}
+
+function getHostOsBadge(os: HostInfoDto['os']): { text: string; className: string } {
+  if (os === 'linux') {
+    return {
+      text: 'LINUX',
+      className: 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300',
+    };
+  }
+  return {
+    text: 'WIN',
+    className: 'border-sky-400/40 bg-sky-500/15 text-sky-300',
+  };
+}
+
+function formatOriginCoords(origin: [number, number, number]): string {
+  const x = Math.round(origin[0]) || 0;
+  const y = Math.round(origin[1]) || 0;
+  const z = Math.round(origin[2]) || 0;
+  return `(${x}, ${y}, ${z})`;
+}
+
 export function FilterPanel(): JSX.Element {
+  const hosts = usePrismStore((s) => s.hosts);
+  const activeHostId = usePrismStore((s) => s.activeHostId);
+  const viewMode = usePrismStore((s) => s.viewMode);
   const protocolFilter = usePrismStore((s) => s.protocolFilter);
   const toggleProtocol = usePrismStore((s) => s.toggleProtocol);
   const processSearch = usePrismStore((s) => s.processSearch);
@@ -39,6 +121,24 @@ export function FilterPanel(): JSX.Element {
   const selectNode = usePrismStore((s) => s.selectNode);
 
   const [collapsed, setCollapsed] = useState(false);
+
+  const activeHost = hosts.find((h) => h.hostId === activeHostId) ?? hosts[0];
+  const resolvedHostId = activeHost?.hostId ?? activeHostId ?? LOCAL_HOST_ID;
+  const isLocalHost = resolvedHostId === LOCAL_HOST_ID;
+  const activeHostLabel = activeHost?.label ?? 'My PC';
+  const activeHostOs = activeHost?.os ?? 'windows';
+  const activeHostHealth: HostConnectionHealth = activeHost?.health ?? 'connected';
+  const activeOrigin: [number, number, number] = activeHost?.galaxyOrigin ?? [0, 0, 0];
+  const isRemoteOffline =
+    !isLocalHost &&
+    (activeHostHealth === 'disconnected' ||
+      activeHostHealth === 'error' ||
+      activeHostHealth === 'auth-failed');
+  const osBadge = getHostOsBadge(activeHostOs);
+  const healthBadge = activeHost ? getHostHealthBadge(activeHost) : null;
+  const isCoreSelected =
+    selectedNode?.kind === 'core' &&
+    (selectedNode.hostId ?? activeHostId) === resolvedHostId;
 
   const normalizedQuery = processSearch.trim().toLowerCase();
   const hasDisabledProtocol = PROTOCOL_ORDER.some((p) => !protocolFilter[p]);
@@ -100,28 +200,123 @@ export function FilterPanel(): JSX.Element {
       .slice(0, 8);
   }, [remoteStars, protocolFilter, normalizedQuery, favoriteRemotes]);
 
+  const processEmptyMessage = useMemo(() => {
+    if (!isLocalHost && processes.length === 0) {
+      if (activeHostHealth === 'connecting') {
+        return `${activeHostLabel} 은하에 연결 중입니다. 에이전트 스트림을 대기하고 있습니다...`;
+      }
+      if (activeHostHealth === 'auth-failed') {
+        return `${activeHostLabel} 인증에 실패했습니다. Manage Galaxies에서 연결 정보를 확인하세요.`;
+      }
+      if (activeHostHealth === 'error') {
+        return `${activeHostLabel} 연결 오류가 발생했습니다.${activeHost?.message ? ` (${activeHost.message})` : ''}`;
+      }
+      if (activeHostHealth === 'disconnected') {
+        return `${activeHostLabel} 은하가 오프라인 상태입니다. Manage Galaxies에서 연결을 시작하세요.`;
+      }
+      return `${activeHostLabel}에서 수신된 활성 프로세스가 아직 없습니다.`;
+    }
+    return '일치하는 활성 프로세스가 없습니다.';
+  }, [isLocalHost, processes.length, activeHostHealth, activeHostLabel, activeHost?.message]);
+
+  const starEmptyMessage = useMemo(() => {
+    if (!isLocalHost && remoteStars.length === 0) {
+      if (activeHostHealth === 'connecting') {
+        return `${activeHostLabel} 은하에 연결 중입니다. 원격 항성 데이터를 대기하고 있습니다...`;
+      }
+      if (activeHostHealth === 'auth-failed') {
+        return `${activeHostLabel} 인증 실패로 원격 항성을 수신할 수 없습니다.`;
+      }
+      if (activeHostHealth === 'error') {
+        return `${activeHostLabel} 연결 오류로 원격 항성을 불러올 수 없습니다.`;
+      }
+      if (activeHostHealth === 'disconnected') {
+        return `${activeHostLabel} 은하가 오프라인 상태입니다. 연결 후 원격 항성이 표시됩니다.`;
+      }
+      return `${activeHostLabel}에서 관측된 원격 항성이 아직 없습니다.`;
+    }
+    return '표시할 원격 항성이 없습니다.';
+  }, [isLocalHost, remoteStars.length, activeHostHealth, activeHostLabel]);
+
   return (
     <aside className="pointer-events-auto w-72 lg:w-80 max-h-full flex flex-col rounded-2xl bg-slate-950/70 backdrop-blur-md border border-cyan-500/20 shadow-[0_0_25px_rgba(0,240,255,0.08)] overflow-hidden">
       {/* Header */}
-      <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-cyan-500/15">
-        <div className="flex items-center gap-2">
-          <Filter className="h-3.5 w-3.5 text-cyan-300" />
-          <span className="font-mono text-xs font-semibold tracking-wider uppercase text-cyan-100">
-            프리즘 필터 & 워프
-          </span>
+      <div className="px-3.5 py-2.5 border-b border-cyan-500/15 space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Filter className="h-3.5 w-3.5 text-cyan-300 shrink-0" />
+            <span className="font-mono text-xs font-semibold tracking-wider uppercase text-cyan-100 truncate">
+              프리즘 필터 & 워프
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCollapsed((v) => !v)}
+            aria-label={collapsed ? '필터 패널 펼치기' : '필터 패널 접기'}
+            className="rounded-md p-1 text-slate-400 hover:bg-slate-800/70 hover:text-cyan-200 transition shrink-0"
+          >
+            {collapsed ? (
+              <ChevronDown className="h-4 w-4" />
+            ) : (
+              <ChevronUp className="h-4 w-4" />
+            )}
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={() => setCollapsed((v) => !v)}
-          aria-label={collapsed ? '필터 패널 펼치기' : '필터 패널 접기'}
-          className="rounded-md p-1 text-slate-400 hover:bg-slate-800/70 hover:text-cyan-200 transition"
+
+        {/* Active Galaxy Host Banner */}
+        <div
+          className={`flex items-center justify-between gap-1.5 rounded-lg border px-2 py-1 text-[11px] ${
+            isLocalHost
+              ? 'border-cyan-500/25 bg-cyan-950/25 text-cyan-100'
+              : isRemoteOffline
+                ? 'border-slate-700/70 bg-slate-900/60 text-slate-300'
+                : activeHostOs === 'linux'
+                  ? 'border-emerald-500/30 bg-emerald-950/25 text-emerald-100'
+                  : 'border-sky-500/30 bg-sky-950/25 text-sky-100'
+          }`}
+          title={
+            activeHost?.message
+              ? `${activeHostLabel} — ${activeHost.message}`
+              : `${activeHostLabel} 은하 데이터 표시 중`
+          }
         >
-          {collapsed ? (
-            <ChevronDown className="h-4 w-4" />
-          ) : (
-            <ChevronUp className="h-4 w-4" />
-          )}
-        </button>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span
+              className={`h-2 w-2 rounded-full shrink-0 ${getHostHealthDotClass(activeHostHealth)}`}
+            />
+            {!isLocalHost && (
+              <Server className="h-3 w-3 text-slate-400 shrink-0" />
+            )}
+            <span className="font-semibold truncate">{activeHostLabel}</span>
+            <span
+              className={`rounded border px-1 py-0 font-mono text-[9px] font-bold tracking-wider shrink-0 ${osBadge.className}`}
+            >
+              {osBadge.text}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            {viewMode === 'universe' && (
+              <span className="rounded border border-violet-400/40 bg-violet-500/15 px-1 py-0 font-mono text-[9px] font-semibold text-violet-200">
+                UNIVERSE
+              </span>
+            )}
+            {!isLocalHost && healthBadge && (
+              <span
+                className={`rounded border px-1.5 py-0 font-mono text-[9px] font-semibold ${healthBadge.className}`}
+              >
+                {healthBadge.text}
+              </span>
+            )}
+            {!isLocalHost &&
+              activeHost?.simulated &&
+              activeHostHealth !== 'simulated' && (
+                <span className="rounded border border-cyan-500/35 bg-cyan-500/10 px-1 py-0 font-mono text-[9px] text-cyan-300">
+                  SIM
+                </span>
+              )}
+          </div>
+        </div>
       </div>
 
       {!collapsed && (
@@ -228,11 +423,12 @@ export function FilterPanel(): JSX.Element {
                     const isSelected =
                       primaryProc !== null &&
                       selectedNode?.kind === 'process' &&
+                      (selectedNode.hostId ?? activeHostId) === resolvedHostId &&
                       selectedNode.id === String(primaryProc.pid);
 
                     return (
                       <div
-                        key={`pinned-proc-${lower}`}
+                        key={`pinned-proc-${resolvedHostId}-${lower}`}
                         className={`flex items-center gap-1 rounded-lg border transition ${
                           isSelected
                             ? 'border-amber-300/70 bg-amber-500/20 text-amber-50 shadow-[0_0_12px_rgba(251,191,36,0.18)]'
@@ -247,6 +443,7 @@ export function FilterPanel(): JSX.Element {
                               selectNode({
                                 kind: 'process',
                                 id: String(primaryProc.pid),
+                                hostId: resolvedHostId,
                               });
                             }
                           }}
@@ -295,18 +492,20 @@ export function FilterPanel(): JSX.Element {
                     const blocked = blockedIps[ip];
                     const star =
                       remoteStars.find((s) => s.ip === ip) ??
-                      sceneBuffer.remoteStars.get(ip);
+                      sceneBuffer.remoteStars.get(starKey(resolvedHostId, ip));
                     const hostname =
                       blocked?.hostname ??
                       star?.hostname ??
                       sceneBuffer.hostnames.get(ip) ??
                       null;
                     const isSelected =
-                      selectedNode?.kind === 'remote' && selectedNode.id === ip;
+                      selectedNode?.kind === 'remote' &&
+                      (selectedNode.hostId ?? activeHostId) === resolvedHostId &&
+                      selectedNode.id === ip;
 
                     return (
                       <div
-                        key={`pinned-remote-${ip}`}
+                        key={`pinned-remote-${resolvedHostId}-${ip}`}
                         className={`flex items-center gap-1 rounded-lg border transition ${
                           isSelected
                             ? blocked
@@ -319,7 +518,13 @@ export function FilterPanel(): JSX.Element {
                       >
                         <button
                           type="button"
-                          onClick={() => selectNode({ kind: 'remote', id: ip })}
+                          onClick={() =>
+                            selectNode({
+                              kind: 'remote',
+                              id: ip,
+                              hostId: resolvedHostId,
+                            })
+                          }
                           className="flex-1 min-w-0 flex items-center justify-between gap-2 pl-2.5 pr-1 py-1.5 text-left"
                         >
                           <div className="min-w-0">
@@ -390,11 +595,12 @@ export function FilterPanel(): JSX.Element {
                   {blockedList.map((entry) => {
                     const isSelected =
                       selectedNode?.kind === 'remote' &&
+                      (selectedNode.hostId ?? activeHostId) === resolvedHostId &&
                       selectedNode.id === entry.ip;
                     const isDissolving = blockingIps[entry.ip] === 'dissolving';
                     return (
                       <div
-                        key={`bh-${entry.ip}`}
+                        key={`bh-${resolvedHostId}-${entry.ip}`}
                         className={`flex items-center gap-1 rounded-lg border transition ${
                           isSelected
                             ? 'border-amber-400/75 bg-violet-950/65 text-amber-50 shadow-[0_0_14px_rgba(249,115,22,0.24)]'
@@ -404,7 +610,11 @@ export function FilterPanel(): JSX.Element {
                         <button
                           type="button"
                           onClick={() =>
-                            selectNode({ kind: 'remote', id: entry.ip })
+                            selectNode({
+                              kind: 'remote',
+                              id: entry.ip,
+                              hostId: resolvedHostId,
+                            })
                           }
                           className="flex-1 min-w-0 flex items-center justify-between gap-2 pl-2.5 pr-1 py-1.5 text-left"
                         >
@@ -434,7 +644,7 @@ export function FilterPanel(): JSX.Element {
                           disabled={isDissolving}
                           onClick={(e) => {
                             e.stopPropagation();
-                            void unblockRemoteIp(entry.ip);
+                            void unblockRemoteIp(entry.ip, resolvedHostId);
                           }}
                           aria-label={`${entry.ip} 블랙홀 차단 해제`}
                           title="블랙홀 소멸 (차단 해제)"
@@ -452,43 +662,84 @@ export function FilterPanel(): JSX.Element {
             {/* Core Star Shortcut */}
             <button
               type="button"
-              onClick={() => selectNode({ kind: 'core', id: 'core' })}
-              className={`w-full flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
-                selectedNode?.kind === 'core'
-                  ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-100'
-                  : 'border-slate-800/80 bg-slate-900/45 text-slate-300 hover:border-cyan-500/35 hover:bg-slate-900/80'
+              onClick={() =>
+                selectNode({
+                  kind: 'core',
+                  id: resolvedHostId,
+                  hostId: resolvedHostId,
+                })
+              }
+              className={`w-full flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition ${
+                isCoreSelected
+                  ? isLocalHost
+                    ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-100 shadow-[0_0_12px_rgba(0,240,255,0.18)]'
+                    : activeHostOs === 'linux'
+                      ? 'border-emerald-400/65 bg-emerald-500/20 text-emerald-100 shadow-[0_0_12px_rgba(16,185,129,0.2)]'
+                      : 'border-sky-400/65 bg-sky-500/20 text-sky-100 shadow-[0_0_12px_rgba(56,189,248,0.2)]'
+                  : isRemoteOffline
+                    ? 'border-slate-800/80 bg-slate-900/40 text-slate-400 hover:border-slate-600/80 hover:bg-slate-900/75 hover:text-slate-200'
+                    : isLocalHost
+                      ? 'border-slate-800/80 bg-slate-900/45 text-slate-300 hover:border-cyan-500/35 hover:bg-slate-900/80'
+                      : activeHostOs === 'linux'
+                        ? 'border-emerald-500/25 bg-emerald-950/20 text-emerald-100/90 hover:border-emerald-400/50 hover:bg-emerald-950/35'
+                        : 'border-sky-500/25 bg-sky-950/20 text-sky-100/90 hover:border-sky-400/50 hover:bg-sky-950/35'
               }`}
             >
-              <span className="flex items-center gap-2 text-xs font-medium">
-                <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
-                <span>My PC (중심 항성)</span>
+              <span className="flex items-center gap-2 text-xs font-medium min-w-0">
+                <Sparkles
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    isLocalHost
+                      ? 'text-cyan-300'
+                      : isRemoteOffline
+                        ? 'text-slate-400'
+                        : activeHostOs === 'linux'
+                          ? 'text-emerald-300'
+                          : 'text-sky-300'
+                  }`}
+                />
+                <span className="truncate">{activeHostLabel} (중심 항성)</span>
               </span>
-              <span className="font-mono text-[10px] text-cyan-300/80">
-                (0, 0, 0)
+              <span
+                className={`font-mono text-[10px] shrink-0 tabular-nums ${
+                  isLocalHost
+                    ? 'text-cyan-300/80'
+                    : isRemoteOffline
+                      ? 'text-slate-500'
+                      : activeHostOs === 'linux'
+                        ? 'text-emerald-300/80'
+                        : 'text-sky-300/80'
+                }`}
+              >
+                {formatOriginCoords(activeOrigin)}
               </span>
             </button>
 
             {/* Active Process Satellites */}
             <div>
-              <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-slate-400 mb-1.5">
-                <span className="inline-flex items-center gap-1">
-                  <Cpu className="h-3 w-3 text-blue-400" />
-                  로컬 프로세스 위성
+              <div className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider text-slate-400 mb-1.5">
+                <span className="inline-flex items-center gap-1 min-w-0">
+                  <Cpu className="h-3 w-3 text-blue-400 shrink-0" />
+                  <span className="truncate">
+                    {isLocalHost
+                      ? '로컬 프로세스 위성'
+                      : `${activeHostLabel} 프로세스 위성`}
+                  </span>
                 </span>
-                <span className="font-mono tabular-nums text-slate-500">
+                <span className="font-mono tabular-nums text-slate-500 shrink-0">
                   {filteredProcesses.length}
                 </span>
               </div>
 
               {filteredProcesses.length === 0 ? (
-                <div className="rounded-lg border border-slate-800/60 bg-slate-900/30 px-2.5 py-2 text-[11px] text-slate-500">
-                  일치하는 활성 프로세스가 없습니다.
+                <div className="rounded-lg border border-slate-800/60 bg-slate-900/30 px-2.5 py-2 text-[11px] leading-relaxed text-slate-500">
+                  {processEmptyMessage}
                 </div>
               ) : (
                 <div className="space-y-1">
                   {filteredProcesses.map((proc) => {
                     const isSelected =
                       selectedNode?.kind === 'process' &&
+                      (selectedNode.hostId ?? activeHostId) === resolvedHostId &&
                       selectedNode.id === String(proc.pid);
                     const totalRate = proc.bytesInPerSec + proc.bytesOutPerSec;
                     const isFav = isFavoriteProcessName(
@@ -497,7 +748,7 @@ export function FilterPanel(): JSX.Element {
                     );
                     return (
                       <div
-                        key={proc.pid}
+                        key={`${resolvedHostId}-${proc.pid}`}
                         className={`flex items-center gap-1 rounded-lg border transition ${
                           isSelected
                             ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-100 shadow-[0_0_12px_rgba(0,240,255,0.16)]'
@@ -509,7 +760,11 @@ export function FilterPanel(): JSX.Element {
                         <button
                           type="button"
                           onClick={() =>
-                            selectNode({ kind: 'process', id: String(proc.pid) })
+                            selectNode({
+                              kind: 'process',
+                              id: String(proc.pid),
+                              hostId: resolvedHostId,
+                            })
                           }
                           className="flex-1 min-w-0 flex items-center justify-between gap-2 pl-2.5 pr-1 py-1.5 text-left"
                         >
@@ -556,31 +811,36 @@ export function FilterPanel(): JSX.Element {
 
             {/* Top Remote Stars */}
             <div>
-              <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-slate-400 mb-1.5">
-                <span className="inline-flex items-center gap-1">
-                  <Globe className="h-3 w-3 text-amber-300" />
-                  외계 원격 항성
+              <div className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider text-slate-400 mb-1.5">
+                <span className="inline-flex items-center gap-1 min-w-0">
+                  <Globe className="h-3 w-3 text-amber-300 shrink-0" />
+                  <span className="truncate">
+                    {isLocalHost
+                      ? '외계 원격 항성'
+                      : `${activeHostLabel} 원격 항성`}
+                  </span>
                 </span>
-                <span className="font-mono tabular-nums text-slate-500">
+                <span className="font-mono tabular-nums text-slate-500 shrink-0">
                   {filteredStars.length}
                 </span>
               </div>
 
               {filteredStars.length === 0 ? (
-                <div className="rounded-lg border border-slate-800/60 bg-slate-900/30 px-2.5 py-2 text-[11px] text-slate-500">
-                  표시할 원격 항성이 없습니다.
+                <div className="rounded-lg border border-slate-800/60 bg-slate-900/30 px-2.5 py-2 text-[11px] leading-relaxed text-slate-500">
+                  {starEmptyMessage}
                 </div>
               ) : (
                 <div className="space-y-1">
                   {filteredStars.map((star) => {
                     const isSelected =
                       selectedNode?.kind === 'remote' &&
+                      (selectedNode.hostId ?? activeHostId) === resolvedHostId &&
                       selectedNode.id === star.ip;
                     const protoMeta = PROTOCOL_META[star.primaryProtocol];
                     const isFav = favoriteRemotes.includes(star.ip);
                     return (
                       <div
-                        key={star.ip}
+                        key={`${resolvedHostId}-${star.ip}`}
                         className={`flex items-center gap-1 rounded-lg border transition ${
                           isSelected
                             ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-100 shadow-[0_0_12px_rgba(0,240,255,0.16)]'
@@ -592,7 +852,11 @@ export function FilterPanel(): JSX.Element {
                         <button
                           type="button"
                           onClick={() =>
-                            selectNode({ kind: 'remote', id: star.ip })
+                            selectNode({
+                              kind: 'remote',
+                              id: star.ip,
+                              hostId: resolvedHostId,
+                            })
                           }
                           className="flex-1 min-w-0 flex items-center justify-between gap-2 pl-2.5 pr-1 py-1.5 text-left"
                         >

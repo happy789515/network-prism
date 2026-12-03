@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
+  ArrowLeft,
   Check,
   Copy,
   Eye,
@@ -7,11 +8,15 @@ import {
   KeyRound,
   Link2,
   Lock,
+  Pencil,
   Plug,
   PlugZap,
+  Plus,
   RefreshCw,
+  Save,
   Server,
   Shield,
+  SlidersHorizontal,
   Terminal,
   Trash2,
   UploadCloud,
@@ -20,6 +25,7 @@ import {
 import {
   LOCAL_HOST_ID,
   type HostConnectionHealth,
+  type HostInfoDto,
   type HostOs,
   type HostTransportMode,
   type RemoteAgentStatus,
@@ -108,17 +114,24 @@ function getAgentStatusBadge(
   }
 }
 
+type ModalView = 'list' | 'register' | 'edit';
+
 export function HostRegisterModal(): JSX.Element | null {
   const hostRegisterOpen = usePrismStore((s) => s.hostRegisterOpen);
   const setHostRegisterOpen = usePrismStore((s) => s.setHostRegisterOpen);
   const hosts = usePrismStore((s) => s.hosts);
   const registerHost = usePrismStore((s) => s.registerHost);
+  const updateHost = usePrismStore((s) => s.updateHost);
   const removeHost = usePrismStore((s) => s.removeHost);
   const connectHost = usePrismStore((s) => s.connectHost);
   const disconnectHost = usePrismStore((s) => s.disconnectHost);
   const deployRemoteAgent = usePrismStore((s) => s.deployRemoteAgent);
   const refreshHosts = usePrismStore((s) => s.refreshHosts);
   const focusGalaxy = usePrismStore((s) => s.focusGalaxy);
+
+  const [modalView, setModalView] = useState<ModalView>('list');
+  const [editingHostId, setEditingHostId] = useState<string | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [label, setLabel] = useState('');
   const [os, setOs] = useState<HostOs>('linux');
@@ -144,8 +157,99 @@ export function HostRegisterModal(): JSX.Element | null {
   const [reconnectPasswordTarget, setReconnectPasswordTarget] = useState<string | null>(null);
   const [reconnectPassword, setReconnectPassword] = useState('');
 
+  const remoteHosts = useMemo(
+    () => hosts.filter((h) => h.hostId !== LOCAL_HOST_ID),
+    [hosts],
+  );
+
+  const editingHost = useMemo(
+    () => (editingHostId ? remoteHosts.find((h) => h.hostId === editingHostId) ?? null : null),
+    [editingHostId, remoteHosts],
+  );
+  const isEditing = modalView === 'edit' && editingHost !== null;
+
+  const resetFormFields = useCallback(() => {
+    setLabel('');
+    setOs('linux');
+    setTransport('ssh-tunnel');
+    setEndpoint('ws://192.168.1.50:7749');
+    setSshHost('');
+    setSshPort('22');
+    setSshUser('ubuntu');
+    setSshAuthMode('key');
+    setIdentityFile('');
+    setSshPassword('');
+    setShowSshPassword(false);
+    setRemoteAgentPort('7749');
+    setToken(generateRandomToken());
+    setAutoConnect(true);
+    setErrorMsg(null);
+  }, []);
+
+  const returnToListView = useCallback(() => {
+    setEditingHostId(null);
+    setModalView('list');
+    resetFormFields();
+  }, [resetFormFields]);
+
+  const openRegisterView = useCallback(() => {
+    setEditingHostId(null);
+    setDeployStatusMsg(null);
+    resetFormFields();
+    setModalView('register');
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [resetFormFields]);
+
+  const startEditHost = useCallback((host: HostInfoDto) => {
+    setEditingHostId(host.hostId);
+    setModalView('edit');
+    setLabel(host.label);
+    setOs(host.os);
+    setTransport(host.transport);
+    setEndpoint(host.endpoint ?? 'ws://192.168.1.50:7749');
+
+    if (host.sshConfig) {
+      setSshHost(host.sshConfig.sshHost);
+      setSshPort(String(host.sshConfig.sshPort));
+      setSshUser(host.sshConfig.sshUser);
+      setSshAuthMode(host.sshConfig.authMode ?? 'key');
+      setIdentityFile(host.sshConfig.identityFile ?? '');
+      setRemoteAgentPort(String(host.sshConfig.remoteAgentPort));
+    } else {
+      setSshHost('');
+      setSshPort('22');
+      setSshUser(host.os === 'windows' ? 'Administrator' : 'ubuntu');
+      setSshAuthMode('key');
+      setIdentityFile('');
+      const epPortMatch = host.endpoint?.match(/:(\d+)(?:\/|$)/);
+      setRemoteAgentPort(epPortMatch?.[1] ?? '7749');
+    }
+
+    setSshPassword('');
+    setShowSshPassword(false);
+    setToken('');
+    setAutoConnect(host.autoConnect ?? true);
+    setErrorMsg(null);
+    setDeployStatusMsg(null);
+    setReconnectPasswordTarget(null);
+    setReconnectPassword('');
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
   useEffect(() => {
-    if (!hostRegisterOpen) return;
+    if (modalView === 'edit' && editingHost === null) {
+      returnToListView();
+    }
+  }, [editingHost, modalView, returnToListView]);
+
+  useEffect(() => {
+    if (!hostRegisterOpen) {
+      returnToListView();
+      setDeployStatusMsg(null);
+      setReconnectPasswordTarget(null);
+      setReconnectPassword('');
+      return;
+    }
     setErrorMsg(null);
     void refreshHosts();
     const onKeyDown = (e: KeyboardEvent) => {
@@ -155,7 +259,7 @@ export function HostRegisterModal(): JSX.Element | null {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hostRegisterOpen, refreshHosts, setHostRegisterOpen]);
+  }, [hostRegisterOpen, refreshHosts, returnToListView, setHostRegisterOpen]);
 
   const parsedRemotePort = useMemo(() => {
     const num = Number(remoteAgentPort);
@@ -170,13 +274,14 @@ export function HostRegisterModal(): JSX.Element | null {
   const cliCommand = useMemo(() => {
     const binary = os === 'windows' ? 'prism-agent.exe' : 'prism-agent';
     const safeLabel = (label.trim() || 'remote-node').replace(/"/g, '\\"');
-    const safeToken = (token.trim() || '<TOKEN>').replace(/"/g, '\\"');
+    const tokenPlaceholder = isEditing ? '<EXISTING_TOKEN>' : '<TOKEN>';
+    const safeToken = (token.trim() || tokenPlaceholder).replace(/"/g, '\\"');
     const listenAddr =
       transport === 'ssh-tunnel'
         ? `127.0.0.1:${parsedRemotePort}`
         : `0.0.0.0:${parsedRemotePort}`;
     return `${binary} --label "${safeLabel}" --listen ${listenAddr} --token "${safeToken}"`;
-  }, [os, label, token, transport, parsedRemotePort]);
+  }, [os, label, token, transport, parsedRemotePort, isEditing]);
 
   const linuxSetcapCmd =
     'sudo setcap cap_net_raw,cap_net_admin,cap_dac_read_search,cap_sys_ptrace=eip $(which prism-agent)';
@@ -203,6 +308,7 @@ export function HostRegisterModal(): JSX.Element | null {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    setDeployStatusMsg(null);
 
     const trimmedLabel = label.trim();
     const trimmedToken = token.trim();
@@ -210,7 +316,7 @@ export function HostRegisterModal(): JSX.Element | null {
       setErrorMsg('은하 라벨(호스트 이름)을 입력하세요.');
       return;
     }
-    if (!trimmedToken) {
+    if (!isEditing && !trimmedToken) {
       setErrorMsg('Bearer 토큰을 입력하거나 생성하세요.');
       return;
     }
@@ -230,39 +336,59 @@ export function HostRegisterModal(): JSX.Element | null {
         setErrorMsg('SSH 사용자 이름을 입력하세요.');
         return;
       }
-      if (sshAuthMode === 'password' && !sshPassword) {
+      if (!isEditing && sshAuthMode === 'password' && !sshPassword) {
         setErrorMsg('SSH 비밀번호 인증을 선택한 경우 비밀번호를 입력하세요.');
         return;
       }
     }
 
+    const sshConfigPayload =
+      transport === 'ssh-tunnel'
+        ? {
+            sshHost: sshHost.trim(),
+            sshPort: parsedSshPort,
+            sshUser: sshUser.trim(),
+            authMode: sshAuthMode,
+            identityFile:
+              sshAuthMode === 'key' && identityFile.trim() ? identityFile.trim() : null,
+            remoteAgentPort: parsedRemotePort,
+          }
+        : null;
+
     setSubmitting(true);
     try {
-      await registerHost({
-        label: trimmedLabel,
-        os,
-        transport,
-        endpoint: transport === 'direct' ? endpoint.trim() : null,
-        sshConfig:
-          transport === 'ssh-tunnel'
-            ? {
-                sshHost: sshHost.trim(),
-                sshPort: parsedSshPort,
-                sshUser: sshUser.trim(),
-                authMode: sshAuthMode,
-                identityFile:
-                  sshAuthMode === 'key' && identityFile.trim() ? identityFile.trim() : null,
-                remoteAgentPort: parsedRemotePort,
-              }
-            : null,
-        token: trimmedToken,
-        sshPassword:
-          transport === 'ssh-tunnel' && sshAuthMode === 'password' ? sshPassword : null,
-        autoConnect,
-      });
-      setLabel('');
-      setSshPassword('');
-      setToken(generateRandomToken());
+      if (isEditing && editingHostId) {
+        await updateHost({
+          hostId: editingHostId,
+          label: trimmedLabel,
+          os,
+          transport,
+          endpoint: transport === 'direct' ? endpoint.trim() : null,
+          sshConfig: sshConfigPayload,
+          token: trimmedToken ? trimmedToken : null,
+          sshPassword:
+            transport === 'ssh-tunnel' && sshAuthMode === 'password' && sshPassword
+              ? sshPassword
+              : null,
+          autoConnect,
+        });
+        returnToListView();
+        setDeployStatusMsg(`은하 호스트 '${trimmedLabel}' 설정이 수정되었습니다.`);
+      } else {
+        const created = await registerHost({
+          label: trimmedLabel,
+          os,
+          transport,
+          endpoint: transport === 'direct' ? endpoint.trim() : null,
+          sshConfig: sshConfigPayload,
+          token: trimmedToken,
+          sshPassword:
+            transport === 'ssh-tunnel' && sshAuthMode === 'password' ? sshPassword : null,
+          autoConnect,
+        });
+        returnToListView();
+        setDeployStatusMsg(`은하 호스트 '${created.label}'이(가) 등록되었습니다.`);
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -296,6 +422,9 @@ export function HostRegisterModal(): JSX.Element | null {
         await disconnectHost(hostId);
       } else {
         await removeHost(hostId);
+        if (editingHostId === hostId) {
+          returnToListView();
+        }
         if (reconnectPasswordTarget === hostId) {
           setReconnectPasswordTarget(null);
           setReconnectPassword('');
@@ -312,7 +441,7 @@ export function HostRegisterModal(): JSX.Element | null {
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="원격 은하 등록 및 호스트 관리"
+      aria-label="은하 호스트 관리"
       onClick={() => setHostRegisterOpen(false)}
       className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-3 sm:p-4"
     >
@@ -323,15 +452,35 @@ export function HostRegisterModal(): JSX.Element | null {
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-cyan-500/20 bg-slate-900/60">
           <div className="flex items-center gap-2.5">
-            <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-cyan-400/50 bg-cyan-500/15 text-cyan-300">
-              <Server className="h-4 w-4" />
+            <span
+              className={`flex h-8 w-8 items-center justify-center rounded-xl border ${
+                isEditing
+                  ? 'border-amber-400/50 bg-amber-500/15 text-amber-300'
+                  : 'border-cyan-400/50 bg-cyan-500/15 text-cyan-300'
+              }`}
+            >
+              {modalView === 'list' ? (
+                <SlidersHorizontal className="h-4 w-4" />
+              ) : isEditing ? (
+                <Pencil className="h-4 w-4" />
+              ) : (
+                <Server className="h-4 w-4" />
+              )}
             </span>
             <div>
               <h2 className="font-mono text-sm font-bold tracking-wider text-cyan-100 uppercase">
-                Register Remote Galaxy
+                {modalView === 'list'
+                  ? 'Manage Galaxies'
+                  : isEditing
+                    ? 'Edit Remote Galaxy'
+                    : 'Register Remote Galaxy'}
               </h2>
               <p className="text-[11px] text-slate-400">
-                Linux/Windows 원격 호스트의 `prism-agent`를 연결하여 멀티 은하 텔레메트리를 구성합니다.
+                {modalView === 'list'
+                  ? '등록된 원격 은하 호스트를 관리하거나 새 은하를 등록합니다.'
+                  : isEditing
+                    ? `등록된 원격 호스트 '${editingHost?.label}' (${editingHost?.hostId}) 설정을 수정합니다.`
+                    : 'Linux/Windows 원격 호스트의 `prism-agent`를 연결하여 멀티 은하 텔레메트리를 구성합니다.'}
               </p>
             </div>
           </div>
@@ -361,9 +510,49 @@ export function HostRegisterModal(): JSX.Element | null {
         )}
 
         {/* Scrollable Content */}
-        <div className="flex-1 min-h-0 overflow-y-auto cosmos-scrollbar p-5 space-y-5">
+        <div
+          ref={scrollContainerRef}
+          className="flex-1 min-h-0 overflow-y-auto cosmos-scrollbar p-5 space-y-5"
+        >
+          {modalView !== 'list' && (
+            <>
+              <div
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs ${
+                  isEditing
+                    ? 'border-amber-400/45 bg-amber-500/10 text-amber-100'
+                    : 'border-cyan-400/35 bg-cyan-500/10 text-cyan-100'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  {isEditing ? (
+                    <Pencil className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+                  ) : (
+                    <Server className="h-3.5 w-3.5 text-cyan-300 shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {isEditing && editingHost ? (
+                      <>
+                        수정 중: <strong className="text-amber-50">{editingHost.label}</strong>{' '}
+                        <span className="font-mono text-[10px] text-amber-200/80">
+                          ({editingHost.hostId})
+                        </span>
+                      </>
+                    ) : (
+                      '새 원격 은하 호스트 등록'
+                    )}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={returnToListView}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950/80 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:border-cyan-400/50 hover:text-cyan-100 transition shrink-0"
+                >
+                  <ArrowLeft className="h-3 w-3" />
+                  <span>목록으로</span>
+                </button>
+              </div>
 
-          {/* Register Form */}
+              {/* Register / Edit Form */}
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               {/* Label */}
@@ -589,7 +778,13 @@ export function HostRegisterModal(): JSX.Element | null {
                           type={showSshPassword ? 'text' : 'password'}
                           value={sshPassword}
                           onChange={(e) => setSshPassword(e.target.value)}
-                          placeholder="서버 SSH 비밀번호 입력"
+                          placeholder={
+                            isEditing
+                              ? editingHost?.sshPasswordCached
+                                ? '비워두면 저장된 비밀번호 유지 (변경 시 입력)'
+                                : '비워두면 비밀번호 미지정 상태로 저장'
+                              : '서버 SSH 비밀번호 입력'
+                          }
                           autoComplete="off"
                           className="w-full rounded-lg border border-slate-700/80 bg-slate-950/80 pl-8 pr-9 py-1.5 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-400/70 focus:outline-none"
                         />
@@ -607,7 +802,9 @@ export function HostRegisterModal(): JSX.Element | null {
                         </button>
                       </div>
                       <p className="text-[10px] text-amber-200/75">
-                        비밀번호는 디스크에 저장되지 않고 현재 세션 메모리에만 유지됩니다.
+                        {isEditing
+                          ? '비워두면 저장된 비밀번호를 유지합니다. Windows에서는 현재 사용자 계정에 바인딩된 Windows DPAPI로 암호화되어 재시작 후에도 자동 재사용됩니다.'
+                          : 'Windows에서는 현재 사용자 계정에 바인딩된 Windows DPAPI로 암호화되어 저장되며, 앱 재시작 후에도 자동으로 재사용됩니다.'}
                       </p>
                     </div>
                   )}
@@ -619,7 +816,7 @@ export function HostRegisterModal(): JSX.Element | null {
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
               <div className="sm:col-span-2">
                 <label className="block font-mono text-[10px] uppercase tracking-wider text-slate-400 mb-1">
-                  Bearer Token
+                  Bearer Token{isEditing ? ' (비워두면 기존 토큰 유지)' : ''}
                 </label>
                 <div className="flex items-center gap-2">
                   <div className="relative flex-1">
@@ -628,7 +825,8 @@ export function HostRegisterModal(): JSX.Element | null {
                       type="text"
                       value={token}
                       onChange={(e) => setToken(e.target.value)}
-                      className="w-full rounded-lg border border-slate-700/80 bg-slate-900/80 pl-8 pr-3 py-2 font-mono text-xs text-cyan-100 focus:border-cyan-400/70 focus:outline-none"
+                      placeholder={isEditing ? '비워두면 기존 Bearer 토큰 유지' : undefined}
+                      className="w-full rounded-lg border border-slate-700/80 bg-slate-900/80 pl-8 pr-3 py-2 font-mono text-xs text-cyan-100 placeholder:text-slate-500 focus:border-cyan-400/70 focus:outline-none"
                     />
                   </div>
                   <button
@@ -643,7 +841,7 @@ export function HostRegisterModal(): JSX.Element | null {
                 </div>
               </div>
 
-              <div className="flex items-center justify-between sm:justify-end gap-3">
+              <div className="flex items-center justify-between sm:justify-end gap-2.5">
                 <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -651,16 +849,41 @@ export function HostRegisterModal(): JSX.Element | null {
                     onChange={(e) => setAutoConnect(e.target.checked)}
                     className="rounded border-slate-600 bg-slate-900 text-cyan-400 focus:ring-cyan-400/40"
                   />
-                  <span>등록 즉시 연결</span>
+                  <span>{isEditing ? '저장 후 자동 연결' : '등록 즉시 연결'}</span>
                 </label>
+
+                <button
+                  type="button"
+                  onClick={returnToListView}
+                  disabled={submitting}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-300 hover:border-slate-500 hover:text-slate-100 disabled:opacity-50 transition"
+                >
+                  취소
+                </button>
 
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-400/70 bg-cyan-500/20 px-4 py-2 text-xs font-bold text-cyan-100 shadow-[0_0_16px_rgba(0,240,255,0.2)] transition hover:bg-cyan-500/30 disabled:opacity-50"
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-4 py-2 text-xs font-bold transition disabled:opacity-50 ${
+                    isEditing
+                      ? 'border-amber-400/70 bg-amber-500/20 text-amber-100 shadow-[0_0_16px_rgba(251,191,36,0.2)] hover:bg-amber-500/30'
+                      : 'border-cyan-400/70 bg-cyan-500/20 text-cyan-100 shadow-[0_0_16px_rgba(0,240,255,0.2)] hover:bg-cyan-500/30'
+                  }`}
                 >
-                  <Link2 className="h-3.5 w-3.5" />
-                  <span>{submitting ? '등록 중...' : '은하 등록'}</span>
+                  {isEditing ? (
+                    <Save className="h-3.5 w-3.5" />
+                  ) : (
+                    <Link2 className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {submitting
+                      ? isEditing
+                        ? '저장 중...'
+                        : '등록 중...'
+                      : isEditing
+                        ? '수정 저장'
+                        : '은하 등록'}
+                  </span>
                 </button>
               </div>
             </div>
@@ -716,17 +939,43 @@ export function HostRegisterModal(): JSX.Element | null {
               )}
             </div>
           </form>
+            </>
+          )}
 
           {/* Registered Hosts List */}
-          <div className="space-y-2.5 pt-2 border-t border-slate-800">
-            <div className="flex items-center justify-between">
-              <h3 className="font-mono text-xs font-semibold uppercase tracking-wider text-slate-300">
-                등록된 은하 호스트 ({hosts.length})
-              </h3>
-            </div>
+          {modalView === 'list' && (
+            remoteHosts.length === 0 ? (
+              <div className="min-h-[260px] flex flex-col items-center justify-center text-center gap-4 py-10">
+                <span className="flex h-14 w-14 items-center justify-center rounded-2xl border border-cyan-500/35 bg-cyan-500/10 text-cyan-300 shadow-[0_0_24px_rgba(0,240,255,0.14)]">
+                  <Server className="h-6 w-6" />
+                </span>
+                <div className="space-y-1 max-w-md">
+                  <h3 className="text-sm font-semibold text-slate-100">
+                    등록된 은하 호스트가 없습니다
+                  </h3>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    원격 Linux/Windows 서버의 `prism-agent`를 등록해 멀티 은하 텔레메트리를 시작하세요.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={openRegisterView}
+                  className="inline-flex items-center gap-2 rounded-xl border border-cyan-400/70 bg-cyan-500/20 px-5 py-2.5 text-xs font-bold text-cyan-100 shadow-[0_0_20px_rgba(0,240,255,0.22)] transition hover:border-cyan-300 hover:bg-cyan-500/30"
+                >
+                  <Plus className="h-4 w-4" />
+                  <span>은하 호스트 등록하기</span>
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-mono text-xs font-semibold uppercase tracking-wider text-slate-300">
+                    등록된 은하 호스트 ({remoteHosts.length})
+                  </h3>
+                </div>
 
-            <div className="space-y-2">
-              {hosts.map((host) => {
+                <div className="space-y-2">
+                  {remoteHosts.map((host) => {
                 const isLocal = host.hostId === LOCAL_HOST_ID;
                 const isDemo = Boolean(host.isDemo);
                 const badge = getHealthBadge(host.health);
@@ -768,11 +1017,16 @@ export function HostRegisterModal(): JSX.Element | null {
                   : 'inline-flex items-center gap-1 rounded-lg border border-cyan-400/50 bg-cyan-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-100 hover:bg-cyan-500/25 disabled:opacity-45 transition';
                 const needsPasswordPrompt = isPasswordSsh && !host.sshPasswordCached;
                 const isPromptOpen = reconnectPasswordTarget === host.hostId;
+                const isRowEditing = editingHostId === host.hostId;
 
                 return (
                   <div
                     key={host.hostId}
-                    className="rounded-xl border border-slate-800 bg-slate-900/60 px-3.5 py-2.5 space-y-2"
+                    className={`rounded-xl border px-3.5 py-2.5 space-y-2 transition ${
+                      isRowEditing
+                        ? 'border-amber-400/60 bg-amber-950/15'
+                        : 'border-slate-800 bg-slate-900/60'
+                    }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="min-w-0 flex-1 space-y-1">
@@ -912,6 +1166,16 @@ export function HostRegisterModal(): JSX.Element | null {
                           <button
                             type="button"
                             disabled={busy || isDemo}
+                            onClick={() => startEditHost(host)}
+                            title={isDemo ? '데모 은하는 수정할 수 없습니다.' : '호스트 설정 수정'}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-600/70 bg-slate-800/70 px-2 py-1.5 text-[11px] font-semibold text-slate-200 hover:border-cyan-400/55 hover:text-cyan-100 disabled:opacity-45 transition"
+                          >
+                            <Pencil className="h-3 w-3" />
+                            <span>수정</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy || isDemo}
                             onClick={() => void handleHostAction(host.hostId, 'remove')}
                             title={isDemo ? '데모 은하는 Demo Galaxies 토글로 해제하세요.' : '호스트 삭제'}
                             className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1.5 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-45 transition"
@@ -988,8 +1252,21 @@ export function HostRegisterModal(): JSX.Element | null {
                   </div>
                 );
               })}
-            </div>
-          </div>
+                </div>
+
+                <div className="pt-2 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={openRegisterView}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-dashed border-cyan-400/55 bg-cyan-500/10 px-4 py-2.5 text-xs font-bold text-cyan-100 transition hover:border-cyan-300/85 hover:bg-cyan-500/20"
+                  >
+                    <Plus className="h-4 w-4 text-cyan-300" />
+                    <span>은하 호스트 등록하기</span>
+                  </button>
+                </div>
+              </div>
+            )
+          )}
         </div>
       </div>
     </div>

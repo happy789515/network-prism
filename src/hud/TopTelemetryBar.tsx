@@ -3,6 +3,7 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   Cpu,
+  Film,
   Globe,
   Globe2,
   History,
@@ -27,6 +28,8 @@ export function TopTelemetryBar(): JSX.Element {
   const viewMode = usePrismStore((s) => s.viewMode);
   const paused = usePrismStore((s) => s.paused);
   const dvrMode = usePrismStore((s) => s.dvrMode);
+  const cinematicMode = usePrismStore((s) => s.cinematicMode);
+  const toggleCinematicMode = usePrismStore((s) => s.toggleCinematicMode);
   const toggleDvrPlay = usePrismStore((s) => s.toggleDvrPlay);
   const returnToLive = usePrismStore((s) => s.returnToLive);
   const selectNode = usePrismStore((s) => s.selectNode);
@@ -181,6 +184,31 @@ export function TopTelemetryBar(): JSX.Element {
             </div>
           </div>
         </div>
+
+        <button
+          type="button"
+          onClick={toggleCinematicMode}
+          aria-pressed={cinematicMode}
+          title="시네마틱 모드 — 활성화 후 일정 시간 클릭이 없으면 텍스트와 메뉴를 숨기고 우주만 표시합니다"
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition focus:outline-none ${
+            cinematicMode
+              ? 'border-fuchsia-400/70 bg-fuchsia-500/20 text-fuchsia-100 shadow-[0_0_18px_rgba(232,121,249,0.32)] hover:bg-fuchsia-500/30'
+              : 'border-slate-700/80 bg-slate-900/65 text-slate-300 hover:border-cyan-400/45 hover:bg-slate-800/80 hover:text-cyan-100'
+          }`}
+        >
+          <Film
+            className={`h-3.5 w-3.5 ${
+              cinematicMode ? 'text-fuchsia-300' : 'text-slate-400'
+            }`}
+          />
+          <span>시네마틱</span>
+          {cinematicMode && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-fuchsia-300/50 bg-fuchsia-400/20 px-1.5 py-0 font-mono text-[9px] font-bold tracking-wider text-fuchsia-200">
+              <span className="h-1.5 w-1.5 rounded-full bg-fuchsia-300 animate-pulse shadow-[0_0_6px_#f0abfc]" />
+              ON
+            </span>
+          )}
+        </button>
 
         <button
           type="button"

@@ -185,6 +185,7 @@ export function ProcessSatellites(): JSX.Element {
   const processSearch = usePrismStore((s) => s.processSearch);
   const killingPids = usePrismStore((s) => s.killingPids);
   const favoriteProcesses = usePrismStore((s) => s.favoriteProcesses);
+  const cinematicHidden = usePrismStore((s) => s.cinematicHidden);
 
   // Sync lowercased favorite process set & clear O(1) lookup cache on changes
   const favoriteLowerSet = useMemo(() => {
@@ -621,25 +622,26 @@ export function ProcessSatellites(): JSX.Element {
       </instancedMesh>
 
       {/* Crisp floating labels for active galaxy (or selected/hovered in universe view) */}
-      {labeledSatellites.map((entry) => (
-        <SatelliteLabel
-          key={entry.satKeyStr}
-          satKeyStr={entry.satKeyStr}
-          hostId={entry.hostId}
-          process={entry.process}
-          isSelected={selectedSatKey === entry.satKeyStr}
-          isHovered={hoveredKey === entry.satKeyStr}
-          isFavorite={favoriteLowerSet.has(entry.process.name.toLowerCase())}
-          isIncomingCollision={
-            (entry.hostId === activeHostId &&
-              killingPids[entry.process.pid] === 'incoming') ||
-            Boolean(
-              sceneBuffer.activeCollisions.get(entry.satKeyStr) &&
-                !sceneBuffer.activeCollisions.get(entry.satKeyStr)?.impacted,
-            )
-          }
-        />
-      ))}
+      {!cinematicHidden &&
+        labeledSatellites.map((entry) => (
+          <SatelliteLabel
+            key={entry.satKeyStr}
+            satKeyStr={entry.satKeyStr}
+            hostId={entry.hostId}
+            process={entry.process}
+            isSelected={selectedSatKey === entry.satKeyStr}
+            isHovered={hoveredKey === entry.satKeyStr}
+            isFavorite={favoriteLowerSet.has(entry.process.name.toLowerCase())}
+            isIncomingCollision={
+              (entry.hostId === activeHostId &&
+                killingPids[entry.process.pid] === 'incoming') ||
+              Boolean(
+                sceneBuffer.activeCollisions.get(entry.satKeyStr) &&
+                  !sceneBuffer.activeCollisions.get(entry.satKeyStr)?.impacted,
+              )
+            }
+          />
+        ))}
     </group>
   );
 }

@@ -1,9 +1,11 @@
 import { Cpu, Disc3, Globe, Star, X } from 'lucide-react';
+import { LOCAL_HOST_ID } from '../types/network';
 import { sceneBuffer, starKey } from '../store/ringBuffer';
 import { usePrismStore } from '../store/usePrismStore';
 import { formatBytesPerSec } from './hudUtils';
 
 export function FavoritesBar(): JSX.Element | null {
+  const hosts = usePrismStore((s) => s.hosts);
   const favoriteProcesses = usePrismStore((s) => s.favoriteProcesses);
   const favoriteRemotes = usePrismStore((s) => s.favoriteRemotes);
   const processes = usePrismStore((s) => s.processes);
@@ -19,6 +21,11 @@ export function FavoritesBar(): JSX.Element | null {
     return null;
   }
 
+  const activeHost = hosts.find((h) => h.hostId === activeHostId) ?? hosts[0];
+  const resolvedHostId = activeHost?.hostId ?? activeHostId ?? LOCAL_HOST_ID;
+  const isLocalHost = resolvedHostId === LOCAL_HOST_ID;
+  const activeHostLabel = activeHost?.label ?? 'My PC';
+
   return (
     <div
       aria-label="즐겨찾기 고정 바"
@@ -29,6 +36,18 @@ export function FavoritesBar(): JSX.Element | null {
         <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-amber-200">
           즐겨찾기
         </span>
+        {!isLocalHost && (
+          <span
+            className={`rounded border px-1 py-0 font-mono text-[9px] font-semibold max-w-[96px] truncate ${
+              activeHost?.os === 'linux'
+                ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                : 'border-sky-400/40 bg-sky-500/15 text-sky-200'
+            }`}
+            title={`현재 은하: ${activeHostLabel}`}
+          >
+            {activeHostLabel}
+          </span>
+        )}
       </div>
 
       <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto cosmos-scrollbar py-0.5">
@@ -53,12 +72,12 @@ export function FavoritesBar(): JSX.Element | null {
           const isSelected =
             primaryProc !== null &&
             selectedNode?.kind === 'process' &&
-            (selectedNode.hostId ?? activeHostId) === activeHostId &&
+            (selectedNode.hostId ?? activeHostId) === resolvedHostId &&
             selectedNode.id === String(primaryProc.pid);
 
           return (
             <div
-              key={`fav-proc-${lower}`}
+              key={`fav-proc-${resolvedHostId}-${lower}`}
               className={`shrink-0 inline-flex items-center rounded-full border transition ${
                 isSelected
                   ? 'border-amber-300/75 bg-amber-500/20 text-amber-50 shadow-[0_0_12px_rgba(251,191,36,0.22)]'
@@ -75,14 +94,14 @@ export function FavoritesBar(): JSX.Element | null {
                     selectNode({
                       kind: 'process',
                       id: String(primaryProc.pid),
-                      hostId: activeHostId,
+                      hostId: resolvedHostId,
                     });
                   }
                 }}
                 title={
                   primaryProc
-                    ? `${procName} (PID ${primaryProc.pid})로 워프`
-                    : `${procName} (현재 비활성 대기 중)`
+                    ? `${isLocalHost ? '' : `[${activeHostLabel}] `}${procName} (PID ${primaryProc.pid})로 워프`
+                    : `${isLocalHost ? '' : `[${activeHostLabel}] `}${procName} (현재 비활성 대기 중)`
                 }
                 className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 text-[11px] disabled:cursor-default"
               >
@@ -121,7 +140,7 @@ export function FavoritesBar(): JSX.Element | null {
           const blocked = blockedIps[ip];
           const star =
             remoteStars.find((s) => s.ip === ip) ??
-            sceneBuffer.remoteStars.get(starKey(activeHostId, ip));
+            sceneBuffer.remoteStars.get(starKey(resolvedHostId, ip));
           const hostname =
             blocked?.hostname ??
             star?.hostname ??
@@ -129,12 +148,12 @@ export function FavoritesBar(): JSX.Element | null {
             null;
           const isSelected =
             selectedNode?.kind === 'remote' &&
-            (selectedNode.hostId ?? activeHostId) === activeHostId &&
+            (selectedNode.hostId ?? activeHostId) === resolvedHostId &&
             selectedNode.id === ip;
 
           return (
             <div
-              key={`fav-remote-${ip}`}
+              key={`fav-remote-${resolvedHostId}-${ip}`}
               className={`shrink-0 inline-flex items-center rounded-full border transition ${
                 isSelected
                   ? blocked
@@ -150,12 +169,12 @@ export function FavoritesBar(): JSX.Element | null {
               <button
                 type="button"
                 onClick={() =>
-                  selectNode({ kind: 'remote', id: ip, hostId: activeHostId })
+                  selectNode({ kind: 'remote', id: ip, hostId: resolvedHostId })
                 }
                 title={
                   blocked
-                    ? `블랙홀 ${hostname ?? ip}로 워프`
-                    : `${hostname ?? ip} (${ip})로 워프`
+                    ? `${isLocalHost ? '' : `[${activeHostLabel}] `}블랙홀 ${hostname ?? ip}로 워프`
+                    : `${isLocalHost ? '' : `[${activeHostLabel}] `}${hostname ?? ip} (${ip})로 워프`
                 }
                 className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 text-[11px]"
               >

@@ -177,6 +177,8 @@ pub struct HostInfoDto {
     pub remote_agent_version: Option<String>,
     #[serde(default)]
     pub expected_agent_version: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,6 +190,23 @@ pub struct RegisterHostRequestDto {
     pub endpoint: Option<String>,
     pub ssh_config: Option<SshTunnelConfigDto>,
     pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_password: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateHostRequestDto {
+    pub host_id: String,
+    pub label: String,
+    pub os: HostOs,
+    pub transport: HostTransportMode,
+    pub endpoint: Option<String>,
+    pub ssh_config: Option<SshTunnelConfigDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_password: Option<String>,
     #[serde(default = "default_true")]
@@ -569,11 +588,13 @@ mod tests {
             agent_status: RemoteAgentStatus::NotInstalled,
             remote_agent_version: None,
             expected_agent_version: Some("0.1.0".to_string()),
+            auto_connect: true,
         };
         let json: serde_json::Value = serde_json::to_value(&dto).unwrap();
         assert_eq!(json["agentStatus"], "not-installed");
         assert_eq!(json["remoteAgentVersion"], serde_json::Value::Null);
         assert_eq!(json["expectedAgentVersion"], "0.1.0");
+        assert_eq!(json["autoConnect"], true);
 
         let legacy = serde_json::json!({
             "hostId": "legacy-1",
@@ -593,5 +614,47 @@ mod tests {
         assert_eq!(parsed.agent_status, RemoteAgentStatus::Unknown);
         assert_eq!(parsed.remote_agent_version, None);
         assert_eq!(parsed.expected_agent_version, None);
+        assert!(parsed.auto_connect);
+    }
+
+    #[test]
+    fn update_host_request_dto_serializes_camel_case() {
+        let req = UpdateHostRequestDto {
+            host_id: "prod-1".to_string(),
+            label: "Prod 1".to_string(),
+            os: HostOs::Linux,
+            transport: HostTransportMode::SshTunnel,
+            endpoint: None,
+            ssh_config: Some(SshTunnelConfigDto {
+                ssh_host: "10.0.0.5".to_string(),
+                ssh_port: 22,
+                ssh_user: "ubuntu".to_string(),
+                auth_mode: SshAuthMode::Password,
+                identity_file: None,
+                remote_agent_port: 7749,
+            }),
+            token: Some("new-tok".to_string()),
+            ssh_password: Some("pw".to_string()),
+            auto_connect: false,
+        };
+        let json: serde_json::Value = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["hostId"], "prod-1");
+        assert_eq!(json["sshConfig"]["sshHost"], "10.0.0.5");
+        assert_eq!(json["token"], "new-tok");
+        assert_eq!(json["sshPassword"], "pw");
+        assert_eq!(json["autoConnect"], false);
+
+        let minimal = serde_json::json!({
+            "hostId": "prod-1",
+            "label": "Prod 1 Renamed",
+            "os": "linux",
+            "transport": "direct",
+            "endpoint": "ws://10.0.0.5:7749",
+            "sshConfig": null
+        });
+        let parsed: UpdateHostRequestDto = serde_json::from_value(minimal).unwrap();
+        assert_eq!(parsed.token, None);
+        assert_eq!(parsed.ssh_password, None);
+        assert!(parsed.auto_connect);
     }
 }

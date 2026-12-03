@@ -20,6 +20,7 @@ import {
   type ResolvedHostPatchDto,
   type SimulationPreset,
   type TickSummaryDto,
+  type UpdateHostRequestDto,
 } from '../types/network';
 import {
   DVR_MAX_BOOKMARKS,
@@ -74,6 +75,8 @@ export interface PrismStoreState {
   viewMode: 'galaxy' | 'universe';
   multiGalaxyDemo: boolean;
   hostRegisterOpen: boolean;
+  cinematicMode: boolean;
+  cinematicHidden: boolean;
   protocolFilter: ProtocolFilterState;
   processSearch: string;
   selectedNode: SelectedNodeRef | null;
@@ -94,6 +97,7 @@ export interface PrismStoreState {
   startStream: () => Promise<void>;
   refreshHosts: () => Promise<void>;
   registerHost: (req: RegisterHostRequestDto) => Promise<HostInfoDto>;
+  updateHost: (req: UpdateHostRequestDto) => Promise<HostInfoDto>;
   removeHost: (hostId: string) => Promise<void>;
   connectHost: (hostId: string, sshPassword?: string) => Promise<void>;
   disconnectHost: (hostId: string) => Promise<void>;
@@ -102,6 +106,8 @@ export interface PrismStoreState {
   focusGalaxy: (hostId: string) => void;
   setUniverseView: () => void;
   setHostRegisterOpen: (open: boolean) => void;
+  toggleCinematicMode: () => void;
+  setCinematicHidden: (hidden: boolean) => void;
   setMode: (mode: CaptureMode) => Promise<void>;
   setPreset: (preset: SimulationPreset) => Promise<void>;
   toggleProtocol: (proto: ProtocolKind) => void;
@@ -175,6 +181,7 @@ const DEFAULT_LOCAL_HOST: HostInfoDto = {
   agentStatus: 'unknown',
   remoteAgentVersion: null,
   expectedAgentVersion: null,
+  autoConnect: false,
 };
 
 const UI_THROTTLE_MS = 200;
@@ -1238,6 +1245,8 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       viewMode: 'galaxy',
       multiGalaxyDemo: false,
       hostRegisterOpen: false,
+      cinematicMode: false,
+      cinematicHidden: false,
       protocolFilter: {
         HTTPS: true,
         TCP: true,
@@ -1422,9 +1431,102 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           agentStatus: 'unknown',
           remoteAgentVersion: null,
           expectedAgentVersion: null,
+          autoConnect: req.autoConnect,
         };
         applyHostsList([...currentHosts, created]);
         return created;
+      },
+
+      updateHost: async (req: UpdateHostRequestDto) => {
+        if (isTauriRuntime()) {
+          const updated = await invoke<HostInfoDto>('update_host', { req });
+          await get().refreshHosts();
+          return updated;
+        }
+
+        if (req.hostId === LOCAL_HOST_ID) {
+          throw new Error('내장 로컬 호스트는 수정할 수 없습니다.');
+        }
+        const currentHosts = get().hosts;
+        const existing = currentHosts.find((h) => h.hostId === req.hostId);
+        if (!existing) {
+          throw new Error(`Unknown host '${req.hostId}'`);
+        }
+        if (existing.isDemo) {
+          throw new Error('데모 은하는 수정할 수 없습니다.');
+        }
+
+        const trimmedLabel = req.label.trim();
+        if (!trimmedLabel) {
+          throw new Error('은하 라벨(호스트 이름)을 입력하세요.');
+        }
+
+        const nextEndpoint =
+          req.transport === 'direct' ? req.endpoint?.trim() || null : null;
+        const nextSshConfig =
+          req.transport === 'ssh-tunnel' ? req.sshConfig : null;
+
+        const prevSsh = existing.sshConfig;
+        const sshChanged =
+          (prevSsh === null) !== (nextSshConfig === null) ||
+          (prevSsh !== null &&
+            nextSshConfig !== null &&
+            (prevSsh.sshHost !== nextSshConfig.sshHost ||
+              prevSsh.sshPort !== nextSshConfig.sshPort ||
+              prevSsh.sshUser !== nextSshConfig.sshUser ||
+              (prevSsh.authMode ?? 'key') !== (nextSshConfig.authMode ?? 'key') ||
+              (prevSsh.identityFile ?? null) !== (nextSshConfig.identityFile ?? null) ||
+              prevSsh.remoteAgentPort !== nextSshConfig.remoteAgentPort));
+
+        const connectionChanged =
+          existing.os !== req.os ||
+          existing.transport !== req.transport ||
+          existing.endpoint !== nextEndpoint ||
+          sshChanged ||
+          Boolean(req.token?.trim()) ||
+          Boolean(req.sshPassword);
+
+        const nextSshPasswordCached =
+          req.transport === 'ssh-tunnel' && nextSshConfig?.authMode === 'password'
+            ? Boolean(req.sshPassword) || Boolean(existing.sshPasswordCached)
+            : false;
+
+        const nextHealth = connectionChanged
+          ? req.autoConnect
+            ? ('simulated' as const)
+            : ('disconnected' as const)
+          : req.autoConnect && existing.health === 'disconnected'
+            ? ('simulated' as const)
+            : existing.health;
+
+        const nextHostIps = connectionChanged
+          ? [
+              req.transport === 'ssh-tunnel'
+                ? nextSshConfig?.sshHost ?? '10.42.0.50'
+                : '10.42.0.51',
+            ]
+          : existing.hostIps;
+
+        const updated: HostInfoDto = {
+          ...existing,
+          label: trimmedLabel,
+          os: req.os,
+          transport: req.transport,
+          endpoint: nextEndpoint,
+          sshConfig: nextSshConfig,
+          hostIps: nextHostIps,
+          health: nextHealth,
+          sshPasswordCached: nextSshPasswordCached,
+          autoConnect: req.autoConnect,
+          message: connectionChanged
+            ? 'Browser preview host entry updated'
+            : existing.message,
+        };
+
+        applyHostsList(
+          currentHosts.map((h) => (h.hostId === req.hostId ? updated : h)),
+        );
+        return updated;
       },
 
       removeHost: async (hostId: string) => {
@@ -1563,7 +1665,8 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
         }
 
         const nextSelected =
-          state.selectedNode?.hostId && state.selectedNode.hostId !== targetHostId
+          state.selectedNode &&
+          (state.selectedNode.hostId ?? state.activeHostId) !== targetHostId
             ? null
             : state.selectedNode;
 
@@ -1591,7 +1694,30 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       },
 
       setHostRegisterOpen: (open: boolean) => {
-        set({ hostRegisterOpen: open });
+        set((state) => ({
+          hostRegisterOpen: open,
+          ...(open && state.cinematicHidden ? { cinematicHidden: false } : {}),
+        }));
+      },
+
+      toggleCinematicMode: () => {
+        set((state) => {
+          const nextMode = !state.cinematicMode;
+          return {
+            cinematicMode: nextMode,
+            cinematicHidden: nextMode ? state.cinematicHidden : false,
+          };
+        });
+      },
+
+      setCinematicHidden: (hidden: boolean) => {
+        set((state) => {
+          const nextHidden = state.cinematicMode ? hidden : false;
+          if (state.cinematicHidden === nextHidden) {
+            return state;
+          }
+          return { cinematicHidden: nextHidden };
+        });
       },
 
       setMode: async (mode: CaptureMode) => {

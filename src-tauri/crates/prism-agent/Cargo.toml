@@ -1,6 +1,6 @@
 [package]
 name = "prism-agent"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Lightweight remote host telemetry and control agent for Network Prism"
 

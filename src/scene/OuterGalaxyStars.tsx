@@ -55,6 +55,7 @@ export function OuterGalaxyStars(): JSX.Element {
   const remoteStarsList = usePrismStore((s) => s.remoteStars);
   const favoriteRemotes = usePrismStore((s) => s.favoriteRemotes);
   const blockedIps = usePrismStore((s) => s.blockedIps);
+  const cinematicHidden = usePrismStore((s) => s.cinematicHidden);
 
   const favoriteRemoteSet = useMemo(() => {
     const next = new Set(favoriteRemotes);
@@ -361,20 +362,21 @@ export function OuterGalaxyStars(): JSX.Element {
       </instancedMesh>
 
       {/* Compact gold-star floating labels for active favorited remote stars (up to 8) */}
-      {favoritedStarLabels.map((fav) => (
-        <Html
-          key={fav.key}
-          position={[fav.x, fav.y + 1.55, fav.z]}
-          center
-          zIndexRange={[4, 0]}
-          style={{ pointerEvents: 'none' }}
-        >
-          <div className="px-1.5 py-0.5 rounded font-mono text-[10px] whitespace-nowrap bg-amber-950/80 text-amber-100 border border-amber-400/65 shadow-[0_0_10px_rgba(251,191,36,0.35)]">
-            <span className="mr-1 text-amber-400">★</span>
-            <span>{fav.label}</span>
-          </div>
-        </Html>
-      ))}
+      {!cinematicHidden &&
+        favoritedStarLabels.map((fav) => (
+          <Html
+            key={fav.key}
+            position={[fav.x, fav.y + 1.55, fav.z]}
+            center
+            zIndexRange={[4, 0]}
+            style={{ pointerEvents: 'none' }}
+          >
+            <div className="px-1.5 py-0.5 rounded font-mono text-[10px] whitespace-nowrap bg-amber-950/80 text-amber-100 border border-amber-400/65 shadow-[0_0_10px_rgba(251,191,36,0.35)]">
+              <span className="mr-1 text-amber-400">★</span>
+              <span>{fav.label}</span>
+            </div>
+          </Html>
+        ))}
 
       {/* Selected remote star reticle + label */}
       {selectedRemoteInfo && (
@@ -394,19 +396,21 @@ export function OuterGalaxyStars(): JSX.Element {
               toneMapped={false}
             />
           </mesh>
-          <Html position={[0, 1.9, 0]} center zIndexRange={[5, 0]} style={{ pointerEvents: 'none' }}>
-            <div className="px-2 py-0.5 rounded font-mono text-[10px] whitespace-nowrap bg-cyan-950/90 text-cyan-100 border border-cyan-400/75 shadow-[0_0_12px_rgba(0,240,255,0.4)]">
-              {selectedRemoteInfo.isFavorite && (
-                <span className="mr-1 text-amber-400">★</span>
-              )}
-              {selectedRemoteInfo.label}
-            </div>
-          </Html>
+          {!cinematicHidden && (
+            <Html position={[0, 1.9, 0]} center zIndexRange={[5, 0]} style={{ pointerEvents: 'none' }}>
+              <div className="px-2 py-0.5 rounded font-mono text-[10px] whitespace-nowrap bg-cyan-950/90 text-cyan-100 border border-cyan-400/75 shadow-[0_0_12px_rgba(0,240,255,0.4)]">
+                {selectedRemoteInfo.isFavorite && (
+                  <span className="mr-1 text-amber-400">★</span>
+                )}
+                {selectedRemoteInfo.label}
+              </div>
+            </Html>
+          )}
         </group>
       )}
 
       {/* Hover tooltip for remote star */}
-      {hoveredVisible && hoveredStar && (
+      {!cinematicHidden && hoveredVisible && hoveredStar && (
         <Html
           position={[hoveredStar.x, hoveredStar.y + 1.8, hoveredStar.z]}
           center

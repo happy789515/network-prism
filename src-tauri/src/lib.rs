@@ -76,6 +76,7 @@ pub fn run() {
             commands::get_blocked_ips,
             commands::list_hosts,
             commands::register_host,
+            commands::update_host,
             commands::remove_host,
             commands::connect_host,
             commands::disconnect_host,

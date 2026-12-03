@@ -330,6 +330,7 @@ export function BlackHoleField(): JSX.Element {
   const selectedNode = usePrismStore((s) => s.selectedNode);
   const activeHostId = usePrismStore((s) => s.activeHostId);
   const blockedIps = usePrismStore((s) => s.blockedIps);
+  const cinematicHidden = usePrismStore((s) => s.cinematicHidden);
 
   const horizonGeo = useMemo(() => new THREE.SphereGeometry(EVENT_HORIZON_RADIUS, 28, 28), []);
   const hitGeo = useMemo(() => new THREE.SphereGeometry(2.75, 14, 14), []);
@@ -931,25 +932,27 @@ export function BlackHoleField(): JSX.Element {
               toneMapped={false}
             />
           </mesh>
-          <Html
-            position={[0, 4.6, 0]}
-            center
-            zIndexRange={[6, 0]}
-            style={{ pointerEvents: 'none' }}
-          >
-            <div className="px-2.5 py-0.5 rounded font-mono text-[10px] whitespace-nowrap bg-amber-950/90 text-amber-100 border border-amber-400/80 shadow-[0_0_16px_rgba(251,191,36,0.45)]">
-              블랙홀 차단 · {selectedBlackHoleInfo.label} · 흡수{' '}
-              <span className="text-amber-300 font-semibold tabular-nums">
-                {selectedBlackHoleInfo.absorbedPackets.toLocaleString()}
-              </span>{' '}
-              pkts
-            </div>
-          </Html>
+          {!cinematicHidden && (
+            <Html
+              position={[0, 4.6, 0]}
+              center
+              zIndexRange={[6, 0]}
+              style={{ pointerEvents: 'none' }}
+            >
+              <div className="px-2.5 py-0.5 rounded font-mono text-[10px] whitespace-nowrap bg-amber-950/90 text-amber-100 border border-amber-400/80 shadow-[0_0_16px_rgba(251,191,36,0.45)]">
+                블랙홀 차단 · {selectedBlackHoleInfo.label} · 흡수{' '}
+                <span className="text-amber-300 font-semibold tabular-nums">
+                  {selectedBlackHoleInfo.absorbedPackets.toLocaleString()}
+                </span>{' '}
+                pkts
+              </div>
+            </Html>
+          )}
         </group>
       )}
 
       {/* Hover Tooltip for Unselected Black Hole */}
-      {hoveredBh && hoveredBh.key !== selectedBlackHoleInfo?.key && (
+      {!cinematicHidden && hoveredBh && hoveredBh.key !== selectedBlackHoleInfo?.key && (
         <Html
           position={[hoveredBh.x, hoveredBh.y + 3.5, hoveredBh.z]}
           center

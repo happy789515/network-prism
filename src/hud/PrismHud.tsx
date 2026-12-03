@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { Disc3, History, RotateCcw, ShieldOff, X } from 'lucide-react';
 import { LOCAL_HOST_ID } from '../types/network';
 import { usePrismStore } from '../store/usePrismStore';
@@ -13,10 +13,17 @@ import { NodeInspector } from './NodeInspector';
 import { TimelineScrubberBar } from './TimelineScrubberBar';
 import { TopTelemetryBar } from './TopTelemetryBar';
 
+const CINEMATIC_IDLE_TIMEOUT_MS = 5000;
+
 export function PrismHud(): JSX.Element {
+  const hudRef = useRef<HTMLDivElement>(null);
   const status = usePrismStore((s) => s.status);
   const hosts = usePrismStore((s) => s.hosts);
   const activeHostId = usePrismStore((s) => s.activeHostId);
+  const hostRegisterOpen = usePrismStore((s) => s.hostRegisterOpen);
+  const cinematicMode = usePrismStore((s) => s.cinematicMode);
+  const cinematicHidden = usePrismStore((s) => s.cinematicHidden);
+  const setCinematicHidden = usePrismStore((s) => s.setCinematicHidden);
   const lastKillResult = usePrismStore((s) => s.lastKillResult);
   const clearKillResult = usePrismStore((s) => s.clearKillResult);
   const killedMockCount = usePrismStore((s) => s.killedMockCount);
@@ -54,6 +61,59 @@ export function PrismHud(): JSX.Element {
     return () => clearTimeout(timerId);
   }, [lastBlockResult, clearBlockResult]);
 
+  useEffect(() => {
+    if (!cinematicMode || hostRegisterOpen) {
+      setCinematicHidden(false);
+      return;
+    }
+
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+
+    const armIdleTimer = () => {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+      timerId = setTimeout(() => {
+        if (
+          hudRef.current &&
+          document.activeElement instanceof HTMLElement &&
+          hudRef.current.contains(document.activeElement)
+        ) {
+          document.activeElement.blur();
+        }
+        setCinematicHidden(true);
+      }, CINEMATIC_IDLE_TIMEOUT_MS);
+    };
+
+    const handleWakeAndReset = () => {
+      if (usePrismStore.getState().cinematicHidden) {
+        setCinematicHidden(false);
+      }
+      armIdleTimer();
+    };
+
+    const handleWheel = () => {
+      if (!usePrismStore.getState().cinematicHidden) {
+        armIdleTimer();
+      }
+    };
+
+    armIdleTimer();
+
+    window.addEventListener('pointerdown', handleWakeAndReset, { capture: true, passive: true });
+    window.addEventListener('keydown', handleWakeAndReset, { capture: true });
+    window.addEventListener('wheel', handleWheel, { capture: true, passive: true });
+
+    return () => {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+      window.removeEventListener('pointerdown', handleWakeAndReset, { capture: true });
+      window.removeEventListener('keydown', handleWakeAndReset, { capture: true });
+      window.removeEventListener('wheel', handleWheel, { capture: true });
+    };
+  }, [cinematicMode, hostRegisterOpen, setCinematicHidden]);
+
   const killHostLabel =
     lastKillResult?.hostId && lastKillResult.hostId !== LOCAL_HOST_ID
       ? hosts.find((h) => h.hostId === lastKillResult.hostId)?.label ?? lastKillResult.hostId
@@ -69,7 +129,9 @@ export function PrismHud(): JSX.Element {
       {isReplay && (
         <div
           aria-hidden="true"
-          className={`pointer-events-none fixed inset-0 z-20 transition-colors duration-300 ${
+          className={`pointer-events-none fixed inset-0 z-20 transition-all duration-500 ${
+            cinematicHidden ? 'opacity-0' : 'opacity-100'
+          } ${
             paused
               ? 'ring-1 ring-inset ring-amber-400/40 shadow-[inset_0_0_70px_rgba(245,158,11,0.14)]'
               : 'ring-1 ring-inset ring-violet-400/40 shadow-[inset_0_0_70px_rgba(139,92,246,0.16)]'
@@ -82,7 +144,15 @@ export function PrismHud(): JSX.Element {
         />
       )}
 
-      <div className="pointer-events-none fixed inset-0 z-30 flex flex-col justify-between p-3 sm:p-4">
+      <div
+        ref={hudRef}
+        aria-hidden={cinematicHidden}
+        className={`pointer-events-none fixed inset-0 z-30 flex flex-col justify-between p-3 sm:p-4 transition-opacity duration-500 ${
+          cinematicHidden
+            ? 'opacity-0 select-none [&_*]:!pointer-events-none'
+            : 'opacity-100'
+        }`}
+      >
         {/* Top Telemetry + Galaxy Switcher + Pinned Favorites Bar + Elevation Fallback Notice + Temporal Chip + Result Toasts */}
         <div className="flex flex-col">
           <TopTelemetryBar />

@@ -43,6 +43,7 @@ export interface HostInfoDto {
   agentStatus?: RemoteAgentStatus;
   remoteAgentVersion?: string | null;
   expectedAgentVersion?: string | null;
+  autoConnect?: boolean;
 }
 
 export interface RegisterHostRequestDto {
@@ -52,6 +53,18 @@ export interface RegisterHostRequestDto {
   endpoint: string | null;
   sshConfig: SshTunnelConfigDto | null;
   token: string;
+  sshPassword?: string | null;
+  autoConnect: boolean;
+}
+
+export interface UpdateHostRequestDto {
+  hostId: string;
+  label: string;
+  os: HostOs;
+  transport: HostTransportMode;
+  endpoint: string | null;
+  sshConfig: SshTunnelConfigDto | null;
+  token?: string | null;
   sshPassword?: string | null;
   autoConnect: boolean;
 }

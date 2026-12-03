@@ -1,6 +1,6 @@
 use clap::{Parser, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use prism_core::aggregator::spawn_aggregator_loop_with_sink;
 #[cfg(target_os = "linux")]
 use prism_core::capture::linux_raw::LinuxRawSocketSource;
@@ -18,11 +18,12 @@ use prism_core::firewall::{
 };
 use prism_core::mapper::{HostResolver, ProcessMapper};
 use prism_core::models::{
-    now_epoch_ms, BlockIpResultDto, HostOs, KillProcessResultDto, PacketTickBatch, ProtocolKind,
-    RawPacketMeta, SimulationPreset,
+    now_epoch_ms, BlockIpResultDto, HostOs, KillProcessResultDto, PacketDirection, PacketTickBatch,
+    ProtocolKind, RawPacketMeta, SimulationPreset,
 };
 use prism_core::protocol::{constant_time_eq, AgentClientMessage, AgentServerMessage};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, Notify};
@@ -190,6 +191,378 @@ pub fn verify_request_token(req: &Request, expected_token: &str) -> bool {
     }
 }
 
+/// Ref-counted excluded TCP 3-tuple `(local_port, remote_ipv4, remote_port)` from the agent host's
+/// perspective so Network Prism's own Direct WS or SSH tunnel telemetry stream never creates an
+/// observer feedback loop.
+type ExcludedFlowKey = (u16, Ipv4Addr, u16);
+type ExcludedFlows = Arc<RwLock<HashMap<ExcludedFlowKey, usize>>>;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const TCP_ESTABLISHED_STATE: u8 = 0x01;
+
+fn packet_remote_port(pkt: &RawPacketMeta) -> u16 {
+    match pkt.direction {
+        PacketDirection::Outbound => pkt.dst_port,
+        PacketDirection::Inbound => pkt.src_port,
+    }
+}
+
+/// Pure, zero-allocation filter predicate that excludes ONLY TCP observer flows matching an exact
+/// `(local_port, remote_ip, remote_port)` entry in `excluded`.
+fn should_exclude_packet(pkt: &RawPacketMeta, excluded: &HashMap<ExcludedFlowKey, usize>) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    if !matches!(pkt.protocol, ProtocolKind::Tcp | ProtocolKind::Https) {
+        return false;
+    }
+    let key = (pkt.local_port(), pkt.remote_ip(), packet_remote_port(pkt));
+    excluded.get(&key).is_some_and(|&count| count > 0)
+}
+
+/// RAII guard that registers one or more observer flows into `ExcludedFlows` on construction and
+/// decrements/removes them when the WebSocket client disconnects.
+struct ExcludedFlowGuard {
+    flows: ExcludedFlows,
+    keys: Vec<ExcludedFlowKey>,
+}
+
+impl ExcludedFlowGuard {
+    fn register(flows: ExcludedFlows, keys: Vec<ExcludedFlowKey>) -> Self {
+        let mut unique_keys = Vec::with_capacity(keys.len());
+        if !keys.is_empty() {
+            let mut guard = flows.write();
+            for key in keys {
+                if !unique_keys.contains(&key) {
+                    *guard.entry(key).or_insert(0) += 1;
+                    unique_keys.push(key);
+                }
+            }
+        }
+        Self {
+            flows,
+            keys: unique_keys,
+        }
+    }
+
+    fn keys(&self) -> &[ExcludedFlowKey] {
+        &self.keys
+    }
+}
+
+impl Drop for ExcludedFlowGuard {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let mut guard = self.flows.write();
+        for key in &self.keys {
+            if let Some(count) = guard.get_mut(key) {
+                if *count <= 1 {
+                    guard.remove(key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct ProcTcpEntry {
+    local_ip: IpAddr,
+    local_port: u16,
+    remote_ip: IpAddr,
+    remote_port: u16,
+    state: u8,
+    inode: u64,
+}
+
+fn ip_to_ipv4(ip: IpAddr) -> Option<Ipv4Addr> {
+    match ip {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    }
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Parses an 8-hex-digit Linux `/proc/net/tcp` IPv4 address (host little-endian representation of
+/// network-order `__be32`, e.g. `0100007F` -> `127.0.0.1`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_net_ipv4_hex(hex: &str) -> Option<Ipv4Addr> {
+    if hex.len() != 8 {
+        return None;
+    }
+    let raw = u32::from_str_radix(hex, 16).ok()?;
+    let [a, b, c, d] = raw.to_le_bytes();
+    Some(Ipv4Addr::new(a, b, c, d))
+}
+
+/// Parses a 32-hex-digit Linux `/proc/net/tcp6` IPv6 address (four little-endian 32-bit words,
+/// e.g. `0000000000000000FFFF00002A01A8C0` -> `::ffff:192.168.1.42`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_net_ipv6_hex(hex: &str) -> Option<Ipv6Addr> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut octets = [0u8; 16];
+    for i in 0..4 {
+        let word = u32::from_str_radix(&hex[i * 8..(i + 1) * 8], 16).ok()?;
+        octets[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+    }
+    Some(Ipv6Addr::from(octets))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_net_tcp_addr(addr: &str, is_v6: bool) -> Option<(IpAddr, u16)> {
+    let (ip_hex, port_hex) = addr.split_once(':')?;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    let ip = if is_v6 {
+        IpAddr::V6(parse_proc_net_ipv6_hex(ip_hex)?)
+    } else {
+        IpAddr::V4(parse_proc_net_ipv4_hex(ip_hex)?)
+    };
+    Some((ip, port))
+}
+
+/// Parses a single data line from `/proc/net/tcp` (`is_v6 = false`) or `/proc/net/tcp6`
+/// (`is_v6 = true`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_net_tcp_line(line: &str, is_v6: bool) -> Option<ProcTcpEntry> {
+    let mut parts = line.split_whitespace();
+    let sl = parts.next()?;
+    if !sl.ends_with(':') {
+        return None;
+    }
+    let local_str = parts.next()?;
+    let remote_str = parts.next()?;
+    let state_str = parts.next()?;
+    // Fields: 0=sl, 1=local_address, 2=rem_address, 3=st, 4=tx_rx, 5=tr_tm, 6=retrnsmt, 7=uid, 8=timeout, 9=inode
+    let inode_str = parts.nth(5)?;
+
+    let (local_ip, local_port) = parse_proc_net_tcp_addr(local_str, is_v6)?;
+    let (remote_ip, remote_port) = parse_proc_net_tcp_addr(remote_str, is_v6)?;
+    let state = u8::from_str_radix(state_str, 16).ok()?;
+    let inode = inode_str.parse::<u64>().ok()?;
+
+    Some(ProcTcpEntry {
+        local_ip,
+        local_port,
+        remote_ip,
+        remote_port,
+        state,
+        inode,
+    })
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_net_tcp_table(content: &str, is_v6: bool) -> Vec<ProcTcpEntry> {
+    content
+        .lines()
+        .filter_map(|line| parse_proc_net_tcp_line(line, is_v6))
+        .collect()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn find_loopback_client_inode(
+    entries: &[ProcTcpEntry],
+    listen_port: u16,
+    peer_port: u16,
+) -> Option<u64> {
+    entries.iter().find_map(|entry| {
+        if entry.state == TCP_ESTABLISHED_STATE
+            && entry.inode != 0
+            && entry.local_port == peer_port
+            && entry.remote_port == listen_port
+            && is_loopback_ip(entry.local_ip)
+            && is_loopback_ip(entry.remote_ip)
+        {
+            Some(entry.inode)
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn extract_external_ipv4_flows_for_inodes(
+    entries: &[ProcTcpEntry],
+    inodes: &HashSet<u64>,
+) -> Vec<ExcludedFlowKey> {
+    let mut out = Vec::new();
+    for entry in entries {
+        if entry.state != TCP_ESTABLISHED_STATE || entry.inode == 0 || !inodes.contains(&entry.inode)
+        {
+            continue;
+        }
+        if entry.local_port == 0 || entry.remote_port == 0 {
+            continue;
+        }
+        if let Some(remote_v4) = ip_to_ipv4(entry.remote_ip) {
+            if !remote_v4.is_loopback() && !remote_v4.is_unspecified() {
+                let key = (entry.local_port, remote_v4, entry.remote_port);
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_socket_inode_link(target: &str) -> Option<u64> {
+    let inner = target.strip_prefix("socket:[")?.strip_suffix(']')?;
+    inner.parse::<u64>().ok()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_ppid_from_proc_status(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("PPid:") {
+            return rest.trim().parse::<u32>().ok().filter(|&ppid| ppid > 1);
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_sshd_comm(comm: &str) -> bool {
+    let trimmed = comm.trim();
+    trimmed == "sshd" || trimmed.starts_with("sshd-")
+}
+
+#[cfg(target_os = "linux")]
+fn collect_pid_socket_inodes(pid: u32, out: &mut HashSet<u64>) {
+    let fd_dir = format!("/proc/{pid}/fd");
+    let Ok(entries) = std::fs::read_dir(&fd_dir) else {
+        return;
+    };
+    for fd in entries.flatten() {
+        let Ok(link) = std::fs::read_link(fd.path()) else {
+            continue;
+        };
+        let Some(target) = link.to_str() else {
+            continue;
+        };
+        if let Some(inode) = parse_socket_inode_link(target) {
+            out.insert(inode);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_loopback_observer_flows(listen_port: u16, peer_port: u16) -> Vec<ExcludedFlowKey> {
+    let mut entries = Vec::new();
+    if let Ok(content) = std::fs::read_to_string("/proc/net/tcp") {
+        entries.extend(parse_proc_net_tcp_table(&content, false));
+    }
+    if let Ok(content) = std::fs::read_to_string("/proc/net/tcp6") {
+        entries.extend(parse_proc_net_tcp_table(&content, true));
+    }
+
+    let Some(loopback_inode) = find_loopback_client_inode(&entries, listen_port, peer_port) else {
+        return Vec::new();
+    };
+
+    let self_pid = std::process::id();
+    let mut owner_pid: Option<u32> = None;
+    let mut inodes: HashSet<u64> = HashSet::new();
+
+    if let Ok(proc_entries) = std::fs::read_dir("/proc") {
+        for entry in proc_entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(pid_str) = file_name.to_str() else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            if pid == self_pid {
+                continue;
+            }
+            let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+                continue;
+            };
+            let mut pid_inodes = HashSet::new();
+            let mut matched = false;
+            for fd in fds.flatten() {
+                let Ok(link) = std::fs::read_link(fd.path()) else {
+                    continue;
+                };
+                let Some(target) = link.to_str() else {
+                    continue;
+                };
+                if let Some(inode) = parse_socket_inode_link(target) {
+                    if inode == loopback_inode {
+                        matched = true;
+                    }
+                    pid_inodes.insert(inode);
+                }
+            }
+            if matched {
+                owner_pid = Some(pid);
+                inodes = pid_inodes;
+                break;
+            }
+        }
+    }
+
+    let Some(pid) = owner_pid else {
+        return Vec::new();
+    };
+
+    // Cover OpenSSH privilege separation: check PPID's socket inodes too when parent is sshd / sshd-session.
+    if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        if let Some(ppid) = parse_ppid_from_proc_status(&status) {
+            if let Ok(parent_comm) = std::fs::read_to_string(format!("/proc/{ppid}/comm")) {
+                if is_sshd_comm(&parent_comm) {
+                    collect_pid_socket_inodes(ppid, &mut inodes);
+                }
+            }
+        }
+    }
+
+    extract_external_ipv4_flows_for_inodes(&entries, &inodes)
+}
+
+fn resolve_observer_flows(listen_port: Option<u16>, peer: SocketAddr) -> Vec<ExcludedFlowKey> {
+    let Some(local_port) = listen_port else {
+        return Vec::new();
+    };
+    if local_port == 0 || peer.port() == 0 {
+        return Vec::new();
+    }
+
+    if is_loopback_ip(peer.ip()) {
+        #[cfg(target_os = "linux")]
+        {
+            return resolve_linux_loopback_observer_flows(local_port, peer.port());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Vec::new();
+        }
+    }
+
+    if let Some(peer_v4) = ip_to_ipv4(peer.ip()) {
+        if !peer_v4.is_loopback() && !peer_v4.is_unspecified() {
+            return vec![(local_port, peer_v4, peer.port())];
+        }
+    }
+
+    Vec::new()
+}
+
 struct AgentConfig {
     host_id: String,
     label: String,
@@ -205,10 +578,12 @@ struct AgentState {
     config: AgentConfig,
     mock_source: Arc<MockTrafficSource>,
     blocked_ips: BlockedIpMap,
+    excluded_flows: ExcludedFlows,
     evict_queue: Arc<Mutex<Vec<u32>>>,
     evict_ip_queue: Arc<Mutex<Vec<Ipv4Addr>>>,
     tick_tx: broadcast::Sender<PacketTickBatch>,
     cancel: CancelSignal,
+    _filter_handle: tokio::task::JoinHandle<()>,
     _aggregator_handle: tokio::task::JoinHandle<()>,
 }
 
@@ -221,12 +596,27 @@ impl AgentState {
         preset: SimulationPreset,
         allow_control: bool,
     ) -> Result<Arc<Self>, String> {
-        let (packet_tx, packet_rx) = mpsc::channel::<RawPacketMeta>(8192);
+        let (packet_tx, mut raw_packet_rx) = mpsc::channel::<RawPacketMeta>(8192);
+        let (filtered_packet_tx, packet_rx) = mpsc::channel::<RawPacketMeta>(8192);
         let blocked_ips = new_blocked_ip_map();
+        let excluded_flows: ExcludedFlows = Arc::new(RwLock::new(HashMap::new()));
         let evict_queue = Arc::new(Mutex::new(Vec::new()));
         let evict_ip_queue = Arc::new(Mutex::new(Vec::new()));
         let reset_signal = Arc::new(Notify::new());
         let cancel = CancelSignal::new();
+
+        let filter_excluded = Arc::clone(&excluded_flows);
+        let filter_handle = tokio::spawn(async move {
+            while let Some(pkt) = raw_packet_rx.recv().await {
+                let excluded = {
+                    let guard = filter_excluded.read();
+                    should_exclude_packet(&pkt, &guard)
+                };
+                if !excluded && filtered_packet_tx.send(pkt).await.is_err() {
+                    break;
+                }
+            }
+        });
 
         let mock_source = Arc::new(MockTrafficSource::new_with_blocked_ips(
             preset,
@@ -331,10 +721,12 @@ impl AgentState {
             },
             mock_source,
             blocked_ips,
+            excluded_flows,
             evict_queue,
             evict_ip_queue,
             tick_tx,
             cancel,
+            _filter_handle: filter_handle,
             _aggregator_handle: aggregator_handle,
         }))
     }
@@ -749,6 +1141,7 @@ impl AgentState {
 }
 
 async fn serve_connection(stream: TcpStream, peer: SocketAddr, state: Arc<AgentState>) {
+    let listen_port = stream.local_addr().ok().map(|addr| addr.port());
     let expected_token = state.config.token.clone();
     let ws_stream = match accept_hdr_async(stream, move |req: &Request, resp: Response| {
         if verify_request_token(req, &expected_token) {
@@ -771,6 +1164,23 @@ async fn serve_connection(stream: TcpStream, peer: SocketAddr, state: Arc<AgentS
     };
 
     eprintln!("[prism-agent] Client connected from {peer}");
+    let excluded_keys =
+        tokio::task::spawn_blocking(move || resolve_observer_flows(listen_port, peer))
+            .await
+            .unwrap_or_default();
+    let excluded_guard = ExcludedFlowGuard::register(Arc::clone(&state.excluded_flows), excluded_keys);
+    if !excluded_guard.keys().is_empty() {
+        let summary: Vec<String> = excluded_guard
+            .keys()
+            .iter()
+            .map(|(lport, rip, rport)| format!("local:{lport} <-> {rip}:{rport}"))
+            .collect();
+        eprintln!(
+            "[prism-agent] Excluding observer control flow(s): {}",
+            summary.join(", ")
+        );
+    }
+
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
     let handshake = state.handshake_message();
@@ -840,6 +1250,7 @@ async fn serve_connection(stream: TcpStream, peer: SocketAddr, state: Arc<AgentS
     }
 
     reader_task.abort();
+    drop(excluded_guard);
     eprintln!("[prism-agent] Client disconnected from {peer}");
 }
 
@@ -1198,5 +1609,267 @@ mod tests {
         }
         assert!(refused);
         state.shutdown_cleanup();
+    }
+
+    fn make_raw_packet(
+        protocol: ProtocolKind,
+        direction: PacketDirection,
+        local_ip: Ipv4Addr,
+        local_port: u16,
+        remote_ip: Ipv4Addr,
+        remote_port: u16,
+    ) -> RawPacketMeta {
+        let (src_ip, src_port, dst_ip, dst_port) = match direction {
+            PacketDirection::Outbound => (local_ip, local_port, remote_ip, remote_port),
+            PacketDirection::Inbound => (remote_ip, remote_port, local_ip, local_port),
+        };
+        RawPacketMeta {
+            timestamp_ms: 1_000,
+            protocol,
+            src_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+            bytes: 128,
+            direction,
+            pid_hint: None,
+            process_name_hint: None,
+        }
+    }
+
+    #[test]
+    fn parses_proc_net_tcp_and_tcp6_ipv4_mapped_lines() {
+        let proc_tcp = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:C350 0100007F:1E45 01 00000000:00000000 00:00000000 00000000  1000        0 234567 1 0000000000000000 20 4 30 10 -1
+   1: 3201000A:0016 2A7100CB:D431 01 00000000:00000000 00:00000000 00000000     0        0 345678 1 0000000000000000 20 4 30 10 -1
+   2: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 111111 1 0000000000000000 100 0 0 10 0
+";
+        let v4_entries = parse_proc_net_tcp_table(proc_tcp, false);
+        assert_eq!(v4_entries.len(), 3);
+        assert_eq!(
+            v4_entries[0],
+            ProcTcpEntry {
+                local_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                local_port: 50000, // 0xC350
+                remote_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                remote_port: 7749, // 0x1E45
+                state: TCP_ESTABLISHED_STATE,
+                inode: 234567,
+            }
+        );
+        assert_eq!(
+            v4_entries[1],
+            ProcTcpEntry {
+                local_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 50)), // 3201000A LE
+                local_port: 22,                                    // 0x0016
+                remote_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)), // 2A7100CB LE
+                remote_port: 54321,                                // 0xD431
+                state: TCP_ESTABLISHED_STATE,
+                inode: 345678,
+            }
+        );
+        assert_eq!(v4_entries[2].state, 0x0A);
+
+        // /proc/net/tcp6: IPv4-mapped IPv6 ::ffff:10.0.1.50:22 <-> ::ffff:203.0.113.42:54321
+        // and ::1 loopback
+        let proc_tcp6 = "\
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0000000000000000FFFF00003201000A:0016 0000000000000000FFFF00002A7100CB:D431 01 00000000:00000000 00:00000000 00000000     0        0 999001 1 0000000000000000 20 4 30 10 -1
+   1: 00000000000000000000000001000000:C351 00000000000000000000000001000000:1E45 01 00000000:00000000 00:00000000 00000000  1000        0 999002 1 0000000000000000 20 4 30 10 -1
+   2: 00000000000000000000000000000000:0016 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 999003 1 0000000000000000 100 0 0 10 0
+";
+        let v6_entries = parse_proc_net_tcp_table(proc_tcp6, true);
+        assert_eq!(v6_entries.len(), 3);
+        assert_eq!(
+            ip_to_ipv4(v6_entries[0].local_ip),
+            Some(Ipv4Addr::new(10, 0, 1, 50))
+        );
+        assert_eq!(
+            ip_to_ipv4(v6_entries[0].remote_ip),
+            Some(Ipv4Addr::new(203, 0, 113, 42))
+        );
+        assert_eq!(v6_entries[0].local_port, 22);
+        assert_eq!(v6_entries[0].remote_port, 54321);
+        assert_eq!(v6_entries[0].inode, 999001);
+        assert!(is_loopback_ip(v6_entries[1].local_ip));
+        assert!(is_loopback_ip(v6_entries[1].remote_ip));
+
+        // Combined loopback inode lookup + external IPv4 flow extraction
+        let mut all_entries = v4_entries;
+        all_entries.extend(v6_entries);
+        assert_eq!(find_loopback_client_inode(&all_entries, 7749, 50000), Some(234567));
+        assert_eq!(find_loopback_client_inode(&all_entries, 7749, 50001), Some(999002));
+        assert_eq!(find_loopback_client_inode(&all_entries, 7749, 60000), None);
+
+        let owned_inodes: HashSet<u64> = [234567, 999001, 999002, 999003, 111111].into_iter().collect();
+        let flows = extract_external_ipv4_flows_for_inodes(&all_entries, &owned_inodes);
+        // Only the ESTABLISHED non-loopback IPv4-mapped socket (999001) should be returned;
+        // loopback sockets (234567, 999002) and LISTEN sockets (111111, 999003) are ignored.
+        assert_eq!(flows, vec![(22, Ipv4Addr::new(203, 0, 113, 42), 54321)]);
+    }
+
+    #[test]
+    fn parses_proc_status_ppid_and_socket_links_and_sshd_comm() {
+        let status = "Name:\tsshd-session\nState:\tS (sleeping)\nPid:\t2002\nPPid:\t2001\n";
+        assert_eq!(parse_ppid_from_proc_status(status), Some(2001));
+        assert_eq!(parse_ppid_from_proc_status("PPid:\t1\n"), None);
+        assert_eq!(parse_socket_inode_link("socket:[999001]"), Some(999001));
+        assert_eq!(parse_socket_inode_link("pipe:[12345]"), None);
+        assert!(is_sshd_comm("sshd\n"));
+        assert!(is_sshd_comm("sshd-session\n"));
+        assert!(!is_sshd_comm("systemd\n"));
+    }
+
+    #[test]
+    fn should_exclude_packet_matches_only_exact_observer_tcp_flow() {
+        let server_ip = Ipv4Addr::new(10, 0, 1, 50);
+        let company_ip = Ipv4Addr::new(203, 0, 113, 42);
+        let other_ip = Ipv4Addr::new(198, 51, 100, 9);
+
+        let mut excluded: HashMap<ExcludedFlowKey, usize> = HashMap::new();
+        excluded.insert((22, company_ip, 54321), 1);
+
+        // Exact tunnel SSH flow (Outbound and Inbound) MUST be excluded
+        let tunnel_out = make_raw_packet(
+            ProtocolKind::Tcp,
+            PacketDirection::Outbound,
+            server_ip,
+            22,
+            company_ip,
+            54321,
+        );
+        let tunnel_in = make_raw_packet(
+            ProtocolKind::Tcp,
+            PacketDirection::Inbound,
+            server_ip,
+            22,
+            company_ip,
+            54321,
+        );
+        assert!(should_exclude_packet(&tunnel_out, &excluded));
+        assert!(should_exclude_packet(&tunnel_in, &excluded));
+
+        // HTTPS (443) and HTTP (80) from the SAME company IP MUST NOT be excluded
+        let https_same_ip = make_raw_packet(
+            ProtocolKind::Https,
+            PacketDirection::Inbound,
+            server_ip,
+            443,
+            company_ip,
+            54321,
+        );
+        let http_same_ip = make_raw_packet(
+            ProtocolKind::Tcp,
+            PacketDirection::Inbound,
+            server_ip,
+            80,
+            company_ip,
+            54321,
+        );
+        assert!(!should_exclude_packet(&https_same_ip, &excluded));
+        assert!(!should_exclude_packet(&http_same_ip, &excluded));
+
+        // Another separate SSH session from the SAME company IP (different remote_port) MUST NOT be excluded
+        let other_ssh = make_raw_packet(
+            ProtocolKind::Tcp,
+            PacketDirection::Inbound,
+            server_ip,
+            22,
+            company_ip,
+            60000,
+        );
+        assert!(!should_exclude_packet(&other_ssh, &excluded));
+
+        // Same ports from a different remote IP MUST NOT be excluded
+        let other_client = make_raw_packet(
+            ProtocolKind::Tcp,
+            PacketDirection::Inbound,
+            server_ip,
+            22,
+            other_ip,
+            54321,
+        );
+        assert!(!should_exclude_packet(&other_client, &excluded));
+
+        // Non-TCP protocols (UDP / DNS / ICMP) with matching tuple MUST NOT be excluded
+        let udp_pkt = make_raw_packet(
+            ProtocolKind::Udp,
+            PacketDirection::Outbound,
+            server_ip,
+            22,
+            company_ip,
+            54321,
+        );
+        let icmp_pkt = make_raw_packet(
+            ProtocolKind::Icmp,
+            PacketDirection::Outbound,
+            server_ip,
+            22,
+            company_ip,
+            54321,
+        );
+        assert!(!should_exclude_packet(&udp_pkt, &excluded));
+        assert!(!should_exclude_packet(&icmp_pkt, &excluded));
+
+        // If a Direct WS/SSH tunnel runs on TCP port 443 (classified as ProtocolKind::Https),
+        // registering that exact 4-tuple excludes ONLY that flow.
+        excluded.insert((443, company_ip, 55555), 1);
+        let tunnel_443 = make_raw_packet(
+            ProtocolKind::Https,
+            PacketDirection::Outbound,
+            server_ip,
+            443,
+            company_ip,
+            55555,
+        );
+        assert!(should_exclude_packet(&tunnel_443, &excluded));
+        assert!(!should_exclude_packet(&https_same_ip, &excluded));
+    }
+
+    #[test]
+    fn excluded_flow_guard_ref_counts_and_cleans_up_on_drop() {
+        let flows: ExcludedFlows = Arc::new(RwLock::new(HashMap::new()));
+        let key_a: ExcludedFlowKey = (22, Ipv4Addr::new(203, 0, 113, 42), 54321);
+        let key_b: ExcludedFlowKey = (7749, Ipv4Addr::new(198, 51, 100, 7), 41234);
+
+        // Duplicate keys in a single guard are deduplicated to ref-count 1
+        let guard1 = ExcludedFlowGuard::register(Arc::clone(&flows), vec![key_a, key_a, key_b]);
+        assert_eq!(flows.read().get(&key_a).copied(), Some(1));
+        assert_eq!(flows.read().get(&key_b).copied(), Some(1));
+
+        // Overlapping connection increments ref-count for shared flow key_a
+        let guard2 = ExcludedFlowGuard::register(Arc::clone(&flows), vec![key_a]);
+        assert_eq!(flows.read().get(&key_a).copied(), Some(2));
+        assert_eq!(flows.read().get(&key_b).copied(), Some(1));
+
+        // Dropping guard1 removes key_b and decrements key_a back to 1
+        drop(guard1);
+        assert_eq!(flows.read().get(&key_a).copied(), Some(1));
+        assert!(!flows.read().contains_key(&key_b));
+
+        // Dropping guard2 removes key_a completely
+        drop(guard2);
+        assert!(flows.read().is_empty());
+    }
+
+    #[test]
+    fn resolve_observer_flows_handles_direct_ws_ipv4_and_v4_mapped_v6() {
+        let direct_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)), 51234);
+        assert_eq!(
+            resolve_observer_flows(Some(7749), direct_v4),
+            vec![(7749, Ipv4Addr::new(203, 0, 113, 42), 51234)]
+        );
+
+        let mapped_v6 = SocketAddr::new(
+            IpAddr::V6(Ipv4Addr::new(203, 0, 113, 42).to_ipv6_mapped()),
+            51235,
+        );
+        assert_eq!(
+            resolve_observer_flows(Some(7749), mapped_v6),
+            vec![(7749, Ipv4Addr::new(203, 0, 113, 42), 51235)]
+        );
+
+        assert!(resolve_observer_flows(None, direct_v4).is_empty());
     }
 }

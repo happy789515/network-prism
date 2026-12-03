@@ -306,6 +306,7 @@ function GalaxyCoreStar({
   const selectedNode = usePrismStore((s) => s.selectedNode);
   const activeHostId = usePrismStore((s) => s.activeHostId);
   const viewMode = usePrismStore((s) => s.viewMode);
+  const cinematicHidden = usePrismStore((s) => s.cinematicHidden);
 
   const isSelected =
     selectedNode?.kind === 'core' &&
@@ -604,31 +605,33 @@ function GalaxyCoreStar({
       )}
 
       {/* Crisp screen-space galaxy core label with OS badge & health dot */}
-      <Html position={[0, -3.3, 0]} center zIndexRange={[5, 0]} style={{ pointerEvents: 'none' }}>
-        <div
-          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded font-mono text-[10px] tracking-[0.12em] whitespace-nowrap border transition-colors ${
-            isSelected
-              ? 'bg-cyan-950/90 text-cyan-100 border-cyan-400/75 shadow-[0_0_12px_rgba(0,240,255,0.45)]'
-              : theme.dimmed
-                ? 'bg-slate-950/65 text-slate-400 border-slate-700/50'
-                : host.os === 'linux' && !isLocal
-                  ? 'bg-slate-950/75 text-emerald-200/90 border-emerald-500/35'
-                  : 'bg-slate-950/75 text-cyan-200/90 border-cyan-500/30'
-          }`}
-        >
-          <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${getHealthDotClass(host.health)}`} />
-          <span className="font-semibold">{host.label}</span>
-          <span
-            className={`rounded px-1 py-0 text-[8px] font-bold tracking-wider border ${
-              host.os === 'linux'
-                ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
-                : 'border-sky-400/40 bg-sky-500/15 text-sky-300'
+      {!cinematicHidden && (
+        <Html position={[0, -3.3, 0]} center zIndexRange={[5, 0]} style={{ pointerEvents: 'none' }}>
+          <div
+            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded font-mono text-[10px] tracking-[0.12em] whitespace-nowrap border transition-colors ${
+              isSelected
+                ? 'bg-cyan-950/90 text-cyan-100 border-cyan-400/75 shadow-[0_0_12px_rgba(0,240,255,0.45)]'
+                : theme.dimmed
+                  ? 'bg-slate-950/65 text-slate-400 border-slate-700/50'
+                  : host.os === 'linux' && !isLocal
+                    ? 'bg-slate-950/75 text-emerald-200/90 border-emerald-500/35'
+                    : 'bg-slate-950/75 text-cyan-200/90 border-cyan-500/30'
             }`}
           >
-            {osLabel}
-          </span>
-        </div>
-      </Html>
+            <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${getHealthDotClass(host.health)}`} />
+            <span className="font-semibold">{host.label}</span>
+            <span
+              className={`rounded px-1 py-0 text-[8px] font-bold tracking-wider border ${
+                host.os === 'linux'
+                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
+                  : 'border-sky-400/40 bg-sky-500/15 text-sky-300'
+              }`}
+            >
+              {osLabel}
+            </span>
+          </div>
+        </Html>
+      )}
     </group>
   );
 }
