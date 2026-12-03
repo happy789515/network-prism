@@ -62,6 +62,16 @@ Network Prism은 **태양계 + 은하 하이브리드 모델**로 로컬 PC와 �
    - Windows/Linux 원격 서버에 경량 에이전트(`prism-agent`)를 **SSH 터널** 또는 **Direct WebSocket**으로 연결해, 로컬 PC와 원격 호스트들을 독립된 은하로 배치하고 **Universe View / Galaxy View**를 자유롭게 전환하며 모니터링할 수 있습니다.
    - **제어 패킷 분리 & 양자 웜홀 브릿지(`WarpConduit`)**: `network-prism.exe` / `prism-agent` 및 관리형 SSH 터널의 제어용 패킷은 일반 데이터 광자 풀에서 자동 제외하고, 실제 연결 상태(`HostConnectionHealth`)를 기반으로 내 PC와 연결된 은하 중심을 잇는 **시점 적응형 셰이더 웜홀 브릿지**(연결됨·연결 중·데모·오류 상태 및 `Direct`/`SSH Tunnel` 색상 구분, Galaxy View 줌인 시 자동 페이드)로 시각화합니다.
    - **원격 호스트 관리**: `Manage Galaxies` 모달 및 **노드 인스펙터**에서 상태에 따른 **연결 해제 / 재연결**, **수정**, **삭제(안전 확인 팝업 포함)**를 즉시 실행할 수 있습니다.
+8. **원격 호스트 파일 탐색 & 양자 워프 파일 전송 (`FileTransferDrawer` + `FileTransferVfx` + `prism-agent` / `russh-sftp`)**
+   - **원격 파일 탐색기**: 브레드크럼, 경로 직접 입력, 상위/홈 이동, 새 폴더 생성, 검색·정렬·다중 선택, 로컬 파일 다중 업로드 및 OS 드래그 앤 드롭 업로드를 지원합니다. 단일/일괄 다운로드 시 매번 저장 위치를 확인하며, 초기 기본 경로(`Downloads\NetworkPrism\<호스트>`)에서 다른 폴더를 선택하면 해당 폴더를 새 기본 경로로 자동 영속 저장합니다. 충돌 정책(`자동 이름 변경` / `덮어쓰기`), 취소·재시도 및 완료 토스트(`로컬 폴더 열기`)를 제공합니다.
+   - **전송 백엔드 & 폴백**: `prism-agent` 128 KiB 바이너리 청크 스트리밍(`NPFT` 프레임, 흐름 제어, SHA-256 무결성 검증, `.part` 임시파일 원자적 저장, `--file-root` / `--disable-file-transfer` 보안 플래그)을 지원하며, 에이전트 미지원 SSH 호스트는 **`russh-sftp` 자동 폴백**으로 동작합니다. 오프라인 체험을 위한 **Demo Galaxies 가상 파일시스템**도 포함합니다.
+   - **3D 양자 워프 VFX (60fps Zero-GC)**: 업로드(시안→에메랄드) / 다운로드(골드→마젠타) 방향에 연동되는 `WarpConduit` 도관 강화, 다면체 에너지 카고 광자 편대(`FileTransferVfx`), 수신 항성 오비탈 진행률 링(`CoreStar`), 100% 완료 HDR 충격파 링·코로나 플래시(실패/취소 시 코랄 레드 펄스), 하단 플로팅 미니 진행 도크(`TransferQueueDock`, 원클릭 **`UNIVERSE 뷰에서 워프 보기`**)를 제공합니다.
+9. **3D 천체 인터랙션 보강 — 홀로그램 호버 레티클 & 확장 히트박스 (`HoverTargetReticle`)**
+   - 클릭 가능한 중심 항성(`CoreStar`), 내궤도 프로세스 위성(`ProcessSatellites`), 외계 원격 항성(`OuterGalaxyStars`), 블랙홀(`BlackHoleField`)에 투명 전용 확장 히트 콜라이더(실제 크기 대비 2.5~3.2배 및 최소 클릭 반경 보장)를 적용해 작은 공전 위성과 원거리 항성도 쉽게 클릭할 수 있습니다.
+   - 호버 시 포인터 커서 전환, 대상 확대 펄스, 60fps 궤도 실시간 추적 **3D HDR 홀로그램 타겟팅 레티클 + 적도 헤일로**, 단일 공용 호버 배지(`클릭하여 상세 보기`)로 클릭 가능 여부를 직관적으로 안내합니다.
+10. **자유 이동·리사이즈 HUD 패널 & 통합 설정 모달 (`useDraggablePanel` + `SettingsModal`)**
+    - **`프리즘 필터 & 워프`**(`X` 닫기 및 상단 `필터` 토글 지원)와 **`파일 탐색 & 전송`** 패널을 헤더 드래그 앤 드롭으로 이동할 수 있으며, 도킹/플로팅 상태에서 다방향 리사이즈(최소/최대 크기·뷰포트 클램핑·`localStorage` 위치/크기 영속 저장·더블클릭 초기화)를 지원합니다.
+    - **통합 설정 모달(`SettingsModal`)**: 시각화·성능(Bloom ON/OFF·강도, 최대 DPR, 포커스 해제 시 60fps 유지/절전 모드, 3D 파일 전송 VFX ON/OFF), 파일 전송(기본 다운로드 폴더 확인·변경·복원, 기본 충돌 정책, 전송 시작 시 자동 `UNIVERSE` 뷰 전환), HUD·레이아웃(시네마틱 자동 숨김 ON/OFF·대기 시간, 패널 위치·크기 초기화, 전체 초기화)을 실시간으로 제어할 수 있습니다.
 
 ---
 
@@ -104,13 +114,14 @@ flowchart LR
 
 - **무설치 기본 실캡처 & 안전 폴백**: Npcap 같은 외부 드라이버 설치 없이 Windows 내장 Raw Socket(`SIO_RCVALL`) 및 `GetExtendedTcpTable`/`GetExtendedUdpTable`을 사용합니다. 관리자 권한이 없으면 크래시 대신 `elevation-required` 상태를 알리고 시뮬레이션 모드로 자동 폴백합니다.
 - **60fps 보호 (Zero-GC)**: 패킷 단위로 React 상태를 갱신하거나 `<mesh>`를 생성하지 않습니다. 백엔드가 20~33ms 단위로 배치(`PacketTickBatch`)를 전송하고, 프론트엔드는 고정 크기 `InstancedMesh` 풀과 `useFrame` 내 사전 할당 버퍼로만 렌더링합니다.
+- **Windows 포커스 해제 60fps 유지 & 최소화 절전 분리**: WebView2 백그라운드·오클루전 스로틀링(`CalculateNativeWinOcclusion`, `UseEcoQoSForBackgroundProcess`) 및 Windows 11 EcoQoS 옵트아웃으로 포커스가 해제되어도 창이 보이는 동안 60fps 렌더링과 40Hz 틱 스트리밍을 유지하고, 작업 표시줄로 완전 최소화할 때만 `frameloop="never"`로 전환해 GPU 낭비를 방지합니다.
 - **프라이버시 보호 (Header-Only Inspection)**: 패킷 페이로드 본문(쿠키, 토큰, HTTP/TLS 데이터 등)은 파싱·저장·로깅하지 않으며 L3/L4 헤더 메타데이터만 인메모리에서 처리합니다.
 
 ---
 
 ## 기술 스택
 
-- **Desktop / Backend**: `Tauri v2`, `Rust` (Edition 2021), `tokio`, `serde`, `dashmap`, `parking_lot`, `windows` crate (`0.58`)
+- **Desktop / Backend**: `Tauri v2`, `tauri-plugin-dialog`, `Rust` (Edition 2021), `tokio`, `russh`, `russh-sftp`, `sha2`, `serde`, `dashmap`, `parking_lot`, `windows` crate (`0.58`)
 - **Frontend / 3D**: `React 18`, `TypeScript` (`strict`), `Vite 6`, `Tailwind CSS`, `Three.js`, `@react-three/fiber`, `@react-three/drei`, `@react-three/postprocessing`, `zustand`
 - **Package Manager**: `pnpm`
 
@@ -160,7 +171,7 @@ network-prism/
 │   └── simulation-preview.png
 ├── src-tauri/
 │   ├── crates/
-│   │   ├── prism-core/       # 공통 패킷 캡처·매핑·집계·방화벽·프로토콜 코어
+│   │   ├── prism-core/       # 공통 패킷 캡처·매핑·집계·방화벽·프로토콜·파일 전송 샌드박스 코어
 │   │   └── prism-agent/      # 원격 Linux/Windows 호스트용 경량 WebSocket 에이전트
 │   └── src/
 │       ├── capture/          # PacketSource 트레이트, Raw Socket / Mock 구현
@@ -168,11 +179,12 @@ network-prism/
 │       ├── aggregator/       # 틱 배치 집계기 (백프레셔 제어, 제어 PID 필터링, 블랙홀 흡수)
 │       ├── firewall/         # Windows Defender 방화벽 IP 차단/자동 원복 및 보호 IP 검증
 │       ├── hub/              # 멀티 은하 원격 호스트 연결·SSH 터널·원격 에이전트 배포 허브
+│       ├── transfer/         # prism-agent 청크 전송, russh-sftp 폴백, 데모 가상 FS, 다운로드 기본 폴더 영속화
 │       ├── commands/         # Tauri IPC 커맨드
 │       └── models/           # IPC DTO 정의
 └── src/
-    ├── scene/                # 3D 우주 배경, 항성(크로노 링), 위성(클린 궤도), 별똥별 광자 풀, 양자 웜홀 브릿지(WarpConduit), 행성 충돌·가르강튀아 블랙홀 VFX
-    ├── hud/                  # SF 텔레메트리 HUD, 은하 스위처·호스트 관리 모달, 삭제 확인 팝업, 즐겨찾기 바, 타임머신 스크러버, 필터, 노드 인스펙터
-    ├── store/                # Zustand 스토어, BrowserMockTrafficEngine, RingBuffer, DVR 120s 순환 버퍼(dvrBuffer)
-    └── types/                # TypeScript DTO 및 Cosmic DVR 인터페이스
+    ├── scene/                # 3D 우주 배경, 항성(크로노/진행 링), 위성(클린 궤도), 별똥별 광자 풀, 양자 웜홀 브릿지(WarpConduit), 파일 전송 카고 VFX(FileTransferVfx), 호버 타겟팅 레티클(HoverTargetReticle), 행성 충돌·가르강튀아 블랙홀 VFX
+    ├── hud/                  # SF 텔레메트리 HUD, 파일 탐색기 드로어(FileTransferDrawer), 전송 큐 도크(TransferQueueDock), 설정 모달(SettingsModal), 드래그/리사이즈 훅(useDraggablePanel), 은하 스위처·호스트 관리 모달, 즐겨찾기 바, 타임머신 스크러버, 필터, 노드 인스펙터
+    ├── store/                # Zustand 스토어(usePrismStore, useFileTransferStore, useSettingsStore), BrowserMockTrafficEngine, RingBuffer, DVR 120s 순환 버퍼(dvrBuffer)
+    └── types/                # TypeScript DTO (network, dvr, fileTransfer)
 ```
