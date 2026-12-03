@@ -193,7 +193,8 @@ export function OuterGalaxyStars(): JSX.Element {
       instanceKeysRef.current[idx] = key;
       _starPos.set(star.x, star.y, star.z);
 
-      const ageMs = nowMs - star.lastSeenMs;
+      const hostNowMs = sceneBuffer.hostSummaries.get(star.hostId)?.timestampMs || nowMs;
+      const ageMs = Math.max(0, hostNowMs - star.lastSeenMs);
       const ttlFade = ageMs > 12_000 ? Math.max(0.1, 1 - (ageMs - 12_000) / 13_000) : 1.0;
 
       const baseScale = 0.52 + Math.min(Math.log10(1 + star.bytesPerSec) * 0.21, 1.35);

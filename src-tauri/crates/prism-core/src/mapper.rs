@@ -214,18 +214,22 @@ impl ProcessMapper {
             .retain(|_, v| now.duration_since(v.fetched_at) < PID_NAME_TTL);
 
         let mut tcp_inodes = Vec::new();
-        if let Ok(content) = fs::read_to_string("/proc/net/tcp") {
-            for line in content.lines().skip(1) {
-                if let Some((port, inode)) = parse_proc_net_ipv4_line(line) {
-                    tcp_inodes.push((port, inode));
+        for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            if let Ok(content) = fs::read_to_string(path) {
+                for line in content.lines().skip(1) {
+                    if let Some((port, inode)) = parse_proc_net_ipv4_line(line) {
+                        tcp_inodes.push((port, inode));
+                    }
                 }
             }
         }
         let mut udp_inodes = Vec::new();
-        if let Ok(content) = fs::read_to_string("/proc/net/udp") {
-            for line in content.lines().skip(1) {
-                if let Some((port, inode)) = parse_proc_net_ipv4_line(line) {
-                    udp_inodes.push((port, inode));
+        for path in ["/proc/net/udp", "/proc/net/udp6"] {
+            if let Ok(content) = fs::read_to_string(path) {
+                for line in content.lines().skip(1) {
+                    if let Some((port, inode)) = parse_proc_net_ipv4_line(line) {
+                        udp_inodes.push((port, inode));
+                    }
                 }
             }
         }
@@ -623,6 +627,12 @@ mod tests {
         let (port, inode) = parse_proc_net_ipv4_line(tcp_line).expect("valid proc net line");
         assert_eq!(port, 443);
         assert_eq!(inode, 987654);
+
+        let tcp6_dual_stack_line = "   2: 0000000000000000FFFF00000F01000A:0016 0000000000000000FFFF000001010101:D431 01 00000000:00000000 00:00000000 00000000     0        0 123456 1 00000000 20 4 30 10 -1";
+        let (port6, inode6) =
+            parse_proc_net_ipv4_line(tcp6_dual_stack_line).expect("valid proc net tcp6 line");
+        assert_eq!(port6, 22);
+        assert_eq!(inode6, 123456);
 
         let listen_zero = "   1: 00000000:0000 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 0 2";
         assert!(parse_proc_net_ipv4_line(listen_zero).is_none());

@@ -379,7 +379,8 @@ export function ProcessSatellites(): JSX.Element {
 
       const rate = sat.bytesInPerSec + sat.bytesOutPerSec;
       const logScale = 0.62 + Math.min(Math.log10(1 + rate) * 0.14, 0.88);
-      const ageMs = nowMs - sat.lastSeenMs;
+      const hostNowMs = sceneBuffer.hostSummaries.get(sat.hostId)?.timestampMs || nowMs;
+      const ageMs = Math.max(0, hostNowMs - sat.lastSeenMs);
       const ttlFade = ageMs > 12_000 ? Math.max(0.18, 1 - (ageMs - 12_000) / 13_000) : 1;
 
       const isSelected = selProcessKey === key;
