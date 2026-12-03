@@ -9,6 +9,7 @@ import { OuterGalaxyStars } from './OuterGalaxyStars';
 import { BlackHoleField } from './BlackHoleField';
 import { PacketPhotonPool } from './PacketPhotonPool';
 import { PlanetCollisionEffect } from './PlanetCollisionEffect';
+import { WarpConduit } from './WarpConduit';
 import { CameraRig } from './CameraRig';
 
 /**
@@ -41,6 +42,7 @@ export function CosmosCanvas(): JSX.Element {
       <ProcessSatellites />
       <OuterGalaxyStars />
       <BlackHoleField />
+      <WarpConduit />
       <PacketPhotonPool />
       <PlanetCollisionEffect />
       <CameraRig />
