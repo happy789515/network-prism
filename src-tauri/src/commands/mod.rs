@@ -120,6 +120,7 @@ impl AppState {
                 Arc::clone(&self.evict_queue),
                 Arc::clone(&self.evict_ip_queue),
                 Arc::clone(&self.blocked_ips),
+                self.hub.excluded_pids(),
             );
         }
 

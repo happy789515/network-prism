@@ -454,6 +454,19 @@ export function PacketPhotonPool(): JSX.Element {
         peerHostId && peerHostId !== hostId ? galaxyOrigins.get(peerHostId) : undefined;
       const isInterGalactic = peerOrigin !== undefined;
 
+      // Never render Network Prism / prism-agent control-plane packets as inter-galactic data photons
+      if (isInterGalactic) {
+        const procLower = photon.processName.toLowerCase();
+        if (
+          procLower === 'network-prism.exe' ||
+          procLower === 'network-prism' ||
+          procLower === 'prism-agent' ||
+          procLower === 'prism-agent.exe'
+        ) {
+          continue;
+        }
+      }
+
       // Lightweight 60fps LOD for non-active galaxies under heavy queue pressure
       if (
         highQueueLod &&

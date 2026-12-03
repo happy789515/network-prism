@@ -298,6 +298,8 @@ struct ActiveRemoteConn {
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<AgentServerMessage>>>>,
     ssh_child: Arc<tokio::sync::Mutex<Option<tokio::process::Child>>>,
     ssh_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    excluded_pids: Arc<RwLock<HashSet<u32>>>,
+    ssh_pid: Mutex<Option<u32>>,
 }
 
 struct DemoGalaxyState {
@@ -329,6 +331,7 @@ pub struct HostHub {
     channel_slot: Arc<RwLock<Option<Channel<PacketTickBatch>>>>,
     app_handle: Arc<RwLock<Option<AppHandle>>>,
     persistence_path: RwLock<Option<PathBuf>>,
+    excluded_pids: Arc<RwLock<HashSet<u32>>>,
     next_seq: AtomicU64,
 }
 
@@ -374,6 +377,9 @@ impl HostHub {
         let mut hosts = HashMap::new();
         hosts.insert(LOCAL_HOST_ID.to_string(), local_record);
 
+        let mut initial_excluded = HashSet::new();
+        initial_excluded.insert(std::process::id());
+
         Self {
             hosts: Arc::new(RwLock::new(hosts)),
             host_order: Arc::new(RwLock::new(vec![LOCAL_HOST_ID.to_string()])),
@@ -383,8 +389,13 @@ impl HostHub {
             channel_slot,
             app_handle: Arc::new(RwLock::new(None)),
             persistence_path: RwLock::new(None),
+            excluded_pids: Arc::new(RwLock::new(initial_excluded)),
             next_seq: AtomicU64::new(1),
         }
+    }
+
+    pub fn excluded_pids(&self) -> Arc<RwLock<HashSet<u32>>> {
+        Arc::clone(&self.excluded_pids)
     }
 
     pub fn set_app_handle(&self, handle: AppHandle) {
@@ -1021,6 +1032,8 @@ impl HostHub {
             pending: Arc::clone(&pending),
             ssh_child: Arc::clone(&ssh_child),
             ssh_task: Arc::clone(&ssh_task),
+            excluded_pids: Arc::clone(&self.excluded_pids),
+            ssh_pid: Mutex::new(None),
         });
         self.active_conns
             .write()
@@ -2978,6 +2991,11 @@ async fn start_ssh_tunnel(
         )
     })?;
 
+    if let Some(pid) = child.id() {
+        conn.excluded_pids.write().insert(pid);
+        *conn.ssh_pid.lock() = Some(pid);
+    }
+
     *conn.ssh_child.lock().await = Some(child);
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -3334,6 +3352,9 @@ async fn cleanup_ssh_child(conn: &Arc<ActiveRemoteConn>) {
     if let Some(mut child) = guard.take() {
         let _ = child.kill().await;
         let _ = child.wait().await;
+    }
+    if let Some(pid) = conn.ssh_pid.lock().take() {
+        conn.excluded_pids.write().remove(&pid);
     }
 }
 
@@ -4470,6 +4491,8 @@ mod tests {
             pending: Arc::new(Mutex::new(HashMap::new())),
             ssh_child: Arc::new(tokio::sync::Mutex::new(None)),
             ssh_task: Arc::new(tokio::sync::Mutex::new(None)),
+            excluded_pids: hub.excluded_pids(),
+            ssh_pid: Mutex::new(None),
         });
 
         let (tx2, _rx2) = mpsc::channel(4);
@@ -4480,6 +4503,8 @@ mod tests {
             pending: Arc::new(Mutex::new(HashMap::new())),
             ssh_child: Arc::new(tokio::sync::Mutex::new(None)),
             ssh_task: Arc::new(tokio::sync::Mutex::new(None)),
+            excluded_pids: hub.excluded_pids(),
+            ssh_pid: Mutex::new(None),
         });
 
         // Case 1: active_conns points to newer_conn, stale_conn tries to overwrite -> ignored

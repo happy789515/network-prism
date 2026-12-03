@@ -1,4 +1,5 @@
 use parking_lot::{Mutex, RwLock};
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use tauri::ipc::Channel;
@@ -16,6 +17,7 @@ pub fn spawn_aggregator_loop(
     evict_queue: Arc<Mutex<Vec<u32>>>,
     evict_ip_queue: Arc<Mutex<Vec<Ipv4Addr>>>,
     blocked_ips: crate::firewall::BlockedIpMap,
+    excluded_pids: Arc<RwLock<HashSet<u32>>>,
 ) {
     let sink: BatchSink = Arc::new(move |batch| {
         let maybe_channel = channel_slot.read().clone();
@@ -24,7 +26,7 @@ pub fn spawn_aggregator_loop(
         }
     });
 
-    let _ = spawn_aggregator_loop_with_sink(
+    let _ = spawn_aggregator_loop_with_exclusions(
         crate::models::default_local_host_id(),
         rx,
         sink,
@@ -34,5 +36,6 @@ pub fn spawn_aggregator_loop(
         evict_queue,
         evict_ip_queue,
         blocked_ips,
+        excluded_pids,
     );
 }

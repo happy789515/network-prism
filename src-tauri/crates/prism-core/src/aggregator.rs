@@ -4,7 +4,7 @@ use crate::models::{
     default_local_host_id, now_epoch_ms, subnet_group_16, PacketDirection, PacketTickBatch,
     PhotonSpawnDto, ProcessNodeDto, ProtocolKind, RawPacketMeta, RemoteStarDto, TickSummaryDto,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -97,6 +97,7 @@ pub struct AggregatorCore {
     processes: HashMap<u32, ProcessStats>,
     remote_stars: HashMap<Ipv4Addr, RemoteStarStats>,
     blocked_ips: BlockedIpMap,
+    excluded_pids: Option<Arc<RwLock<HashSet<u32>>>>,
     last_absorbed_photon_ms: HashMap<Ipv4Addr, u64>,
     window: VecDeque<TickBucket>,
     window_packets: u64,
@@ -123,6 +124,7 @@ impl AggregatorCore {
             processes: HashMap::new(),
             remote_stars: HashMap::new(),
             blocked_ips,
+            excluded_pids: None,
             last_absorbed_photon_ms: HashMap::new(),
             window: VecDeque::with_capacity(WINDOW_BUCKETS),
             window_packets: 0,
@@ -132,6 +134,19 @@ impl AggregatorCore {
             window_proc_out: HashMap::new(),
             window_star_bytes: HashMap::new(),
         }
+    }
+
+    /// Configures a shared set of PIDs (such as Network Prism itself and its
+    /// managed SSH tunnel child processes) whose control-plane packets should be
+    /// excluded from telemetry aggregation and photon rendering.
+    pub fn set_excluded_pids(&mut self, excluded_pids: Arc<RwLock<HashSet<u32>>>) {
+        self.excluded_pids = Some(excluded_pids);
+    }
+
+    fn is_pid_excluded(&self, pid: u32) -> bool {
+        self.excluded_pids
+            .as_ref()
+            .map_or(false, |set| set.read().contains(&pid))
     }
 
     pub fn reset(&mut self) {
@@ -223,6 +238,9 @@ impl AggregatorCore {
                 pkt.pid_hint,
                 pkt.process_name_hint.as_deref(),
             );
+            if self.is_pid_excluded(proc_id.pid) {
+                continue;
+            }
             let remote_ip = pkt.remote_ip();
 
             if blocked_set.contains(&remote_ip) {
@@ -499,7 +517,7 @@ pub type BatchSink = Arc<dyn Fn(PacketTickBatch) + Send + Sync>;
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_aggregator_loop_with_sink(
     host_id: String,
-    mut rx: mpsc::Receiver<RawPacketMeta>,
+    rx: mpsc::Receiver<RawPacketMeta>,
     sink: BatchSink,
     mapper: Arc<ProcessMapper>,
     resolver: Arc<HostResolver>,
@@ -508,8 +526,39 @@ pub fn spawn_aggregator_loop_with_sink(
     evict_ip_queue: Arc<Mutex<Vec<Ipv4Addr>>>,
     blocked_ips: BlockedIpMap,
 ) -> tokio::task::JoinHandle<()> {
+    let mut initial = HashSet::new();
+    initial.insert(std::process::id());
+    let excluded_pids = Arc::new(RwLock::new(initial));
+    spawn_aggregator_loop_with_exclusions(
+        host_id,
+        rx,
+        sink,
+        mapper,
+        resolver,
+        reset_signal,
+        evict_queue,
+        evict_ip_queue,
+        blocked_ips,
+        excluded_pids,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_aggregator_loop_with_exclusions(
+    host_id: String,
+    mut rx: mpsc::Receiver<RawPacketMeta>,
+    sink: BatchSink,
+    mapper: Arc<ProcessMapper>,
+    resolver: Arc<HostResolver>,
+    reset_signal: Arc<tokio::sync::Notify>,
+    evict_queue: Arc<Mutex<Vec<u32>>>,
+    evict_ip_queue: Arc<Mutex<Vec<Ipv4Addr>>>,
+    blocked_ips: BlockedIpMap,
+    excluded_pids: Arc<RwLock<HashSet<u32>>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut core = AggregatorCore::with_host_and_blocked_ips(host_id, blocked_ips);
+        core.set_excluded_pids(excluded_pids);
         let mut interval = tokio::time::interval(Duration::from_millis(TICK_INTERVAL_MS));
         let mut drained = Vec::with_capacity(512);
 
@@ -709,5 +758,29 @@ mod tests {
         assert_eq!(blocked_ips.read().get(&blocked_ip).unwrap().absorbed_packets, 5);
         assert_eq!(b4.photons.iter().filter(|p| p.absorbed).count(), 1);
         assert!(b4.remote_stars.iter().all(|s| s.ip != blocked_ip.to_string()));
+    }
+
+    #[test]
+    fn excluded_pids_filters_control_plane_traffic() {
+        let mapper = ProcessMapper::new();
+        let mut core = AggregatorCore::new();
+        let excluded = Arc::new(RwLock::new(HashSet::from([9999])));
+        core.set_excluded_pids(Arc::clone(&excluded));
+
+        let control_ip = Ipv4Addr::new(10, 42, 0, 15);
+        let app_ip = Ipv4Addr::new(104, 16, 1, 1);
+
+        let pkts = vec![
+            make_test_packet(9999, control_ip, 512),
+            make_test_packet(14280, app_ip, 256),
+        ];
+
+        let batch = core.build_tick(&pkts, &mapper, None, 1000);
+        assert_eq!(batch.processes.len(), 1);
+        assert_eq!(batch.processes[0].pid, 14280);
+        assert_eq!(batch.remote_stars.len(), 1);
+        assert_eq!(batch.remote_stars[0].ip, app_ip.to_string());
+        assert_eq!(batch.photons.len(), 1);
+        assert_eq!(batch.summary.packets_per_sec, 1);
     }
 }
