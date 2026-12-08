@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
+  Bell,
   Check,
   FolderOpen,
   HardDriveDownload,
@@ -9,13 +10,15 @@ import {
   RotateCcw,
   Settings,
   Sparkles,
+  VolumeX,
   X,
 } from 'lucide-react';
 import type { FileConflictPolicy } from '../types/fileTransfer';
 import { useFileTransferStore } from '../store/useFileTransferStore';
+import { usePrismStore } from '../store/usePrismStore';
 import { useSettingsStore } from '../store/useSettingsStore';
 
-type SettingsTab = 'visual' | 'transfer' | 'hud';
+type SettingsTab = 'visual' | 'transfer' | 'hud' | 'background';
 
 const BLOOM_INTENSITY_OPTIONS = [
   { value: 0.5, label: '낮음', sub: '0.5x' },
@@ -90,6 +93,8 @@ export function SettingsModal(): JSX.Element | null {
 
   const defaultConflictPolicy = useSettingsStore((s) => s.defaultConflictPolicy);
   const autoUniverseOnTransfer = useSettingsStore((s) => s.autoUniverseOnTransfer);
+  const minimizeToTrayOnClose = useSettingsStore((s) => s.minimizeToTrayOnClose);
+  const anomalyNotificationsEnabled = useSettingsStore((s) => s.anomalyNotificationsEnabled);
 
   const setBloomEnabled = useSettingsStore((s) => s.setBloomEnabled);
   const setBloomIntensity = useSettingsStore((s) => s.setBloomIntensity);
@@ -101,7 +106,15 @@ export function SettingsModal(): JSX.Element | null {
   const resetPanelPositions = useSettingsStore((s) => s.resetPanelPositions);
   const setDefaultConflictPolicy = useSettingsStore((s) => s.setDefaultConflictPolicy);
   const setAutoUniverseOnTransfer = useSettingsStore((s) => s.setAutoUniverseOnTransfer);
+  const setMinimizeToTrayOnClose = useSettingsStore((s) => s.setMinimizeToTrayOnClose);
+  const setAnomalyNotificationsEnabled = useSettingsStore((s) => s.setAnomalyNotificationsEnabled);
   const resetAllSettings = useSettingsStore((s) => s.resetAllSettings);
+
+  const mutedAnomalyTargets = usePrismStore((s) => s.mutedAnomalyTargets);
+  const monitoringPaused = usePrismStore((s) => s.monitoringPaused);
+  const setMonitoringPaused = usePrismStore((s) => s.setMonitoringPaused);
+  const unmuteAnomalyTarget = usePrismStore((s) => s.unmuteAnomalyTarget);
+  const syncBackgroundSettings = usePrismStore((s) => s.syncBackgroundSettings);
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('visual');
   const [downloadDir, setDownloadDir] = useState<string>('');
@@ -237,6 +250,7 @@ export function SettingsModal(): JSX.Element | null {
     setStatusMsg(null);
     resetAllSettings();
     useFileTransferStore.getState().setConflictPolicy('rename');
+    void syncBackgroundSettings(true, true);
 
     if (resetDownloadDirToo) {
       setDownloadDirBusy(true);
@@ -306,7 +320,7 @@ export function SettingsModal(): JSX.Element | null {
         </div>
 
         {/* Tab Bar */}
-        <div className="grid grid-cols-3 gap-1.5 px-5 py-2.5 border-b border-slate-800/80 bg-slate-950/70 shrink-0">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 px-5 py-2.5 border-b border-slate-800/80 bg-slate-950/70 shrink-0">
           <button
             type="button"
             onClick={() => setActiveTab('visual')}
@@ -342,6 +356,18 @@ export function SettingsModal(): JSX.Element | null {
           >
             <LayoutGrid className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">HUD & 레이아웃</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('background')}
+            className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 font-mono text-[11px] font-semibold transition ${
+              activeTab === 'background'
+                ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100 shadow-[0_0_12px_rgba(0,240,255,0.16)]'
+                : 'border-transparent bg-slate-900/50 text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+            }`}
+          >
+            <Bell className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">백그라운드 & 알림</span>
           </button>
         </div>
 
@@ -711,6 +737,116 @@ export function SettingsModal(): JSX.Element | null {
                   />
                   <span>기본 다운로드 저장 폴더도 함께 기본 경로로 복원</span>
                 </label>
+              </div>
+            </>
+          )}
+
+          {activeTab === 'background' && (
+            <>
+              {/* Minimize To Tray On Close */}
+              <div className="rounded-xl border border-slate-800/90 bg-slate-900/55 p-4">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div className="font-mono text-xs font-semibold text-cyan-100">
+                      닫기(X) 버튼 클릭 시 트레이로 최소화
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      ON: 창 닫기 시 앱을 종료하지 않고 Windows 시스템 트레이로 숨겨 실시간 백그라운드
+                      모니터링을 유지합니다. (완전 종료는 트레이 메뉴 사용)
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    checked={minimizeToTrayOnClose}
+                    onChange={(next) => {
+                      setMinimizeToTrayOnClose(next);
+                      void syncBackgroundSettings(next, anomalyNotificationsEnabled);
+                    }}
+                    ariaLabel="닫기(X) 버튼 클릭 시 트레이로 최소화 전환"
+                  />
+                </div>
+              </div>
+
+              {/* Anomaly Notifications Enabled */}
+              <div className="rounded-xl border border-slate-800/90 bg-slate-900/55 p-4">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div className="font-mono text-xs font-semibold text-cyan-100">
+                      비정상 네트워크 활동 알림
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      트래픽 급증, 포트 스캔 버스트, 신규 외부 IP 대량 아웃바운드 탐지 시 Windows
+                      토스트 알림 및 HUD 배너를 표시합니다.
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    checked={anomalyNotificationsEnabled}
+                    onChange={(next) => {
+                      setAnomalyNotificationsEnabled(next);
+                      void syncBackgroundSettings(minimizeToTrayOnClose, next);
+                    }}
+                    ariaLabel="비정상 네트워크 활동 알림 전환"
+                  />
+                </div>
+              </div>
+
+              {/* Background Monitoring Pause */}
+              <div className="rounded-xl border border-slate-800/90 bg-slate-900/55 p-4">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div className="font-mono text-xs font-semibold text-cyan-100">
+                      이상 징후 감시 일시정지
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      백그라운드 이상 징후 탐지를 잠시 중단합니다. 기존 차단·필터·경보 이력은 그대로
+                      유지됩니다.
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    checked={monitoringPaused}
+                    onChange={(next) => {
+                      void setMonitoringPaused(next);
+                    }}
+                    ariaLabel="이상 징후 감시 일시정지 전환"
+                  />
+                </div>
+              </div>
+
+              {/* Muted Targets Whitelist */}
+              <div className="rounded-xl border border-slate-800/90 bg-slate-900/55 p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <VolumeX className="h-3.5 w-3.5 text-amber-300" />
+                    <span className="font-mono text-xs font-semibold text-cyan-100">
+                      무시된 이상 징후 대상 ({mutedAnomalyTargets.length})
+                    </span>
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  경보 센터에서 &apos;무시 (Mute)&apos; 처리한 IP·프로세스·호스트 목록입니다. 클릭하면
+                  무시를 해제하고 다시 감시합니다.
+                </p>
+                {mutedAnomalyTargets.length === 0 ? (
+                  <div className="rounded-lg border border-slate-800/80 bg-slate-950/60 px-3 py-2.5 text-[11px] text-slate-500">
+                    현재 무시된 대상이 없습니다.
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {mutedAnomalyTargets.map((target) => (
+                      <button
+                        key={target}
+                        type="button"
+                        onClick={() => {
+                          void unmuteAnomalyTarget(target);
+                        }}
+                        title={`${target} 무시 해제`}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/40 bg-amber-500/12 px-2.5 py-1 font-mono text-[11px] text-amber-200 transition hover:border-amber-300/75 hover:bg-amber-500/20"
+                      >
+                        <span>{target}</span>
+                        <X className="h-3 w-3" />
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </>
           )}

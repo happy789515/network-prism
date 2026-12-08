@@ -41,6 +41,23 @@ const _orbitColor = new THREE.Color();
 const _labelPos = new THREE.Vector3();
 const _identityQuat = new THREE.Quaternion();
 const _hoverTmpPos = new THREE.Vector3();
+const _topoParentColor = new THREE.Color('#818cf8');
+const _topoSiblingColor = new THREE.Color('#fbbf24');
+const _topoChildColor = new THREE.Color('#34d399');
+
+const _topoSatKeyCache = new Map<string, string>();
+
+function getTopoSatKey(satKeyStr: string): string {
+  let cached = _topoSatKeyCache.get(satKeyStr);
+  if (cached === undefined) {
+    cached = `sat:${satKeyStr}`;
+    if (_topoSatKeyCache.size > 2048) {
+      _topoSatKeyCache.clear();
+    }
+    _topoSatKeyCache.set(satKeyStr, cached);
+  }
+  return cached;
+}
 
 function getHoveredProcessKeySnapshot(): string | null {
   const cur = getHoverTargetSnapshot();
@@ -423,6 +440,8 @@ export function ProcessSatellites(): JSX.Element {
     const selRemoteIp = sel?.kind === 'remote' ? sel.id : null;
     const favSet = favoriteSetRef.current;
     const favCache = favNameCacheRef.current;
+    const topoHighlight = sceneBuffer.topologyHighlight;
+    const topoActive = topoHighlight.active;
 
     // Smoothly damp hover boost on current & previous hovered satellite (Zero-GC)
     const activeHoverKey =
@@ -527,9 +546,30 @@ export function ProcessSatellites(): JSX.Element {
         isPeerOfSelectedRemote = hasRecentLink(sat.pid, selRemoteIp, nowMs, sat.hostId);
       }
 
+      let topoRelation: 0 | 1 | 2 | 3 | 4 = 0; // 0=none, 1=selected, 2=parent, 3=sibling, 4=child
+      if (topoActive) {
+        const topoKey = getTopoSatKey(key);
+        if (topoHighlight.selectedKey === topoKey) {
+          topoRelation = 1;
+        } else if (topoHighlight.parentKeys.has(topoKey)) {
+          topoRelation = 2;
+        } else if (topoHighlight.siblingKeys.has(topoKey)) {
+          topoRelation = 3;
+        } else if (topoHighlight.childKeys.has(topoKey)) {
+          topoRelation = 4;
+        }
+      }
+
       let dimFactor = 1.0;
       if (!matchesSearch && !isIncoming) {
         dimFactor = 0.16;
+      } else if (topoActive) {
+        dimFactor =
+          topoRelation === 1 || isIncoming
+            ? 1.38
+            : topoRelation !== 0
+              ? 1.24
+              : 0.12;
       } else if (sel !== null && sel.kind !== 'core') {
         if (sel.kind === 'process') {
           dimFactor = isSelected || isIncoming ? 1.35 : isFavorite ? 0.55 : 0.24;
@@ -541,7 +581,13 @@ export function ProcessSatellites(): JSX.Element {
         dimFactor = Math.max(dimFactor, 0.65 + hoverBoost * 0.72);
       }
 
-      const baseScaleMult = isSelected ? 1.32 : isFavorite ? 1.08 : 1.0;
+      const baseScaleMult = isSelected
+        ? 1.32
+        : topoActive && topoRelation >= 2
+          ? 1.16
+          : isFavorite
+            ? 1.08
+            : 1.0;
       const hoverScaleMult = 1 + hoverBoost * (isSelected ? 0.1 : 0.24);
       const finalScale = logScale * baseScaleMult * hoverScaleMult * (0.75 + 0.25 * ttlFade);
 
@@ -583,6 +629,12 @@ export function ProcessSatellites(): JSX.Element {
         );
       } else if (isSelected) {
         _satColor.setRGB(0.45 * intensity, 1.75 * intensity, 2.25 * intensity);
+      } else if (topoRelation === 2) {
+        _satColor.copy(_topoParentColor).multiplyScalar(intensity * 1.28);
+      } else if (topoRelation === 3) {
+        _satColor.copy(_topoSiblingColor).multiplyScalar(intensity * 1.28);
+      } else if (topoRelation === 4) {
+        _satColor.copy(_topoChildColor).multiplyScalar(intensity * 1.28);
       } else if (isFavorite) {
         _satColor.setRGB(1.45 * intensity, 1.28 * intensity, 0.65 * intensity);
       } else if (isPeerOfSelectedRemote) {
@@ -611,6 +663,12 @@ export function ProcessSatellites(): JSX.Element {
           0.45 + warnPulse * 0.85,
           0.14 + warnPulse * 0.12,
         );
+      } else if (topoRelation === 2) {
+        _satColor.copy(_topoParentColor).multiplyScalar(intensity * 1.15);
+      } else if (topoRelation === 3) {
+        _satColor.copy(_topoSiblingColor).multiplyScalar(intensity * 1.15);
+      } else if (topoRelation === 4) {
+        _satColor.copy(_topoChildColor).multiplyScalar(intensity * 1.15);
       } else if (isFavorite && !isSelected) {
         const favBright = Math.max(dimFactor, 0.72) * ttlFade;
         _satColor.setRGB(2.45 * favBright, 1.78 * favBright, 0.34 * favBright);
@@ -637,6 +695,12 @@ export function ProcessSatellites(): JSX.Element {
         _orbitColor.setRGB(2.4, 0.45, 0.18);
       } else if (isSelected) {
         _orbitColor.setRGB(0.25, 1.85, 2.35);
+      } else if (topoRelation === 2) {
+        _orbitColor.copy(_topoParentColor).multiplyScalar(1.35 * ttlFade);
+      } else if (topoRelation === 3) {
+        _orbitColor.copy(_topoSiblingColor).multiplyScalar(1.35 * ttlFade);
+      } else if (topoRelation === 4) {
+        _orbitColor.copy(_topoChildColor).multiplyScalar(1.35 * ttlFade);
       } else if (isFavorite) {
         const favArc = Math.max(dimFactor, 0.7) * ttlFade;
         _orbitColor.setRGB(1.95 * favArc, 1.42 * favArc, 0.3 * favArc);
@@ -659,7 +723,8 @@ export function ProcessSatellites(): JSX.Element {
           _orbitColor.setRGB(0.15 * bright, 1.42 * bright, 1.85 * bright);
         } else {
           // Favorited satellite gold 360° orbit ring
-          const favOrbit = Math.max(dimFactor, 0.65) * ttlFade;
+          const favOrbit =
+            (topoActive && topoRelation === 0 ? 0.12 : Math.max(dimFactor, 0.65)) * ttlFade;
           _orbitColor.setRGB(1.65 * favOrbit, 1.2 * favOrbit, 0.25 * favOrbit);
         }
         highlightOrbitMesh.setColorAt(highlightOrbitIdx, _orbitColor);

@@ -2,6 +2,7 @@ import {
   Activity,
   ArrowDownLeft,
   ArrowUpRight,
+  Bell,
   Cpu,
   Film,
   Globe,
@@ -33,6 +34,10 @@ export function TopTelemetryBar(): JSX.Element {
   const toggleDvrPlay = usePrismStore((s) => s.toggleDvrPlay);
   const returnToLive = usePrismStore((s) => s.returnToLive);
   const selectNode = usePrismStore((s) => s.selectNode);
+  const unreadAnomalyCount = usePrismStore((s) => s.unreadAnomalyCount);
+  const anomalyPanelOpen = usePrismStore((s) => s.anomalyPanelOpen);
+  const monitoringPaused = usePrismStore((s) => s.monitoringPaused);
+  const toggleAnomalyPanel = usePrismStore((s) => s.toggleAnomalyPanel);
 
   const healthBadge = getHealthBadgeInfo(status.health, status.mode);
   const activeHost = hosts.find((h) => h.hostId === activeHostId) ?? hosts[0];
@@ -184,6 +189,48 @@ export function TopTelemetryBar(): JSX.Element {
             </div>
           </div>
         </div>
+
+        <button
+          type="button"
+          onClick={toggleAnomalyPanel}
+          aria-pressed={anomalyPanelOpen}
+          aria-label="이상 징후 경보 센터 열기"
+          title={
+            monitoringPaused
+              ? '이상 징후 경보 센터 (감시 일시정지됨)'
+              : unreadAnomalyCount > 0
+                ? `이상 징후 경보 센터 · 미확인 ${unreadAnomalyCount}건`
+                : '이상 징후 경보 센터'
+          }
+          className={`relative inline-flex items-center justify-center rounded-lg border px-2.5 py-2 text-xs font-semibold transition focus:outline-none ${
+            anomalyPanelOpen
+              ? 'border-rose-400/70 bg-rose-500/20 text-rose-100 shadow-[0_0_16px_rgba(244,63,94,0.28)]'
+              : unreadAnomalyCount > 0
+                ? 'border-rose-500/50 bg-rose-500/15 text-rose-200 hover:border-rose-400/75 hover:bg-rose-500/25'
+                : 'border-slate-700/80 bg-slate-900/65 text-slate-300 hover:border-cyan-400/45 hover:bg-slate-800/80 hover:text-cyan-100'
+          }`}
+        >
+          <Bell
+            className={`h-3.5 w-3.5 ${
+              unreadAnomalyCount > 0
+                ? 'text-rose-300'
+                : monitoringPaused
+                  ? 'text-amber-300'
+                  : 'text-slate-300'
+            }`}
+          />
+          {unreadAnomalyCount > 0 && (
+            <span className="ml-1.5 inline-flex items-center justify-center rounded-full border border-rose-300/60 bg-rose-500 px-1.5 py-0 font-mono text-[10px] font-bold leading-4 tabular-nums text-white shadow-[0_0_8px_rgba(244,63,94,0.65)]">
+              {unreadAnomalyCount > 99 ? '99+' : unreadAnomalyCount}
+            </span>
+          )}
+          {unreadAnomalyCount === 0 && monitoringPaused && (
+            <span
+              aria-hidden="true"
+              className="ml-1 h-1.5 w-1.5 rounded-full bg-amber-400"
+            />
+          )}
+        </button>
 
         <button
           type="button"

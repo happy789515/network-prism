@@ -384,6 +384,7 @@ function GalaxyCoreStar({
 }: GalaxyCoreStarProps): JSX.Element {
   const isLocal = host.hostId === LOCAL_HOST_ID;
   const hoverId = `core:${host.hostId}`;
+  const topoKey = useMemo(() => `core:${host.hostId}`, [host.hostId]);
 
   const coreMeshRef = useRef<THREE.Mesh>(null);
   const hitSphereRef = useRef<THREE.Mesh>(null);
@@ -652,7 +653,53 @@ function GalaxyCoreStar({
           : isActiveGalaxy
             ? 1.04
             : 0.96) + hoverBoost * 0.24;
-    const highlightTarget = theme.dimmed ? baseHighlight * 0.58 : baseHighlight;
+
+    const topoHighlight = sceneBuffer.topologyHighlight;
+    let highlightTarget = theme.dimmed ? baseHighlight * 0.58 : baseHighlight;
+
+    if (topoHighlight.active) {
+      const isTopoSelected = topoHighlight.selectedKey === topoKey;
+      const isTopoParent = topoHighlight.parentKeys.has(topoKey);
+      const isTopoSibling = topoHighlight.siblingKeys.has(topoKey);
+      const isTopoChild = topoHighlight.childKeys.has(topoKey);
+
+      if (isTopoSelected) {
+        highlightTarget = 1.28 + hoverBoost * 0.24;
+        coreUniforms.uTintInner.value.set(...theme.inner);
+        coreUniforms.uTintCore.value.set(...theme.core);
+        coreUniforms.uTintRim.value.set(...theme.rim);
+        coronaUniforms.uCoronaColor.value.set(...theme.corona);
+      } else if (isTopoParent) {
+        highlightTarget = 1.18 + hoverBoost * 0.2;
+        coreUniforms.uTintInner.value.set(1.35, 1.45, 2.55);
+        coreUniforms.uTintCore.value.set(0.68, 0.76, 2.25);
+        coreUniforms.uTintRim.value.set(0.95, 1.05, 2.65);
+        coronaUniforms.uCoronaColor.value.set(0.75, 0.85, 2.35);
+      } else if (isTopoSibling) {
+        highlightTarget = 1.18 + hoverBoost * 0.2;
+        coreUniforms.uTintInner.value.set(2.55, 1.95, 0.45);
+        coreUniforms.uTintCore.value.set(2.15, 1.48, 0.18);
+        coreUniforms.uTintRim.value.set(2.65, 2.15, 0.65);
+        coronaUniforms.uCoronaColor.value.set(2.25, 1.65, 0.25);
+      } else if (isTopoChild) {
+        highlightTarget = 1.18 + hoverBoost * 0.2;
+        coreUniforms.uTintInner.value.set(0.55, 2.35, 1.65);
+        coreUniforms.uTintCore.value.set(0.22, 1.85, 1.15);
+        coreUniforms.uTintRim.value.set(0.75, 2.55, 1.85);
+        coronaUniforms.uCoronaColor.value.set(0.32, 1.95, 1.28);
+      } else {
+        highlightTarget = 0.12;
+        coreUniforms.uTintInner.value.set(...theme.inner);
+        coreUniforms.uTintCore.value.set(...theme.core);
+        coreUniforms.uTintRim.value.set(...theme.rim);
+        coronaUniforms.uCoronaColor.value.set(...theme.corona);
+      }
+    } else {
+      coreUniforms.uTintInner.value.set(...theme.inner);
+      coreUniforms.uTintCore.value.set(...theme.core);
+      coreUniforms.uTintRim.value.set(...theme.rim);
+      coronaUniforms.uCoronaColor.value.set(...theme.corona);
+    }
 
     coreUniforms.uTime.value = coreTime;
     coreUniforms.uPulse.value = pulse;

@@ -9,6 +9,10 @@ import {
   type TickSummaryDto,
 } from '../types/network';
 import { clearLinkActivity } from '../scene/prismPalette';
+import {
+  EMPTY_TOPOLOGY_HIGHLIGHT,
+  type TopologyHighlightState,
+} from './topologyIndex';
 
 export function satKey(hostId: string, pid: number): string {
   return `${hostId}:${pid}`;
@@ -145,6 +149,7 @@ export interface PrismSceneBuffer {
   photonPoolResetSeq: number;
   temporalPulseSec: number;
   windowMinimized: boolean;
+  topologyHighlight: TopologyHighlightState;
   upsertActiveTransfer: (job: UpsertActiveTransferInput) => void;
   pruneCompletedTransfers: (nowSec: number, ttlSec?: number) => void;
 }
@@ -227,9 +232,14 @@ export const sceneBuffer: PrismSceneBuffer = {
   photonPoolResetSeq: 0,
   temporalPulseSec: -999,
   windowMinimized: false,
+  topologyHighlight: EMPTY_TOPOLOGY_HIGHLIGHT,
   upsertActiveTransfer,
   pruneCompletedTransfers,
 };
+
+export function setTopologyHighlight(highlight: TopologyHighlightState): void {
+  sceneBuffer.topologyHighlight = highlight;
+}
 
 /**
  * Updates minimized state (distinct from merely losing focus). When truly

@@ -1,11 +1,14 @@
 import { useEffect, useRef } from 'react';
 import {
+  AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
+  Crosshair,
   Disc3,
   FolderOpen,
   History,
   RotateCcw,
+  ShieldAlert,
   ShieldOff,
   X,
 } from 'lucide-react';
@@ -13,6 +16,7 @@ import { LOCAL_HOST_ID } from '../types/network';
 import { useFileTransferStore } from '../store/useFileTransferStore';
 import { usePrismStore } from '../store/usePrismStore';
 import { useSettingsStore } from '../store/useSettingsStore';
+import { AnomalyAlertCenter } from './AnomalyAlertCenter';
 import { ControlDock } from './ControlDock';
 import { ElevationBanner } from './ElevationBanner';
 import { FavoritesBar } from './FavoritesBar';
@@ -48,6 +52,21 @@ export function PrismHud(): JSX.Element {
   const paused = usePrismStore((s) => s.paused);
   const dvrSpeed = usePrismStore((s) => s.dvrSpeed);
   const dvrSnapshot = usePrismStore((s) => s.dvrSnapshot);
+  const anomalyAlerts = usePrismStore((s) => s.anomalyAlerts);
+  const mutedAnomalyTargets = usePrismStore((s) => s.mutedAnomalyTargets);
+  const anomalyPanelOpen = usePrismStore((s) => s.anomalyPanelOpen);
+  const monitoringPaused = usePrismStore((s) => s.monitoringPaused);
+  const lastAnomalyAlert = usePrismStore((s) => s.lastAnomalyAlert);
+  const setAnomalyPanelOpen = usePrismStore((s) => s.setAnomalyPanelOpen);
+  const acknowledgeAnomalyAlert = usePrismStore((s) => s.acknowledgeAnomalyAlert);
+  const acknowledgeAnomalyAlerts = usePrismStore((s) => s.acknowledgeAnomalyAlerts);
+  const clearAnomalyAlerts = usePrismStore((s) => s.clearAnomalyAlerts);
+  const muteAnomalyTarget = usePrismStore((s) => s.muteAnomalyTarget);
+  const unmuteAnomalyTarget = usePrismStore((s) => s.unmuteAnomalyTarget);
+  const focusAnomalyAlert = usePrismStore((s) => s.focusAnomalyAlert);
+  const dismissLastAnomalyToast = usePrismStore((s) => s.dismissLastAnomalyToast);
+  const setMonitoringPaused = usePrismStore((s) => s.setMonitoringPaused);
+  const syncBackgroundSettings = usePrismStore((s) => s.syncBackgroundSettings);
 
   const drawerOpen = useFileTransferStore((s) => s.drawerOpen);
   const drawerMinimized = useFileTransferStore((s) => s.drawerMinimized);
@@ -59,6 +78,8 @@ export function PrismHud(): JSX.Element {
   const cinematicAutoHide = useSettingsStore((s) => s.cinematicAutoHide);
   const cinematicIdleSec = useSettingsStore((s) => s.cinematicIdleSec);
   const settingsOpen = useSettingsStore((s) => s.settingsOpen);
+  const minimizeToTrayOnClose = useSettingsStore((s) => s.minimizeToTrayOnClose);
+  const anomalyNotificationsEnabled = useSettingsStore((s) => s.anomalyNotificationsEnabled);
 
   const fileDrawerExpanded = drawerOpen && !drawerMinimized;
 
@@ -99,12 +120,21 @@ export function PrismHud(): JSX.Element {
   }, [lastCompletedTransfer, clearCompletedToast]);
 
   useEffect(() => {
+    if (!lastAnomalyAlert) return;
+    const timerId = setTimeout(() => {
+      dismissLastAnomalyToast();
+    }, 9000);
+    return () => clearTimeout(timerId);
+  }, [lastAnomalyAlert, dismissLastAnomalyToast]);
+
+  useEffect(() => {
     if (
       !cinematicMode ||
       !cinematicAutoHide ||
       hostRegisterOpen ||
       settingsOpen ||
-      fileDrawerExpanded
+      fileDrawerExpanded ||
+      anomalyPanelOpen
     ) {
       setCinematicHidden(false);
       return;
@@ -163,6 +193,7 @@ export function PrismHud(): JSX.Element {
     hostRegisterOpen,
     settingsOpen,
     fileDrawerExpanded,
+    anomalyPanelOpen,
     setCinematicHidden,
   ]);
 
@@ -349,6 +380,71 @@ export function PrismHud(): JSX.Element {
             </div>
           )}
 
+          {lastAnomalyAlert && (
+            <div
+              role="alert"
+              className={`pointer-events-auto mx-auto mt-2 w-full max-w-xl rounded-xl backdrop-blur-md border px-3.5 py-2.5 flex items-center justify-between gap-3 transition-all ${
+                lastAnomalyAlert.severity === 'critical'
+                  ? 'bg-rose-950/88 border-rose-400/65 shadow-[0_0_26px_rgba(244,63,94,0.3)]'
+                  : 'bg-amber-950/85 border-amber-400/55 shadow-[0_0_24px_rgba(251,191,36,0.24)]'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span
+                  className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${
+                    lastAnomalyAlert.severity === 'critical'
+                      ? 'border-rose-400/60 bg-rose-500/25 text-rose-200'
+                      : 'border-amber-400/55 bg-amber-500/20 text-amber-200'
+                  }`}
+                >
+                  {lastAnomalyAlert.severity === 'critical' ? (
+                    <ShieldAlert className="h-4 w-4" />
+                  ) : (
+                    <AlertTriangle className="h-4 w-4" />
+                  )}
+                </span>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-slate-100">
+                    <span
+                      className={`rounded border px-1.5 py-0 font-mono text-[9px] font-bold uppercase ${
+                        lastAnomalyAlert.severity === 'critical'
+                          ? 'border-rose-400/65 bg-rose-500/30 text-rose-100'
+                          : 'border-amber-400/60 bg-amber-500/25 text-amber-100'
+                      }`}
+                    >
+                      {lastAnomalyAlert.severity}
+                    </span>
+                    <span className="truncate">{lastAnomalyAlert.title}</span>
+                    <span className="rounded border border-slate-700/80 bg-slate-900/75 px-1.5 py-0 font-mono text-[10px] text-slate-300 shrink-0">
+                      {lastAnomalyAlert.hostLabel}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-200/90 leading-snug mt-0.5 truncate">
+                    {lastAnomalyAlert.reason}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => focusAnomalyAlert(lastAnomalyAlert)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-cyan-400/55 bg-cyan-500/20 px-2.5 py-1 text-[11px] font-semibold text-cyan-100 hover:bg-cyan-500/30 transition"
+                >
+                  <Crosshair className="h-3.5 w-3.5 text-cyan-300" />
+                  <span>노드 추적</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={dismissLastAnomalyToast}
+                  aria-label="이상 징후 알림 닫기"
+                  className="rounded-md p-1 text-slate-300 hover:bg-slate-800/70 hover:text-slate-100 transition"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {lastCompletedTransfer && (
             <div
               role="status"
@@ -414,6 +510,42 @@ export function PrismHud(): JSX.Element {
             </div>
           )}
         </div>
+
+        {/* Anomaly Alert Center Floating Drawer */}
+        {anomalyPanelOpen && (
+          <div className="pointer-events-none fixed top-[76px] right-3 sm:right-4 z-40">
+            <AnomalyAlertCenter
+              open={anomalyPanelOpen}
+              alerts={anomalyAlerts}
+              mutedTargets={mutedAnomalyTargets}
+              monitoringPaused={monitoringPaused}
+              notificationsEnabled={anomalyNotificationsEnabled}
+              onClose={() => setAnomalyPanelOpen(false)}
+              onAcknowledgeAlert={acknowledgeAnomalyAlert}
+              onAcknowledgeAll={() => {
+                void acknowledgeAnomalyAlerts();
+              }}
+              onClearAlerts={() => {
+                void clearAnomalyAlerts();
+              }}
+              onMuteTarget={(target, alert) => {
+                void muteAnomalyTarget(target, alert);
+              }}
+              onUnmuteTarget={(target) => {
+                void unmuteAnomalyTarget(target);
+              }}
+              onTrackNode={(_node, alert) => {
+                focusAnomalyAlert(alert);
+              }}
+              onToggleMonitoringPaused={() => {
+                void setMonitoringPaused(!monitoringPaused);
+              }}
+              onToggleNotifications={() => {
+                void syncBackgroundSettings(minimizeToTrayOnClose, !anomalyNotificationsEnabled);
+              }}
+            />
+          </div>
+        )}
 
         {/* Middle Floating Panels: Left Filter & Warp, Right Node Inspector or File Transfer Drawer */}
         <div className="flex-1 min-h-0 flex items-start justify-between gap-3 py-3">

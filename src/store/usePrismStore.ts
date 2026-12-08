@@ -3,12 +3,15 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import {
   LOCAL_HOST_ID,
+  type AnomalyAlertDto,
+  type BackgroundSettingsDto,
   type BlockedIpDto,
   type BlockIpResultDto,
   type CaptureMode,
   type CaptureStatusDto,
   type DeployAgentResultDto,
   type HostInfoDto,
+  type HostTopologyMetaDto,
   type KillProcessResultDto,
   type PacketDirection,
   type PacketTickBatch,
@@ -41,6 +44,7 @@ import {
   markProcessDestroyed,
   satKey,
   sceneBuffer,
+  setTopologyHighlight,
   spawnBlackHole,
   starKey,
   syncHostsToSceneBuffer,
@@ -49,6 +53,13 @@ import {
   type SelectedNodeRef,
 } from './ringBuffer';
 import { dvrBuffer, EMPTY_DVR_HUD_SNAPSHOT } from './dvrBuffer';
+import {
+  buildTopologyGraph,
+  buildTopologyHighlightState,
+  EMPTY_TOPOLOGY_HIGHLIGHT,
+} from './topologyIndex';
+import { BrowserAnomalyEngine, getAnomalyMuteTarget } from './anomalyEngine';
+import { useSettingsStore } from './useSettingsStore';
 
 export interface ProtocolFilterState {
   HTTPS: boolean;
@@ -97,6 +108,13 @@ export interface PrismStoreState {
   dvrSnapshot: DvrHudSnapshot;
   dvrBookmarks: DvrBookmark[];
   dvrExpanded: boolean;
+  topologyFocusMode: boolean;
+  anomalyAlerts: AnomalyAlertDto[];
+  unreadAnomalyCount: number;
+  mutedAnomalyTargets: string[];
+  anomalyPanelOpen: boolean;
+  monitoringPaused: boolean;
+  lastAnomalyAlert: AnomalyAlertDto | null;
   startStream: () => Promise<void>;
   refreshHosts: () => Promise<void>;
   registerHost: (req: RegisterHostRequestDto) => Promise<HostInfoDto>;
@@ -150,6 +168,22 @@ export interface PrismStoreState {
   clearBlockResult: () => void;
   toggleFavoriteProcess: (processName: string) => void;
   toggleFavoriteRemote: (ip: string) => void;
+  toggleTopologyFocusMode: () => void;
+  setTopologyFocusMode: (enabled: boolean) => void;
+  setAnomalyPanelOpen: (open: boolean) => void;
+  toggleAnomalyPanel: () => void;
+  acknowledgeAnomalyAlert: (id: string) => void;
+  acknowledgeAnomalyAlerts: () => Promise<void>;
+  clearAnomalyAlerts: () => Promise<void>;
+  muteAnomalyTarget: (target: string, alert?: AnomalyAlertDto) => Promise<void>;
+  unmuteAnomalyTarget: (target: string) => Promise<void>;
+  focusAnomalyAlert: (alert: AnomalyAlertDto) => void;
+  dismissLastAnomalyToast: () => void;
+  setMonitoringPaused: (paused: boolean) => Promise<void>;
+  syncBackgroundSettings: (
+    minimizeToTrayOnClose: boolean,
+    anomalyNotificationsEnabled: boolean,
+  ) => Promise<void>;
 }
 
 const INITIAL_SUMMARY: TickSummaryDto = {
@@ -188,6 +222,14 @@ const DEFAULT_LOCAL_HOST: HostInfoDto = {
   remoteAgentVersion: null,
   expectedAgentVersion: null,
   autoConnect: false,
+  topology: {
+    interfaceName: 'Ethernet',
+    subnetCidr: '192.168.1.0/24',
+    subnetMask: '255.255.255.0',
+    gatewayIp: '192.168.1.1',
+    parentHostId: null,
+    tunnelViaHost: null,
+  },
 };
 
 const UI_THROTTLE_MS = 200;
@@ -541,6 +583,24 @@ const DEMO_LOCAL_STAR: MockStarSeed = {
   protocol: 'HTTPS',
 };
 
+const ANOMALY_EXFIL_STAR: MockStarSeed = {
+  ip: '198.18.99.201',
+  hostname: 'exfil-node-99.untrusted.net',
+  subnetGroup: '198.18.0.0/16',
+  protocol: 'HTTPS',
+};
+
+const ANOMALY_SCAN_STARS: MockStarSeed[] = Array.from({ length: 16 }, (_, i) => {
+  const third = 20 + Math.floor(i / 8);
+  const fourth = 10 + (i % 8) * 11;
+  return {
+    ip: `198.18.${third}.${fourth}`,
+    hostname: `probe-${third}-${fourth}.scan.net`,
+    subnetGroup: '198.18.0.0/16',
+    protocol: i % 3 === 0 ? 'ICMP' : 'TCP',
+  };
+});
+
 const STRESS_SUBNETS = [
   '104.16',
   '142.250',
@@ -790,6 +850,38 @@ class BrowserMockTrafficEngine {
           const bytes = dir === 'inbound' ? this.randInt(640, 1480) : this.randInt(120, 760);
           emitPacket(proc, star, star.protocol, dir, bytes, weight);
         }
+      } else if (preset === 'anomaly-burst') {
+        // 1) High BPS/PPS traffic spike to CDN endpoints
+        const cdnStars = activeStars.slice(0, Math.min(4, activeStars.length));
+        const spikeProcs = activeProcs.slice(0, Math.min(2, activeProcs.length));
+        for (let i = 0; i < 45; i += 1) {
+          const proc = spikeProcs[i % spikeProcs.length];
+          const star = cdnStars[i % cdnStars.length];
+          emitPacket(proc, star, star.protocol, 'inbound', this.randInt(1380, 1500), 2);
+        }
+
+        // 2) Multi-endpoint probe sweep across 16 distinct 198.18.20-21.x targets
+        const probeProc =
+          activeProcs.find((p) => p.name === 'svchost.exe') ??
+          activeProcs[activeProcs.length - 1];
+        const scanTargets = activeStars.filter((s) =>
+          s.ip.startsWith('198.18.20.') || s.ip.startsWith('198.18.21.'),
+        );
+        for (let i = 0; i < scanTargets.length; i += 1) {
+          const target = scanTargets[i];
+          emitPacket(probeProc, target, target.protocol, 'outbound', this.randInt(48, 96));
+        }
+
+        // 3) Large outbound transfer to newly appearing remote IP 198.18.99.201
+        const exfilStar = activeStars.find((s) => s.ip === ANOMALY_EXFIL_STAR.ip);
+        if (exfilStar) {
+          const exfilProc =
+            activeProcs.find((p) => p.name === 'code.exe') ??
+            activeProcs[Math.min(2, activeProcs.length - 1)];
+          for (let i = 0; i < 24; i += 1) {
+            emitPacket(exfilProc, exfilStar, 'HTTPS', 'outbound', this.randInt(1400, 1480), 2);
+          }
+        }
       }
     }
 
@@ -899,6 +991,7 @@ class BrowserMockTrafficEngine {
           base = MOCK_PROCESSES.slice(0, 6);
           break;
         case 'supernova-stress':
+        case 'anomaly-burst':
           base = MOCK_PROCESSES;
           break;
         case 'daily-browsing':
@@ -960,6 +1053,13 @@ class BrowserMockTrafficEngine {
         case 'supernova-stress':
           base = STRESS_STAR_POOL;
           break;
+        case 'anomaly-burst':
+          base = [
+            ...BASE_REMOTE_STARS.slice(0, 8),
+            ANOMALY_EXFIL_STAR,
+            ...ANOMALY_SCAN_STARS,
+          ];
+          break;
         case 'daily-browsing':
         default:
           base = BASE_REMOTE_STARS.slice(0, 18);
@@ -981,7 +1081,68 @@ class BrowserMockTrafficEngine {
 let streamStarted = false;
 let mockTimerId: ReturnType<typeof setInterval> | null = null;
 let activeMockEngine: BrowserMockTrafficEngine | null = null;
+let activeAnomalyEngine: BrowserAnomalyEngine | null = null;
 let lastUiUpdateMs = 0;
+
+const MAX_ANOMALY_ALERTS = 100;
+
+function countUnreadAnomalies(alerts: readonly AnomalyAlertDto[]): number {
+  let count = 0;
+  for (let i = 0; i < alerts.length; i += 1) {
+    if (!alerts[i].acknowledged) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function upsertAnomalyAlerts(
+  existing: AnomalyAlertDto[],
+  incoming: AnomalyAlertDto[],
+): AnomalyAlertDto[] {
+  if (incoming.length === 0) return existing;
+  const seen = new Set<string>();
+  const merged: AnomalyAlertDto[] = [];
+  for (let i = incoming.length - 1; i >= 0; i -= 1) {
+    const item = incoming[i];
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  for (let i = 0; i < existing.length; i += 1) {
+    const item = existing[i];
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged.length > MAX_ANOMALY_ALERTS
+    ? merged.slice(0, MAX_ANOMALY_ALERTS)
+    : merged;
+}
+
+function buildMockTopologyMeta(
+  os: HostInfoDto['os'],
+  transport: HostInfoDto['transport'],
+  hostIp: string,
+  sshConfig: HostInfoDto['sshConfig'],
+): HostTopologyMetaDto {
+  const octets = parseIpv4Octets(hostIp);
+  const subnetCidr = octets ? `${octets[0]}.${octets[1]}.${octets[2]}.0/24` : '10.42.0.0/24';
+  const gatewayIp = octets ? `${octets[0]}.${octets[1]}.${octets[2]}.1` : '10.42.0.1';
+  return {
+    interfaceName: os === 'linux' ? 'eth0' : 'Ethernet',
+    subnetCidr,
+    subnetMask: '255.255.255.0',
+    gatewayIp,
+    parentHostId: transport === 'ssh-tunnel' ? LOCAL_HOST_ID : null,
+    tunnelViaHost:
+      transport === 'ssh-tunnel' && sshConfig
+        ? `${sshConfig.sshHost}:${sshConfig.sshPort}`
+        : null,
+  };
+}
 
 function isCaptureStatusDto(value: unknown): value is CaptureStatusDto {
   return typeof value === 'object' && value !== null && 'mode' in value && 'health' in value;
@@ -1054,6 +1215,14 @@ function buildDemoHosts(): HostInfoDto[] {
       agentStatus: 'unknown',
       remoteAgentVersion: null,
       expectedAgentVersion: null,
+      topology: {
+        interfaceName: 'eth0',
+        subnetCidr: '10.42.0.0/24',
+        subnetMask: '255.255.255.0',
+        gatewayIp: '10.42.0.1',
+        parentHostId: LOCAL_HOST_ID,
+        tunnelViaHost: '10.42.0.15:22',
+      },
     },
     {
       hostId: 'sim-win-build',
@@ -1072,6 +1241,14 @@ function buildDemoHosts(): HostInfoDto[] {
       agentStatus: 'unknown',
       remoteAgentVersion: null,
       expectedAgentVersion: null,
+      topology: {
+        interfaceName: 'Ethernet',
+        subnetCidr: '10.42.0.0/24',
+        subnetMask: '255.255.255.0',
+        gatewayIp: '10.42.0.1',
+        parentHostId: null,
+        tunnelViaHost: null,
+      },
     },
   ];
 }
@@ -1080,6 +1257,42 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
   (set, get) => {
     const initialFavorites = loadFavoritesFromStorage();
     syncHostsToSceneBuffer([DEFAULT_LOCAL_HOST]);
+
+    const syncTopologyHighlightFromState = (override?: {
+      selectedNode?: SelectedNodeRef | null;
+      topologyFocusMode?: boolean;
+      hosts?: HostInfoDto[];
+      processes?: ProcessNodeDto[];
+      remoteStars?: RemoteStarDto[];
+      activeHostId?: string;
+    }) => {
+      const s = get();
+      const sel = override?.selectedNode !== undefined ? override.selectedNode : s.selectedNode;
+      const focusMode =
+        override?.topologyFocusMode !== undefined ? override.topologyFocusMode : s.topologyFocusMode;
+      const activeHostId = override?.activeHostId ?? s.activeHostId;
+
+      if (!focusMode || !sel) {
+        setTopologyHighlight(EMPTY_TOPOLOGY_HIGHLIGHT);
+        return;
+      }
+
+      const hosts = override?.hosts ?? s.hosts;
+      const processes = override?.processes ?? s.processes;
+      const remoteStars = override?.remoteStars ?? s.remoteStars;
+
+      const graph = buildTopologyGraph({
+        selectedNode: sel,
+        activeHostId,
+        hosts,
+        processes,
+        remoteStars,
+        satMap: sceneBuffer.satellites,
+        starMap: sceneBuffer.remoteStars,
+        blackHoleMap: sceneBuffer.blackHoles,
+      });
+      setTopologyHighlight(buildTopologyHighlightState(sel, activeHostId, graph, focusMode));
+    };
 
     const applyHostsList = (hostsList: HostInfoDto[]) => {
       const normalizedHosts = hostsList.length > 0 ? hostsList : [DEFAULT_LOCAL_HOST];
@@ -1129,10 +1342,14 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           current.dvrMode,
         ),
       });
+      syncTopologyHighlightFromState();
     };
 
     const hydratedRemoteHosts = new Set<string>();
     let hostsEventUnlisten: UnlistenFn | null = null;
+    let anomalyDetectedUnlisten: UnlistenFn | null = null;
+    let monitoringPausedUnlisten: UnlistenFn | null = null;
+    let focusAnomalyUnlisten: UnlistenFn | null = null;
     let lastConnectingRefreshMs = 0;
 
     const hydrateBlockedIpsForHost = async (hostId: string) => {
@@ -1225,6 +1442,25 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
             snap.blockedIps = nextBlockedIps;
           }
         }
+
+        if (
+          !isTauriRuntime() &&
+          activeAnomalyEngine &&
+          !state.monitoringPaused &&
+          useSettingsStore.getState().anomalyNotificationsEnabled
+        ) {
+          const hostLabel =
+            state.hosts.find((h) => h.hostId === hostId)?.label ??
+            (hostId === LOCAL_HOST_ID ? 'My PC' : hostId);
+          const emitted = activeAnomalyEngine.ingestBatch(batch, hostLabel);
+          if (emitted.length > 0) {
+            set({
+              anomalyAlerts: [...activeAnomalyEngine.getAlerts()],
+              unreadAnomalyCount: activeAnomalyEngine.getUnreadCount(),
+              lastAnomalyAlert: emitted[emitted.length - 1],
+            });
+          }
+        }
       }
 
       if (now - lastUiUpdateMs >= UI_THROTTLE_MS) {
@@ -1246,6 +1482,9 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           dvrSnapshot,
           ...(prunedBookmarks ? { dvrBookmarks: prunedBookmarks } : {}),
         });
+        if (state.topologyFocusMode && state.selectedNode) {
+          syncTopologyHighlightFromState();
+        }
       }
     };
 
@@ -1287,6 +1526,13 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       dvrSnapshot: EMPTY_DVR_HUD_SNAPSHOT,
       dvrBookmarks: [],
       dvrExpanded: true,
+      topologyFocusMode: false,
+      anomalyAlerts: [],
+      unreadAnomalyCount: 0,
+      mutedAnomalyTargets: [],
+      anomalyPanelOpen: false,
+      monitoringPaused: false,
+      lastAnomalyAlert: null,
 
       startStream: async () => {
         if (streamStarted) {
@@ -1340,6 +1586,73 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           }
 
           try {
+            const [bgSettings, initialAlerts, initialMuted] = await Promise.all([
+              invoke<BackgroundSettingsDto>('get_background_settings'),
+              invoke<AnomalyAlertDto[]>('list_anomaly_alerts'),
+              invoke<string[]>('list_muted_anomaly_targets'),
+            ]);
+            const settingsStore = useSettingsStore.getState();
+            if (bgSettings) {
+              settingsStore.setMinimizeToTrayOnClose(Boolean(bgSettings.minimizeToTrayOnClose));
+              settingsStore.setAnomalyNotificationsEnabled(
+                Boolean(bgSettings.anomalyNotificationsEnabled),
+              );
+              const alertsList = Array.isArray(initialAlerts) ? initialAlerts : [];
+              set({
+                monitoringPaused: Boolean(bgSettings.monitoringPaused),
+                anomalyAlerts: alertsList,
+                unreadAnomalyCount:
+                  alertsList.length > 0
+                    ? countUnreadAnomalies(alertsList)
+                    : bgSettings.unreadAlertCount,
+                mutedAnomalyTargets: Array.isArray(initialMuted) ? initialMuted : [],
+              });
+            }
+          } catch {
+            // Keep default anomaly/background state if commands are unavailable.
+          }
+
+          try {
+            if (!anomalyDetectedUnlisten) {
+              anomalyDetectedUnlisten = await listen<AnomalyAlertDto>(
+                'anomaly-detected',
+                (event) => {
+                  const alert = event.payload;
+                  if (!alert || typeof alert.id !== 'string') return;
+                  const notifyEnabled = useSettingsStore.getState().anomalyNotificationsEnabled;
+                  set((prev) => {
+                    const nextAlerts = upsertAnomalyAlerts(prev.anomalyAlerts, [alert]);
+                    return {
+                      anomalyAlerts: nextAlerts,
+                      unreadAnomalyCount: countUnreadAnomalies(nextAlerts),
+                      lastAnomalyAlert: notifyEnabled ? alert : prev.lastAnomalyAlert,
+                    };
+                  });
+                },
+              );
+            }
+            if (!monitoringPausedUnlisten) {
+              monitoringPausedUnlisten = await listen<boolean>(
+                'monitoring-paused-changed',
+                (event) => {
+                  set({ monitoringPaused: Boolean(event.payload) });
+                },
+              );
+            }
+            if (!focusAnomalyUnlisten) {
+              focusAnomalyUnlisten = await listen<AnomalyAlertDto>(
+                'focus-anomaly-node',
+                (event) => {
+                  if (!event.payload) return;
+                  get().focusAnomalyAlert(event.payload);
+                },
+              );
+            }
+          } catch {
+            // Event listeners may be unavailable in non-Tauri contexts.
+          }
+
+          try {
             const channel = new Channel<PacketTickBatch>();
             channel.onmessage = (batch) => {
               handleTickBatch(batch);
@@ -1362,6 +1675,8 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
 
         const mockEngine = new BrowserMockTrafficEngine();
         activeMockEngine = mockEngine;
+        activeAnomalyEngine = new BrowserAnomalyEngine();
+        activeAnomalyEngine.setMutedTargets(get().mutedAnomalyTargets);
         lastUiUpdateMs = -UI_THROTTLE_MS;
         const firstBatch = mockEngine.generateTick(
           get().status.preset,
@@ -1449,6 +1764,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           remoteAgentVersion: null,
           expectedAgentVersion: null,
           autoConnect: req.autoConnect,
+          topology: buildMockTopologyMeta(req.os, req.transport, hostIp, req.sshConfig),
         };
         applyHostsList([...currentHosts, created]);
         return created;
@@ -1535,6 +1851,12 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           health: nextHealth,
           sshPasswordCached: nextSshPasswordCached,
           autoConnect: req.autoConnect,
+          topology: buildMockTopologyMeta(
+            req.os,
+            req.transport,
+            nextHostIps[0] ?? '10.42.0.50',
+            nextSshConfig,
+          ),
           message: connectionChanged
             ? 'Browser preview host entry updated'
             : existing.message,
@@ -1697,6 +2019,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           cameraWarpSeq: prev.cameraWarpSeq + 1,
           ...buildProjectedState(state.hosts, targetHostId, 'galaxy', state.dvrMode),
         }));
+        syncTopologyHighlightFromState();
       },
 
       setUniverseView: () => {
@@ -1713,6 +2036,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
             state.dvrMode,
           ),
         }));
+        syncTopologyHighlightFromState({ selectedNode: null });
       },
 
       setHostRegisterOpen: (open: boolean) => {
@@ -1795,6 +2119,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
             'live',
           ),
         });
+        syncTopologyHighlightFromState();
 
         if (isTauriRuntime()) {
           try {
@@ -1868,6 +2193,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
             'live',
           ),
         }));
+        syncTopologyHighlightFromState();
 
         if (isTauriRuntime()) {
           try {
@@ -1903,6 +2229,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       selectNode: (node: SelectedNodeRef | null) => {
         if (!node) {
           set({ selectedNode: null });
+          syncTopologyHighlightFromState({ selectedNode: null });
           return;
         }
         const state = get();
@@ -1928,12 +2255,14 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
               state.dvrMode,
             ),
           }));
+          syncTopologyHighlightFromState();
           return;
         }
         set((prev) => ({
           selectedNode: node,
           cameraWarpSeq: prev.cameraWarpSeq + 1,
         }));
+        syncTopologyHighlightFromState();
       },
 
       setPaused: (paused: boolean) => {
@@ -2031,6 +2360,9 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           ),
           ...(prunedBookmarks ? { dvrBookmarks: prunedBookmarks } : {}),
         });
+        if (current.topologyFocusMode && current.selectedNode) {
+          syncTopologyHighlightFromState();
+        }
       },
 
       stepDvr: (deltaMs: number) => {
@@ -2104,6 +2436,9 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           ),
           ...(prunedBookmarks ? { dvrBookmarks: prunedBookmarks } : {}),
         });
+        if (current.topologyFocusMode && current.selectedNode) {
+          syncTopologyHighlightFromState();
+        }
       },
 
       addDvrBookmark: (label?: string) => {
@@ -2192,6 +2527,9 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           ),
           ...(prunedBookmarks ? { dvrBookmarks: prunedBookmarks } : {}),
         });
+        if (current.topologyFocusMode && current.selectedNode) {
+          syncTopologyHighlightFromState();
+        }
       },
 
       requestElevation: async () => {
@@ -2361,6 +2699,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
                     (currentSel.hostId ?? LOCAL_HOST_ID) === targetHostId
                   ) {
                     set({ selectedNode: null });
+                    syncTopologyHighlightFromState({ selectedNode: null });
                   }
                 }, 1600);
               } else {
@@ -2570,6 +2909,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
             selectedNode: { kind: 'remote', id: trimmedIp, hostId: targetHostId },
             lastBlockResult: result,
           });
+          syncTopologyHighlightFromState();
         } else {
           const latestState = get();
           set({
@@ -2672,6 +3012,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           ),
           lastBlockResult: result,
         });
+        syncTopologyHighlightFromState();
       },
 
       clearAllBlockedIps: async (hostId?: string) => {
@@ -2766,6 +3107,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
             message: `${count}개의 블랙홀 차단이 모두 해제되었습니다.`,
           },
         });
+        syncTopologyHighlightFromState();
       },
 
       clearBlockResult: () => {
@@ -2800,6 +3142,246 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
           return { favoriteRemotes: next };
         });
       },
+
+      toggleTopologyFocusMode: () => {
+        const next = !get().topologyFocusMode;
+        set({ topologyFocusMode: next });
+        syncTopologyHighlightFromState({ topologyFocusMode: next });
+      },
+
+      setTopologyFocusMode: (enabled: boolean) => {
+        set({ topologyFocusMode: enabled });
+        syncTopologyHighlightFromState({ topologyFocusMode: enabled });
+      },
+
+      setAnomalyPanelOpen: (open: boolean) => {
+        set((state) => ({
+          anomalyPanelOpen: open,
+          ...(open && state.cinematicHidden ? { cinematicHidden: false } : {}),
+        }));
+      },
+
+      toggleAnomalyPanel: () => {
+        set((state) => {
+          const nextOpen = !state.anomalyPanelOpen;
+          return {
+            anomalyPanelOpen: nextOpen,
+            ...(nextOpen && state.cinematicHidden ? { cinematicHidden: false } : {}),
+          };
+        });
+      },
+
+      acknowledgeAnomalyAlert: (id: string) => {
+        activeAnomalyEngine?.acknowledgeAlert(id);
+        let becameAllAcked = false;
+        set((state) => {
+          let changed = false;
+          const nextAlerts = state.anomalyAlerts.map((alert) => {
+            if (alert.id === id && !alert.acknowledged) {
+              changed = true;
+              return { ...alert, acknowledged: true };
+            }
+            return alert;
+          });
+          if (!changed) return state;
+          const nextUnread = countUnreadAnomalies(nextAlerts);
+          becameAllAcked = nextUnread === 0;
+          return {
+            anomalyAlerts: nextAlerts,
+            unreadAnomalyCount: nextUnread,
+            lastAnomalyAlert:
+              state.lastAnomalyAlert?.id === id
+                ? { ...state.lastAnomalyAlert, acknowledged: true }
+                : state.lastAnomalyAlert,
+          };
+        });
+        if (becameAllAcked && isTauriRuntime()) {
+          void invoke<BackgroundSettingsDto>('acknowledge_anomaly_alerts').catch(() => {});
+        }
+      },
+
+      acknowledgeAnomalyAlerts: async () => {
+        activeAnomalyEngine?.acknowledgeAll();
+        set((state) => ({
+          anomalyAlerts: state.anomalyAlerts.map((a) =>
+            a.acknowledged ? a : { ...a, acknowledged: true },
+          ),
+          unreadAnomalyCount: 0,
+          lastAnomalyAlert: state.lastAnomalyAlert
+            ? { ...state.lastAnomalyAlert, acknowledged: true }
+            : null,
+        }));
+        if (isTauriRuntime()) {
+          try {
+            const bg = await invoke<BackgroundSettingsDto>('acknowledge_anomaly_alerts');
+            if (bg) {
+              set({ unreadAnomalyCount: bg.unreadAlertCount });
+            }
+          } catch {
+            // Keep optimistic ack state.
+          }
+        }
+      },
+
+      clearAnomalyAlerts: async () => {
+        activeAnomalyEngine?.clearAlerts();
+        set({
+          anomalyAlerts: [],
+          unreadAnomalyCount: 0,
+          lastAnomalyAlert: null,
+        });
+        if (isTauriRuntime()) {
+          try {
+            await invoke<BackgroundSettingsDto>('clear_anomaly_alerts');
+          } catch {
+            // Keep optimistic cleared state.
+          }
+        }
+      },
+
+      muteAnomalyTarget: async (target: string, alert?: AnomalyAlertDto) => {
+        const resolvedTarget = (target || (alert ? getAnomalyMuteTarget(alert) : '')).trim();
+        if (!resolvedTarget) return;
+
+        if (alert && !alert.acknowledged) {
+          get().acknowledgeAnomalyAlert(alert.id);
+        }
+
+        if (isTauriRuntime()) {
+          try {
+            const updated = await invoke<string[]>('mute_anomaly_target', {
+              target: resolvedTarget,
+            });
+            set((state) => ({
+              mutedAnomalyTargets: Array.isArray(updated) ? updated : state.mutedAnomalyTargets,
+              lastAnomalyAlert:
+                state.lastAnomalyAlert &&
+                getAnomalyMuteTarget(state.lastAnomalyAlert) === resolvedTarget
+                  ? null
+                  : state.lastAnomalyAlert,
+            }));
+            return;
+          } catch {
+            // Fall through to local mute update if IPC fails.
+          }
+        }
+
+        activeAnomalyEngine?.muteTarget(resolvedTarget);
+        set((state) => {
+          const exists = state.mutedAnomalyTargets.some(
+            (item) => item.toLowerCase() === resolvedTarget.toLowerCase(),
+          );
+          const nextMuted = activeAnomalyEngine
+            ? activeAnomalyEngine.getMutedTargets()
+            : exists
+              ? state.mutedAnomalyTargets
+              : [...state.mutedAnomalyTargets, resolvedTarget];
+          return {
+            mutedAnomalyTargets: nextMuted,
+            lastAnomalyAlert:
+              state.lastAnomalyAlert &&
+              getAnomalyMuteTarget(state.lastAnomalyAlert) === resolvedTarget
+                ? null
+                : state.lastAnomalyAlert,
+          };
+        });
+      },
+
+      unmuteAnomalyTarget: async (target: string) => {
+        const trimmed = target.trim();
+        if (!trimmed) return;
+
+        if (isTauriRuntime()) {
+          try {
+            const updated = await invoke<string[]>('unmute_anomaly_target', { target: trimmed });
+            set({
+              mutedAnomalyTargets: Array.isArray(updated) ? updated : [],
+            });
+            return;
+          } catch {
+            // Fall through to local unmute update if IPC fails.
+          }
+        }
+
+        activeAnomalyEngine?.unmuteTarget(trimmed);
+        set((state) => ({
+          mutedAnomalyTargets: activeAnomalyEngine
+            ? activeAnomalyEngine.getMutedTargets()
+            : state.mutedAnomalyTargets.filter(
+                (item) => item.toLowerCase() !== trimmed.toLowerCase(),
+              ),
+        }));
+      },
+
+      focusAnomalyAlert: (alert: AnomalyAlertDto) => {
+        const hostId = alert.hostId || LOCAL_HOST_ID;
+        get().acknowledgeAnomalyAlert(alert.id);
+
+        const targetRef: SelectedNodeRef = alert.remoteIp
+          ? { kind: 'remote', id: alert.remoteIp, hostId }
+          : alert.pid !== null
+            ? { kind: 'process', id: String(alert.pid), hostId }
+            : { kind: 'core', id: hostId, hostId };
+
+        get().focusGalaxy(hostId, { preserveSelection: true });
+        get().selectNode(targetRef);
+        set((state) => ({
+          anomalyPanelOpen: false,
+          lastAnomalyAlert:
+            state.lastAnomalyAlert?.id === alert.id ? null : state.lastAnomalyAlert,
+        }));
+      },
+
+      dismissLastAnomalyToast: () => {
+        set({ lastAnomalyAlert: null });
+      },
+
+      setMonitoringPaused: async (paused: boolean) => {
+        set({ monitoringPaused: paused });
+        if (isTauriRuntime()) {
+          try {
+            const bg = await invoke<BackgroundSettingsDto>('set_monitoring_paused', { paused });
+            if (bg) {
+              set({
+                monitoringPaused: Boolean(bg.monitoringPaused),
+                unreadAnomalyCount: bg.unreadAlertCount,
+              });
+            }
+          } catch {
+            // Keep optimistic pause state.
+          }
+        }
+      },
+
+      syncBackgroundSettings: async (
+        minimizeToTrayOnClose: boolean,
+        anomalyNotificationsEnabled: boolean,
+      ) => {
+        const settingsStore = useSettingsStore.getState();
+        if (settingsStore.minimizeToTrayOnClose !== minimizeToTrayOnClose) {
+          settingsStore.setMinimizeToTrayOnClose(minimizeToTrayOnClose);
+        }
+        if (settingsStore.anomalyNotificationsEnabled !== anomalyNotificationsEnabled) {
+          settingsStore.setAnomalyNotificationsEnabled(anomalyNotificationsEnabled);
+        }
+        if (isTauriRuntime()) {
+          try {
+            const bg = await invoke<BackgroundSettingsDto>('set_background_settings', {
+              minimizeToTrayOnClose,
+              anomalyNotificationsEnabled,
+              monitoringPaused: null,
+            });
+            if (bg) {
+              set({
+                monitoringPaused: Boolean(bg.monitoringPaused),
+                unreadAnomalyCount: bg.unreadAlertCount,
+              });
+            }
+          } catch {
+            // Keep persisted frontend settings even if backend sync fails.
+          }
+        }
+      },
     };
   },
 );
@@ -2810,7 +3392,9 @@ export function stopMockStreamForTests(): void {
     mockTimerId = null;
   }
   activeMockEngine = null;
+  activeAnomalyEngine = null;
   streamStarted = false;
   hostSnapshots.clear();
   localReplaySnapshot = null;
+  setTopologyHighlight(EMPTY_TOPOLOGY_HIGHLIGHT);
 }

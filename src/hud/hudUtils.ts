@@ -92,6 +92,12 @@ export const SIMULATION_PRESETS: readonly PresetMeta[] = [
     subtitle: '초고밀도 부하 테스트',
     tooltip: '최대 광자 풀과 다수 프로세스 위성으로 60fps 한계를 검증합니다.',
   },
+  {
+    id: 'anomaly-burst',
+    label: 'Anomaly Burst',
+    subtitle: '비정상 트래픽 탐지 테스트',
+    tooltip: '트래픽 급증, 다중 포트·엔드포인트 탐색 버스트, 신규 외부 IP 대량 유출 패턴을 시뮬레이션합니다.',
+  },
 ];
 
 export function formatBytesPerSec(bytesPerSec: number): string {

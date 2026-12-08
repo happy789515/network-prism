@@ -30,6 +30,9 @@ export interface SettingsState {
   // File Transfer
   defaultConflictPolicy: FileConflictPolicy;
   autoUniverseOnTransfer: boolean;
+  // Background & Anomaly Notifications
+  minimizeToTrayOnClose: boolean;
+  anomalyNotificationsEnabled: boolean;
   // Actions
   setBloomEnabled: (v: boolean) => void;
   setBloomIntensity: (v: number) => void;
@@ -45,6 +48,8 @@ export interface SettingsState {
   resetPanelPositions: () => void;
   setDefaultConflictPolicy: (p: FileConflictPolicy) => void;
   setAutoUniverseOnTransfer: (v: boolean) => void;
+  setMinimizeToTrayOnClose: (v: boolean) => void;
+  setAnomalyNotificationsEnabled: (v: boolean) => void;
   resetAllSettings: () => void;
 }
 
@@ -73,6 +78,8 @@ type PersistedSettings = Pick<
   | 'panelSizes'
   | 'defaultConflictPolicy'
   | 'autoUniverseOnTransfer'
+  | 'minimizeToTrayOnClose'
+  | 'anomalyNotificationsEnabled'
 >;
 
 export const DEFAULT_SETTINGS: PersistedSettings = {
@@ -87,6 +94,8 @@ export const DEFAULT_SETTINGS: PersistedSettings = {
   panelSizes: { ...DEFAULT_PANEL_SIZES },
   defaultConflictPolicy: 'rename',
   autoUniverseOnTransfer: false,
+  minimizeToTrayOnClose: true,
+  anomalyNotificationsEnabled: true,
 };
 
 const VALID_BLOOM_INTENSITIES = new Set([0.5, 1.0, 1.5]);
@@ -160,6 +169,12 @@ function sanitizePersistedSettings(raw: unknown): Partial<PersistedSettings> {
   }
   if (typeof obj.autoUniverseOnTransfer === 'boolean') {
     out.autoUniverseOnTransfer = obj.autoUniverseOnTransfer;
+  }
+  if (typeof obj.minimizeToTrayOnClose === 'boolean') {
+    out.minimizeToTrayOnClose = obj.minimizeToTrayOnClose;
+  }
+  if (typeof obj.anomalyNotificationsEnabled === 'boolean') {
+    out.anomalyNotificationsEnabled = obj.anomalyNotificationsEnabled;
   }
   if (obj.panelPositions && typeof obj.panelPositions === 'object') {
     const posObj = obj.panelPositions as Record<string, unknown>;
@@ -250,6 +265,8 @@ export const useSettingsStore = create<SettingsState>()(
         }),
       setDefaultConflictPolicy: (p) => set({ defaultConflictPolicy: p }),
       setAutoUniverseOnTransfer: (v) => set({ autoUniverseOnTransfer: v }),
+      setMinimizeToTrayOnClose: (v) => set({ minimizeToTrayOnClose: v }),
+      setAnomalyNotificationsEnabled: (v) => set({ anomalyNotificationsEnabled: v }),
       resetAllSettings: () =>
         set((state) => ({
           ...DEFAULT_SETTINGS,
@@ -273,6 +290,8 @@ export const useSettingsStore = create<SettingsState>()(
         panelSizes: state.panelSizes,
         defaultConflictPolicy: state.defaultConflictPolicy,
         autoUniverseOnTransfer: state.autoUniverseOnTransfer,
+        minimizeToTrayOnClose: state.minimizeToTrayOnClose,
+        anomalyNotificationsEnabled: state.anomalyNotificationsEnabled,
       }),
       merge: (persistedState, currentState) => {
         const sanitized = sanitizePersistedSettings(persistedState);

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -10,6 +10,7 @@ import {
   Globe,
   HardDriveUpload,
   History,
+  Network,
   Pencil,
   RefreshCw,
   RotateCcw,
@@ -24,10 +25,12 @@ import {
   X,
 } from 'lucide-react';
 import { LOCAL_HOST_ID } from '../types/network';
-import { satKey, sceneBuffer, starKey } from '../store/ringBuffer';
+import { satKey, sceneBuffer, starKey, type SelectedNodeRef } from '../store/ringBuffer';
+import { buildTopologyGraph } from '../store/topologyIndex';
 import { useFileTransferStore } from '../store/useFileTransferStore';
 import { usePrismStore } from '../store/usePrismStore';
 import { DeleteHostConfirmModal } from './DeleteHostConfirmModal';
+import { TopologyTab } from './TopologyTab';
 import {
   classifyIpProtection,
   formatBytesPerSec,
@@ -65,10 +68,16 @@ export function NodeInspector(): JSX.Element | null {
   const removeHost = usePrismStore((s) => s.removeHost);
   const openHostEdit = usePrismStore((s) => s.openHostEdit);
   const setHostRegisterOpen = usePrismStore((s) => s.setHostRegisterOpen);
+  const focusGalaxy = usePrismStore((s) => s.focusGalaxy);
+  const topologyFocusMode = usePrismStore((s) => s.topologyFocusMode);
+  const toggleTopologyFocusMode = usePrismStore((s) => s.toggleTopologyFocusMode);
+  const setProcessSearch = usePrismStore((s) => s.setProcessSearch);
+  const setFilterPanelOpen = usePrismStore((s) => s.setFilterPanelOpen);
   const openFileTransferForHost = useFileTransferStore((s) => s.openDrawerForHost);
 
   const isReplay = dvrMode === 'replay';
 
+  const [activeTab, setActiveTab] = useState<'overview' | 'topology'>('overview');
   const [entered, setEntered] = useState(false);
   const [armedPid, setArmedPid] = useState<number | null>(null);
   const [armedIp, setArmedIp] = useState<string | null>(null);
@@ -96,6 +105,7 @@ export function NodeInspector(): JSX.Element | null {
   useEffect(() => {
     if (!isOpen) {
       setEntered(false);
+      setActiveTab('overview');
       return;
     }
     const raf = requestAnimationFrame(() => setEntered(true));
@@ -136,9 +146,40 @@ export function NodeInspector(): JSX.Element | null {
     return () => clearInterval(intervalId);
   }, [isSelectedBlockedRemote]);
 
+  const topologyGraph = useMemo(() => {
+    if (activeTab !== 'topology' || !selectedNode) {
+      return null;
+    }
+    return buildTopologyGraph({
+      selectedNode,
+      activeHostId,
+      hosts,
+      processes,
+      remoteStars,
+      satMap: sceneBuffer.satellites,
+      starMap: sceneBuffer.remoteStars,
+      blackHoleMap: sceneBuffer.blackHoles,
+    });
+  }, [activeTab, selectedNode, activeHostId, hosts, processes, remoteStars]);
+
   if (!selectedNode) {
     return null;
   }
+
+  const handleTopologySelectNode = (node: SelectedNodeRef) => {
+    if (node.kind === 'core') {
+      const nextHostId = node.hostId ?? node.id;
+      focusGalaxy(nextHostId, { preserveSelection: true });
+      selectNode({ kind: 'core', id: nextHostId, hostId: nextHostId });
+      return;
+    }
+    selectNode(node);
+  };
+
+  const handleTopologySelectSubnet = (subnetQuery: string) => {
+    setProcessSearch(subnetQuery);
+    setFilterPanelOpen(true);
+  };
 
   const hostOsLabel = (targetHost?.os ?? 'windows') === 'linux' ? 'LINUX' : 'WIN';
   const hostOsBadgeClass =
@@ -1140,8 +1181,45 @@ export function NodeInspector(): JSX.Element | null {
         </button>
       </div>
 
+      <div className="grid grid-cols-2 gap-1.5 px-3.5 py-2 border-b border-slate-800/80 bg-slate-950/60 shrink-0">
+        <button
+          type="button"
+          onClick={() => setActiveTab('overview')}
+          className={`flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 font-mono text-[11px] font-semibold transition ${
+            activeTab === 'overview'
+              ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100 shadow-[0_0_10px_rgba(0,240,255,0.16)]'
+              : 'border-transparent bg-slate-900/50 text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+          }`}
+        >
+          <Compass className="h-3.5 w-3.5 shrink-0" />
+          <span>개요</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('topology')}
+          className={`flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 font-mono text-[11px] font-semibold transition ${
+            activeTab === 'topology'
+              ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100 shadow-[0_0_10px_rgba(0,240,255,0.16)]'
+              : 'border-transparent bg-slate-900/50 text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+          }`}
+        >
+          <Network className="h-3.5 w-3.5 shrink-0" />
+          <span>토폴로지</span>
+        </button>
+      </div>
+
       <div className="flex-1 min-h-0 overflow-y-auto cosmos-scrollbar p-3.5">
-        {renderBody()}
+        {activeTab === 'topology' && topologyGraph ? (
+          <TopologyTab
+            graph={topologyGraph}
+            focusMode={topologyFocusMode}
+            onToggleFocusMode={toggleTopologyFocusMode}
+            onSelectNode={handleTopologySelectNode}
+            onSelectSubnet={handleTopologySelectSubnet}
+          />
+        ) : (
+          renderBody()
+        )}
       </div>
 
       {confirmDeleteHostOpen && targetHost && !isLocalHost && (

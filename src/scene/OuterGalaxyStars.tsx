@@ -26,6 +26,23 @@ const _starMatrix = new THREE.Matrix4();
 const _starColor = new THREE.Color();
 const _goldCoreColor = new THREE.Color(2.45, 1.85, 0.48);
 const _goldHaloColor = new THREE.Color(1.85, 1.38, 0.34);
+const _topoParentColor = new THREE.Color('#818cf8');
+const _topoSiblingColor = new THREE.Color('#fbbf24');
+const _topoChildColor = new THREE.Color('#34d399');
+
+const _topoStarKeyCache = new Map<string, string>();
+
+function getTopoStarKey(starKeyStr: string): string {
+  let cached = _topoStarKeyCache.get(starKeyStr);
+  if (cached === undefined) {
+    cached = `star:${starKeyStr}`;
+    if (_topoStarKeyCache.size > 4096) {
+      _topoStarKeyCache.clear();
+    }
+    _topoStarKeyCache.set(starKeyStr, cached);
+  }
+  return cached;
+}
 
 function getHoveredRemoteKeySnapshot(): string | null {
   const cur = getHoverTargetSnapshot();
@@ -254,6 +271,8 @@ export function OuterGalaxyStars(): JSX.Element {
     const favSet = favoriteRemotesSetRef.current;
     const blackHoles = sceneBuffer.blackHoles;
     const hostIpToHostId = sceneBuffer.hostIpToHostId;
+    const topoHighlight = sceneBuffer.topologyHighlight;
+    const topoActive = topoHighlight.active;
 
     // Smoothly damp hover boost on current & previous hovered remote star (Zero-GC)
     const activeHoverKey =
@@ -333,12 +352,37 @@ export function OuterGalaxyStars(): JSX.Element {
         selectedProcessHostId === star.hostId &&
         hasRecentLink(selectedPid, star.ip, nowMs, star.hostId);
 
+      let topoRelation: 0 | 1 | 2 | 3 | 4 = 0; // 0=none, 1=selected, 2=parent, 3=sibling, 4=child
+      if (topoActive) {
+        const topoKey = getTopoStarKey(key);
+        if (topoHighlight.selectedKey === topoKey) {
+          topoRelation = 1;
+        } else if (topoHighlight.parentKeys.has(topoKey)) {
+          topoRelation = 2;
+        } else if (topoHighlight.siblingKeys.has(topoKey)) {
+          topoRelation = 3;
+        } else if (topoHighlight.childKeys.has(topoKey)) {
+          topoRelation = 4;
+        }
+      }
+
       let intensity = 0.85 * ttlFade * twinkle;
       let scaleMult = 1.0;
 
       if (!protocolEnabled) {
         intensity *= 0.12;
         scaleMult = 0.65;
+      } else if (topoActive) {
+        if (topoRelation === 1) {
+          intensity = 1.6 * ttlFade;
+          scaleMult = 1.55;
+        } else if (topoRelation !== 0) {
+          intensity = 1.35 * ttlFade;
+          scaleMult = 1.28;
+        } else {
+          intensity *= 0.12;
+          scaleMult = 0.72;
+        }
       } else if (sel !== null && sel.kind !== 'core') {
         if (sel.kind === 'remote') {
           if (isSelected) {
@@ -365,7 +409,7 @@ export function OuterGalaxyStars(): JSX.Element {
         }
       }
 
-      if (isFavorite && protocolEnabled) {
+      if (isFavorite && protocolEnabled && (!topoActive || topoRelation !== 0)) {
         intensity = Math.max(intensity * 1.18, 1.18 * ttlFade * twinkle);
         scaleMult = Math.min(Math.max(scaleMult, 1.18), 1.52);
       }
@@ -403,9 +447,17 @@ export function OuterGalaxyStars(): JSX.Element {
         );
       }
 
-      writeProtocolHdrColor(star.primaryProtocol, intensity, _starColor);
-      if (isFavorite && protocolEnabled) {
-        _starColor.lerp(_goldCoreColor, 0.42);
+      if (topoRelation === 2 && protocolEnabled) {
+        _starColor.copy(_topoParentColor).multiplyScalar(intensity * 1.32);
+      } else if (topoRelation === 3 && protocolEnabled) {
+        _starColor.copy(_topoSiblingColor).multiplyScalar(intensity * 1.32);
+      } else if (topoRelation === 4 && protocolEnabled) {
+        _starColor.copy(_topoChildColor).multiplyScalar(intensity * 1.32);
+      } else {
+        writeProtocolHdrColor(star.primaryProtocol, intensity, _starColor);
+        if (isFavorite && protocolEnabled && (!topoActive || topoRelation !== 0)) {
+          _starColor.lerp(_goldCoreColor, 0.42);
+        }
       }
       coreMesh.setColorAt(idx, _starColor);
 
@@ -414,7 +466,13 @@ export function OuterGalaxyStars(): JSX.Element {
       _starMatrix.compose(_starPos, _starQuat, _starScale);
       haloMesh.setMatrixAt(idx, _starMatrix);
 
-      if (isFavorite && protocolEnabled) {
+      if (topoRelation === 2 && protocolEnabled) {
+        _starColor.copy(_topoParentColor).multiplyScalar(intensity * (0.42 + hoverBoost * 0.2));
+      } else if (topoRelation === 3 && protocolEnabled) {
+        _starColor.copy(_topoSiblingColor).multiplyScalar(intensity * (0.42 + hoverBoost * 0.2));
+      } else if (topoRelation === 4 && protocolEnabled) {
+        _starColor.copy(_topoChildColor).multiplyScalar(intensity * (0.42 + hoverBoost * 0.2));
+      } else if (isFavorite && protocolEnabled && (!topoActive || topoRelation !== 0)) {
         _starColor.copy(_goldHaloColor).multiplyScalar((0.28 + hoverBoost * 0.22) * ttlFade * twinkle);
       } else {
         writeProtocolHdrColor(star.primaryProtocol, intensity * (0.32 + hoverBoost * 0.2), _starColor);

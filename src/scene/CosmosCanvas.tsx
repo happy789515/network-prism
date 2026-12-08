@@ -14,6 +14,7 @@ import { BlackHoleField } from './BlackHoleField';
 import { PacketPhotonPool } from './PacketPhotonPool';
 import { PlanetCollisionEffect } from './PlanetCollisionEffect';
 import { WarpConduit } from './WarpConduit';
+import { TopologyLinks } from './TopologyLinks';
 import { FileTransferVfx } from './FileTransferVfx';
 import { HoverTargetReticle } from './HoverTargetReticle';
 import { clearAllHoverTargets } from './hoverTargetState';
@@ -160,6 +161,7 @@ export function CosmosCanvas(): JSX.Element {
       <OuterGalaxyStars />
       <BlackHoleField />
       <WarpConduit />
+      <TopologyLinks />
       <FileTransferVfx />
       <PacketPhotonPool />
       <PlanetCollisionEffect />
