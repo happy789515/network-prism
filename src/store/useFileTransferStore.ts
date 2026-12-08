@@ -5,10 +5,15 @@ import { create } from 'zustand';
 import { LOCAL_HOST_ID } from '../types/network';
 import type {
   FileConflictPolicy,
+  LocalDirListingDto,
+  LocalDriveDto,
   RemoteDirListingDto,
   RemoteFileEntryDto,
   TransferJobDto,
+  TransferPaneSide,
   TransferStatus,
+  TransferViewMode,
+  UiConflictPolicy,
 } from '../types/fileTransfer';
 import { sceneBuffer } from './ringBuffer';
 import { usePrismStore } from './usePrismStore';
@@ -74,17 +79,415 @@ export function extractBaseName(path: string): string {
 // --- Browser-preview mock fallback (non-Tauri `pnpm dev` in Chrome) ---
 
 interface MockDirNode {
+  canonicalPath: string;
   entries: RemoteFileEntryDto[];
 }
 
-const mockFileSystems = new Map<string, Map<string, MockDirNode>>();
+const mockFileSystems = new Map<string, Map<string, { entries: RemoteFileEntryDto[] }>>();
+let mockLocalDirs: Map<string, MockDirNode> | null = null;
 let mockTransferSeq = 1;
 const mockTimers = new Map<string, ReturnType<typeof setInterval>>();
+
+const MOCK_LOCAL_HOME = 'C:\\Users\\Demo';
+const MOCK_LOCAL_DRIVES: LocalDriveDto[] = [
+  { label: 'Home', path: 'C:\\Users\\Demo', kind: 'home' },
+  { label: 'Downloads', path: 'C:\\Users\\Demo\\Downloads', kind: 'downloads' },
+  { label: 'Desktop', path: 'C:\\Users\\Demo\\Desktop', kind: 'desktop' },
+  { label: 'Documents', path: 'C:\\Users\\Demo\\Documents', kind: 'documents' },
+  { label: 'C:\\', path: 'C:\\', kind: 'drive' },
+  { label: 'D:\\', path: 'D:\\', kind: 'drive' },
+];
+
+function sortEntries(entries: RemoteFileEntryDto[]): RemoteFileEntryDto[] {
+  return [...entries].sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+    return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+  });
+}
+
+function validateEntryName(rawName: string): string {
+  const clean = rawName.trim();
+  if (!clean) {
+    throw new Error('이름을 입력하세요.');
+  }
+  if (clean === '.' || clean === '..' || /[\\/]/.test(clean)) {
+    throw new Error('이름에 경로 구분자(\\, /)나 "."/".."를 사용할 수 없습니다.');
+  }
+  return clean;
+}
+
+function normalizeMockLocalPath(rawPath?: string | null): string {
+  const trimmed = rawPath?.trim() ?? '';
+  if (!trimmed || trimmed === '~') {
+    return MOCK_LOCAL_HOME;
+  }
+  let normalized = trimmed.replace(/\//g, '\\');
+  if (/^[A-Za-z]:$/.test(normalized)) {
+    normalized = `${normalized.toUpperCase()}\\`;
+  } else if (normalized.length > 3) {
+    normalized = normalized.replace(/\\+$/, '');
+  }
+  return normalized;
+}
+
+function mockLocalKey(path: string): string {
+  return normalizeMockLocalPath(path).toLowerCase();
+}
+
+function resolveConflictFileName(
+  entries: RemoteFileEntryDto[],
+  desiredName: string,
+  policy: FileConflictPolicy,
+  caseInsensitive: boolean,
+): string {
+  const norm = (name: string) => (caseInsensitive ? name.toLowerCase() : name);
+  const existing = new Set(entries.map((e) => norm(e.name)));
+  if (policy === 'overwrite' || !existing.has(norm(desiredName))) {
+    return desiredName;
+  }
+  const dotIdx = desiredName.lastIndexOf('.');
+  const stem = dotIdx > 0 ? desiredName.slice(0, dotIdx) : desiredName;
+  const ext = dotIdx > 0 ? desiredName.slice(dotIdx) : '';
+  let counter = 1;
+  while (existing.has(norm(`${stem} (${counter})${ext}`))) {
+    counter += 1;
+  }
+  return `${stem} (${counter})${ext}`;
+}
+
+function upsertMockFileEntry(
+  entries: RemoteFileEntryDto[],
+  dirPath: string,
+  desiredName: string,
+  size: number,
+  policy: FileConflictPolicy,
+  caseInsensitive: boolean,
+): RemoteFileEntryDto[] {
+  const finalName = resolveConflictFileName(entries, desiredName, policy, caseInsensitive);
+  const norm = (name: string) => (caseInsensitive ? name.toLowerCase() : name);
+  const entry: RemoteFileEntryDto = {
+    name: finalName,
+    path: joinLocalPath(dirPath, finalName),
+    isDir: false,
+    size,
+    modifiedMs: Date.now(),
+    readonly: false,
+    permissions: '-rw-r--r--',
+  };
+  const filtered = entries.filter((e) => norm(e.name) !== norm(finalName));
+  return sortEntries([...filtered, entry]);
+}
+
+function filterSkippedExisting(
+  files: RemoteFileEntryDto[],
+  existingEntries: RemoteFileEntryDto[],
+  isWinPath: boolean,
+): { remaining: RemoteFileEntryDto[]; skippedNames: string[] } {
+  const normalizeName = (name: string) => (isWinPath ? name.toLowerCase() : name);
+  const existingNames = new Set(existingEntries.map((e) => normalizeName(e.name)));
+  const remaining: RemoteFileEntryDto[] = [];
+  const skippedNames: string[] = [];
+  for (const file of files) {
+    if (existingNames.has(normalizeName(file.name))) {
+      skippedNames.push(file.name);
+    } else {
+      remaining.push(file);
+    }
+  }
+  return { remaining, skippedNames };
+}
+
+function formatSkippedNotice(targetLabel: string, skippedNames: string[]): string {
+  const preview =
+    skippedNames.slice(0, 3).join(', ') +
+    (skippedNames.length > 3 ? ` 외 ${skippedNames.length - 3}건` : '');
+  return `${targetLabel}에 이미 존재하는 파일 ${skippedNames.length}건을 건너뛰었습니다: ${preview}`;
+}
+
+function ensureMockLocalFs(): Map<string, MockDirNode> {
+  if (mockLocalDirs) {
+    return mockLocalDirs;
+  }
+  const now = Date.now();
+  const dirs = new Map<string, MockDirNode>();
+
+  const seed = (canonicalPath: string, entries: RemoteFileEntryDto[]) => {
+    dirs.set(mockLocalKey(canonicalPath), {
+      canonicalPath,
+      entries: sortEntries(entries),
+    });
+  };
+
+  seed('C:\\', [
+    {
+      name: 'Users',
+      path: 'C:\\Users',
+      isDir: true,
+      size: 0,
+      modifiedMs: now - 86_400_000,
+      readonly: false,
+      permissions: 'drwxr-xr-x',
+    },
+    {
+      name: 'Projects',
+      path: 'C:\\Projects',
+      isDir: true,
+      size: 0,
+      modifiedMs: now - 3_600_000,
+      readonly: false,
+      permissions: 'drwxr-xr-x',
+    },
+    {
+      name: 'pagefile.sys',
+      path: 'C:\\pagefile.sys',
+      isDir: false,
+      size: 2_147_483_648,
+      modifiedMs: now - 1_200_000,
+      readonly: true,
+      permissions: '-r--r--r--',
+    },
+  ]);
+
+  seed('C:\\Projects', [
+    {
+      name: 'network-prism-build.log',
+      path: 'C:\\Projects\\network-prism-build.log',
+      isDir: false,
+      size: 98_420,
+      modifiedMs: now - 120_000,
+      readonly: false,
+      permissions: '-rw-r--r--',
+    },
+  ]);
+
+  seed('C:\\Users', [
+    {
+      name: 'Demo',
+      path: 'C:\\Users\\Demo',
+      isDir: true,
+      size: 0,
+      modifiedMs: now - 86_400_000,
+      readonly: false,
+      permissions: 'drwxr-xr-x',
+    },
+  ]);
+
+  seed('C:\\Users\\Demo', [
+    {
+      name: 'Desktop',
+      path: 'C:\\Users\\Demo\\Desktop',
+      isDir: true,
+      size: 0,
+      modifiedMs: now - 600_000,
+      readonly: false,
+      permissions: 'drwxr-xr-x',
+    },
+    {
+      name: 'Documents',
+      path: 'C:\\Users\\Demo\\Documents',
+      isDir: true,
+      size: 0,
+      modifiedMs: now - 1_800_000,
+      readonly: false,
+      permissions: 'drwxr-xr-x',
+    },
+    {
+      name: 'Downloads',
+      path: 'C:\\Users\\Demo\\Downloads',
+      isDir: true,
+      size: 0,
+      modifiedMs: now - 180_000,
+      readonly: false,
+      permissions: 'drwxr-xr-x',
+    },
+    {
+      name: 'network-prism-notes.txt',
+      path: 'C:\\Users\\Demo\\network-prism-notes.txt',
+      isDir: false,
+      size: 4_210,
+      modifiedMs: now - 900_000,
+      readonly: false,
+      permissions: '-rw-r--r--',
+    },
+    {
+      name: 'ssh-fingerprint.pub',
+      path: 'C:\\Users\\Demo\\ssh-fingerprint.pub',
+      isDir: false,
+      size: 742,
+      modifiedMs: now - 7_200_000,
+      readonly: true,
+      permissions: '-r--r--r--',
+    },
+  ]);
+
+  seed('C:\\Users\\Demo\\Downloads', [
+    {
+      name: 'NetworkPrism',
+      path: 'C:\\Users\\Demo\\Downloads\\NetworkPrism',
+      isDir: true,
+      size: 0,
+      modifiedMs: now - 300_000,
+      readonly: false,
+      permissions: 'drwxr-xr-x',
+    },
+    {
+      name: 'prism-installer-0.1.1.exe',
+      path: 'C:\\Users\\Demo\\Downloads\\prism-installer-0.1.1.exe',
+      isDir: false,
+      size: 36_840_960,
+      modifiedMs: now - 450_000,
+      readonly: false,
+      permissions: '-rw-r--r--',
+    },
+    {
+      name: 'packet-capture-sample.pcapng',
+      path: 'C:\\Users\\Demo\\Downloads\\packet-capture-sample.pcapng',
+      isDir: false,
+      size: 8_192_000,
+      modifiedMs: now - 2_400_000,
+      readonly: false,
+      permissions: '-rw-r--r--',
+    },
+  ]);
+
+  seed('C:\\Users\\Demo\\Downloads\\NetworkPrism', [
+    {
+      name: 'transfer-guide.txt',
+      path: 'C:\\Users\\Demo\\Downloads\\NetworkPrism\\transfer-guide.txt',
+      isDir: false,
+      size: 1_280,
+      modifiedMs: now - 300_000,
+      readonly: false,
+      permissions: '-rw-r--r--',
+    },
+  ]);
+
+  seed('C:\\Users\\Demo\\Desktop', [
+    {
+      name: 'deploy-checklist.md',
+      path: 'C:\\Users\\Demo\\Desktop\\deploy-checklist.md',
+      isDir: false,
+      size: 2_840,
+      modifiedMs: now - 60_000,
+      readonly: false,
+      permissions: '-rw-r--r--',
+    },
+    {
+      name: 'telemetry-snapshot.json',
+      path: 'C:\\Users\\Demo\\Desktop\\telemetry-snapshot.json',
+      isDir: false,
+      size: 194_560,
+      modifiedMs: now - 540_000,
+      readonly: false,
+      permissions: '-rw-r--r--',
+    },
+  ]);
+
+  seed('C:\\Users\\Demo\\Documents', [
+    {
+      name: 'Specs',
+      path: 'C:\\Users\\Demo\\Documents\\Specs',
+      isDir: true,
+      size: 0,
+      modifiedMs: now - 1_400_000,
+      readonly: false,
+      permissions: 'drwxr-xr-x',
+    },
+    {
+      name: 'cosmos-architecture.pdf',
+      path: 'C:\\Users\\Demo\\Documents\\cosmos-architecture.pdf',
+      isDir: false,
+      size: 3_420_100,
+      modifiedMs: now - 3_200_000,
+      readonly: false,
+      permissions: '-rw-r--r--',
+    },
+    {
+      name: 'server-inventory.csv',
+      path: 'C:\\Users\\Demo\\Documents\\server-inventory.csv',
+      isDir: false,
+      size: 12_480,
+      modifiedMs: now - 5_400_000,
+      readonly: false,
+      permissions: '-rw-r--r--',
+    },
+  ]);
+
+  seed('C:\\Users\\Demo\\Documents\\Specs', [
+    {
+      name: 'issue-7-commander.md',
+      path: 'C:\\Users\\Demo\\Documents\\Specs\\issue-7-commander.md',
+      isDir: false,
+      size: 6_144,
+      modifiedMs: now - 1_400_000,
+      readonly: false,
+      permissions: '-rw-r--r--',
+    },
+  ]);
+
+  seed('D:\\', [
+    {
+      name: 'Backups',
+      path: 'D:\\Backups',
+      isDir: true,
+      size: 0,
+      modifiedMs: now - 14_400_000,
+      readonly: false,
+      permissions: 'drwxr-xr-x',
+    },
+    {
+      name: 'archive-2026-12.zip',
+      path: 'D:\\archive-2026-12.zip',
+      isDir: false,
+      size: 124_518_400,
+      modifiedMs: now - 28_800_000,
+      readonly: false,
+      permissions: '-rw-r--r--',
+    },
+  ]);
+
+  seed('D:\\Backups', [
+    {
+      name: 'prism-state-backup.tar.gz',
+      path: 'D:\\Backups\\prism-state-backup.tar.gz',
+      isDir: false,
+      size: 45_088_768,
+      modifiedMs: now - 14_400_000,
+      readonly: false,
+      permissions: '-rw-r--r--',
+    },
+  ]);
+
+  mockLocalDirs = dirs;
+  return dirs;
+}
+
+function ensureMockLocalDirNode(dirPath: string): MockDirNode {
+  const dirs = ensureMockLocalFs();
+  const canonical = normalizeMockLocalPath(dirPath);
+  const key = mockLocalKey(canonical);
+  const existing = dirs.get(key);
+  if (existing) return existing;
+  const created: MockDirNode = { canonicalPath: canonical, entries: [] };
+  dirs.set(key, created);
+  return created;
+}
+
+function findMockLocalFileSize(localPath: string): number | null {
+  const dirs = ensureMockLocalFs();
+  const parent = getParentLocalDir(localPath);
+  if (!parent) return null;
+  const node = dirs.get(mockLocalKey(parent));
+  if (!node) return null;
+  const target = mockLocalKey(localPath);
+  const match = node.entries.find((e) => mockLocalKey(e.path) === target && !e.isDir);
+  return match ? match.size : null;
+}
 
 function ensureMockHostFs(hostId: string): {
   root: string;
   sep: '/' | '\\';
-  dirs: Map<string, MockDirNode>;
+  dirs: Map<string, { entries: RemoteFileEntryDto[] }>;
 } {
   const hosts = usePrismStore.getState().hosts;
   const host = hosts.find((h) => h.hostId === hostId);
@@ -267,6 +670,7 @@ function ensureMockHostFs(hostId: string): {
 
 let listenerInitialized = false;
 let unlistenProgress: UnlistenFn | null = null;
+let localListingRequestSeq = 0;
 const lastUiFlushByTransfer = new Map<string, number>();
 const pendingJobsToFlush = new Map<string, TransferJobDto>();
 let flushTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -288,6 +692,7 @@ function flushPendingJobsToStore(): void {
     let orderChanged = false;
     let completedToast = state.lastCompletedTransfer;
     let shouldRefreshHostDir = false;
+    let shouldRefreshLocalDir = false;
 
     for (const job of batch) {
       const prev = nextTransfers[job.transferId];
@@ -311,12 +716,20 @@ function flushPendingJobsToStore(): void {
         ) {
           shouldRefreshHostDir = true;
         }
+        if (job.direction === 'download' && state.drawerOpen) {
+          shouldRefreshLocalDir = true;
+        }
       }
     }
 
     if (shouldRefreshHostDir) {
       queueMicrotask(() => {
         void useFileTransferStore.getState().refreshCurrentDir();
+      });
+    }
+    if (shouldRefreshLocalDir) {
+      queueMicrotask(() => {
+        void useFileTransferStore.getState().refreshLocalDir();
       });
     }
 
@@ -362,7 +775,14 @@ export interface FileTransferStoreState {
   currentListing: RemoteDirListingDto | null;
   listingLoading: boolean;
   listingError: string | null;
+  localListing: LocalDirListingDto | null;
+  localLoading: boolean;
+  localError: string | null;
+  viewMode: TransferViewMode;
+  activePane: TransferPaneSide;
   conflictPolicy: FileConflictPolicy;
+  uiConflictPolicy: UiConflictPolicy;
+  skippedNotice: string | null;
   lastDownloadDir: string | null;
   transfers: Record<string, TransferJobDto>;
   transferOrder: string[];
@@ -373,7 +793,11 @@ export interface FileTransferStoreState {
   openDrawerForHost: (hostId?: string | null) => Promise<void>;
   closeDrawer: () => void;
   setDrawerMinimized: (minimized: boolean) => void;
+  setViewMode: (mode: TransferViewMode) => void;
+  setActivePane: (pane: TransferPaneSide) => void;
   setConflictPolicy: (policy: FileConflictPolicy) => void;
+  setUiConflictPolicy: (policy: UiConflictPolicy) => void;
+  clearSkippedNotice: () => void;
   clearActionError: () => void;
   clearCompletedToast: () => void;
 
@@ -381,10 +805,26 @@ export interface FileTransferStoreState {
   refreshCurrentDir: () => Promise<void>;
   createFolder: (hostId: string, parentPath: string, name: string) => Promise<RemoteFileEntryDto>;
 
+  loadLocalDir: (path?: string | null) => Promise<void>;
+  refreshLocalDir: () => Promise<void>;
+  createLocalFolder: (parentPath: string, name: string) => Promise<RemoteFileEntryDto>;
+  renameLocalEntry: (path: string, newName: string) => Promise<RemoteFileEntryDto>;
+  deleteLocalEntry: (path: string) => Promise<void>;
+
   pickAndUploadFiles: (hostId: string, remoteDir: string) => Promise<void>;
   uploadLocalPaths: (hostId: string, localPaths: string[], remoteDir: string) => Promise<void>;
+  uploadSelectedLocalFiles: (
+    hostId: string,
+    entries: RemoteFileEntryDto[],
+    remoteDir: string,
+  ) => Promise<void>;
   downloadFile: (hostId: string, entry: RemoteFileEntryDto) => Promise<void>;
   downloadFiles: (hostId: string, entries: RemoteFileEntryDto[]) => Promise<void>;
+  downloadRemoteFilesToDir: (
+    hostId: string,
+    entries: RemoteFileEntryDto[],
+    localDir: string,
+  ) => Promise<void>;
   cancelTransfer: (transferId: string) => Promise<void>;
   retryTransfer: (job: TransferJobDto) => Promise<void>;
   dismissTransfer: (transferId: string) => void;
@@ -457,7 +897,8 @@ function startMockBrowserTransfer(params: {
   const stepBytes = Math.max(65_536, Math.round(initialJob.totalBytes / 24));
   let transferred = 0;
   const timer = setInterval(() => {
-    const current = useFileTransferStore.getState().transfers[transferId];
+    const state = useFileTransferStore.getState();
+    const current = state.transfers[transferId];
     if (!current || current.status === 'cancelled' || current.status === 'failed') {
       clearInterval(timer);
       mockTimers.delete(transferId);
@@ -467,6 +908,38 @@ function startMockBrowserTransfer(params: {
     const speed = stepBytes * 10;
     const remBytes = Math.max(0, initialJob.totalBytes - transferred);
     const done = transferred >= initialJob.totalBytes;
+
+    if (done) {
+      if (params.direction === 'download') {
+        const targetLocalDir = getParentLocalDir(params.localPath) ?? MOCK_LOCAL_HOME;
+        const localNode = ensureMockLocalDirNode(targetLocalDir);
+        localNode.entries = upsertMockFileEntry(
+          localNode.entries,
+          localNode.canonicalPath,
+          params.fileName,
+          initialJob.totalBytes,
+          state.conflictPolicy,
+          true,
+        );
+      } else {
+        const targetRemoteDir = getParentLocalDir(params.remotePath);
+        if (targetRemoteDir) {
+          const { dirs } = ensureMockHostFs(params.hostId);
+          const remoteNode = dirs.get(targetRemoteDir);
+          if (remoteNode) {
+            const isWinRemote = targetRemoteDir.includes('\\') || /^[A-Za-z]:/.test(targetRemoteDir);
+            remoteNode.entries = upsertMockFileEntry(
+              remoteNode.entries,
+              targetRemoteDir,
+              params.fileName,
+              initialJob.totalBytes,
+              state.conflictPolicy,
+              isWinRemote,
+            );
+          }
+        }
+      }
+    }
 
     ingestTransferProgress({
       ...initialJob,
@@ -488,6 +961,8 @@ function startMockBrowserTransfer(params: {
   return initialJob;
 }
 
+const initialConflictPolicy = useSettingsStore.getState().defaultConflictPolicy;
+
 export const useFileTransferStore = create<FileTransferStoreState>((set, get) => ({
   drawerOpen: false,
   drawerMinimized: false,
@@ -495,7 +970,14 @@ export const useFileTransferStore = create<FileTransferStoreState>((set, get) =>
   currentListing: null,
   listingLoading: false,
   listingError: null,
-  conflictPolicy: useSettingsStore.getState().defaultConflictPolicy,
+  localListing: null,
+  localLoading: false,
+  localError: null,
+  viewMode: 'dual',
+  activePane: 'local',
+  conflictPolicy: initialConflictPolicy,
+  uiConflictPolicy: initialConflictPolicy,
+  skippedNotice: null,
   lastDownloadDir: null,
   transfers: {},
   transferOrder: [],
@@ -543,16 +1025,23 @@ export const useFileTransferStore = create<FileTransferStoreState>((set, get) =>
       ...(hostChanged ? { currentListing: null } : {}),
     });
 
-    if (!resolved) {
-      return;
+    const tasks: Promise<void>[] = [];
+    if (!get().localListing) {
+      tasks.push(get().loadLocalDir(get().lastDownloadDir ?? null));
     }
 
-    const existingListing = get().currentListing;
-    const targetPath =
-      !hostChanged && existingListing && existingListing.hostId === resolved
-        ? existingListing.currentPath
-        : null;
-    await get().loadDir(resolved, targetPath);
+    if (resolved) {
+      const existingListing = get().currentListing;
+      const targetPath =
+        !hostChanged && existingListing && existingListing.hostId === resolved
+          ? existingListing.currentPath
+          : null;
+      tasks.push(get().loadDir(resolved, targetPath));
+    }
+
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
   },
 
   closeDrawer: () => {
@@ -563,8 +1052,28 @@ export const useFileTransferStore = create<FileTransferStoreState>((set, get) =>
     set({ drawerMinimized: minimized });
   },
 
+  setViewMode: (mode) => {
+    set({ viewMode: mode });
+  },
+
+  setActivePane: (pane) => {
+    set({ activePane: pane });
+  },
+
   setConflictPolicy: (policy) => {
-    set({ conflictPolicy: policy });
+    set({ conflictPolicy: policy, uiConflictPolicy: policy });
+  },
+
+  setUiConflictPolicy: (policy) => {
+    set((state) => ({
+      uiConflictPolicy: policy,
+      conflictPolicy:
+        policy === 'overwrite' || policy === 'rename' ? policy : state.conflictPolicy,
+    }));
+  },
+
+  clearSkippedNotice: () => {
+    set({ skippedNotice: null });
   },
 
   clearActionError: () => {
@@ -677,6 +1186,223 @@ export const useFileTransferStore = create<FileTransferStoreState>((set, get) =>
     return created;
   },
 
+  loadLocalDir: async (path) => {
+    const requestId = ++localListingRequestSeq;
+    set({
+      localLoading: true,
+      localError: null,
+    });
+
+    if (!isTauriRuntime()) {
+      const dirs = ensureMockLocalFs();
+      const targetPath = normalizeMockLocalPath(path);
+      const key = mockLocalKey(targetPath);
+      const node = dirs.get(key);
+      if (requestId !== localListingRequestSeq) return;
+      if (!node) {
+        set({
+          localLoading: false,
+          localError: `로컬 폴더를 찾을 수 없습니다: ${targetPath}`,
+        });
+        return;
+      }
+      const parent = getParentLocalDir(node.canonicalPath);
+      set({
+        localListing: {
+          currentPath: node.canonicalPath,
+          parentPath: parent && dirs.has(mockLocalKey(parent)) ? parent : null,
+          separator: '\\',
+          drives: [...MOCK_LOCAL_DRIVES],
+          entries: sortEntries(node.entries),
+        },
+        localLoading: false,
+        localError: null,
+      });
+      return;
+    }
+
+    try {
+      const listing = await invoke<LocalDirListingDto>('list_local_dir', {
+        path: path ?? null,
+      });
+      if (requestId !== localListingRequestSeq) return;
+      set({
+        localListing: listing,
+        localLoading: false,
+        localError: null,
+      });
+    } catch (err) {
+      if (requestId !== localListingRequestSeq) return;
+      set({
+        localLoading: false,
+        localError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  refreshLocalDir: async () => {
+    const currentPath = get().localListing?.currentPath ?? null;
+    await get().loadLocalDir(currentPath);
+  },
+
+  createLocalFolder: async (parentPath, name) => {
+    const cleanName = validateEntryName(name);
+
+    if (!isTauriRuntime()) {
+      const dirs = ensureMockLocalFs();
+      const parentCanonical = normalizeMockLocalPath(parentPath);
+      const parentKey = mockLocalKey(parentCanonical);
+      const parentNode = dirs.get(parentKey);
+      if (!parentNode) {
+        throw new Error(`상위 폴더를 찾을 수 없습니다: ${parentCanonical}`);
+      }
+      const newPath = joinLocalPath(parentNode.canonicalPath, cleanName);
+      const newKey = mockLocalKey(newPath);
+      if (parentNode.entries.some((e) => mockLocalKey(e.path) === newKey)) {
+        throw new Error(`이미 존재하는 항목입니다: ${cleanName}`);
+      }
+      const entry: RemoteFileEntryDto = {
+        name: cleanName,
+        path: newPath,
+        isDir: true,
+        size: 0,
+        modifiedMs: Date.now(),
+        readonly: false,
+        permissions: 'drwxr-xr-x',
+      };
+      parentNode.entries = sortEntries([...parentNode.entries, entry]);
+      if (!dirs.has(newKey)) {
+        dirs.set(newKey, { canonicalPath: newPath, entries: [] });
+      }
+      await get().loadLocalDir(parentNode.canonicalPath);
+      return entry;
+    }
+
+    const created = await invoke<RemoteFileEntryDto>('create_local_dir', {
+      parentPath,
+      name: cleanName,
+    });
+    await get().refreshLocalDir();
+    return created;
+  },
+
+  renameLocalEntry: async (path, newName) => {
+    const cleanName = validateEntryName(newName);
+
+    if (!isTauriRuntime()) {
+      const dirs = ensureMockLocalFs();
+      const targetCanonical = normalizeMockLocalPath(path);
+      const targetKey = mockLocalKey(targetCanonical);
+      if (/^[a-z]:\\$/i.test(targetCanonical) || targetKey === mockLocalKey(MOCK_LOCAL_HOME)) {
+        throw new Error('루트 디렉터리 또는 사용자 홈 폴더 이름은 변경할 수 없습니다.');
+      }
+      const parentPath = getParentLocalDir(targetCanonical);
+      if (!parentPath) {
+        throw new Error('상위 폴더를 찾을 수 없습니다.');
+      }
+      const parentNode = dirs.get(mockLocalKey(parentPath));
+      if (!parentNode) {
+        throw new Error('상위 폴더를 찾을 수 없습니다.');
+      }
+      const existingEntry = parentNode.entries.find((e) => mockLocalKey(e.path) === targetKey);
+      if (!existingEntry) {
+        throw new Error('이름을 변경할 항목을 찾을 수 없습니다.');
+      }
+      const newPath = joinLocalPath(parentNode.canonicalPath, cleanName);
+      const newKey = mockLocalKey(newPath);
+      if (
+        newKey !== targetKey &&
+        parentNode.entries.some((e) => mockLocalKey(e.path) === newKey)
+      ) {
+        throw new Error(`이미 같은 이름의 항목이 존재합니다: ${cleanName}`);
+      }
+
+      const updatedEntry: RemoteFileEntryDto = {
+        ...existingEntry,
+        name: cleanName,
+        path: newPath,
+        modifiedMs: Date.now(),
+      };
+      parentNode.entries = sortEntries(
+        parentNode.entries.map((e) => (mockLocalKey(e.path) === targetKey ? updatedEntry : e)),
+      );
+
+      if (existingEntry.isDir) {
+        const oldPrefix = existingEntry.path;
+        const affectedKeys = Array.from(dirs.keys()).filter(
+          (k) => k === targetKey || k.startsWith(`${targetKey}\\`),
+        );
+        const movedNodes: Array<[string, MockDirNode]> = [];
+        for (const k of affectedKeys) {
+          const node = dirs.get(k);
+          if (!node) continue;
+          dirs.delete(k);
+          const nextCanonical = `${newPath}${node.canonicalPath.slice(oldPrefix.length)}`;
+          const nextEntries = node.entries.map((child) => ({
+            ...child,
+            path: `${newPath}${child.path.slice(oldPrefix.length)}`,
+          }));
+          movedNodes.push([
+            mockLocalKey(nextCanonical),
+            { canonicalPath: nextCanonical, entries: nextEntries },
+          ]);
+        }
+        for (const [k, node] of movedNodes) {
+          dirs.set(k, node);
+        }
+      }
+
+      await get().refreshLocalDir();
+      return updatedEntry;
+    }
+
+    const renamed = await invoke<RemoteFileEntryDto>('rename_local_entry', {
+      path,
+      newName: cleanName,
+    });
+    await get().refreshLocalDir();
+    return renamed;
+  },
+
+  deleteLocalEntry: async (path) => {
+    if (!isTauriRuntime()) {
+      const dirs = ensureMockLocalFs();
+      const targetCanonical = normalizeMockLocalPath(path);
+      const targetKey = mockLocalKey(targetCanonical);
+      if (
+        !targetCanonical ||
+        /^[a-z]:\\$/i.test(targetCanonical) ||
+        targetKey === mockLocalKey(MOCK_LOCAL_HOME)
+      ) {
+        throw new Error('루트 디렉터리 또는 사용자 홈 폴더는 삭제할 수 없습니다.');
+      }
+      const parentPath = getParentLocalDir(targetCanonical);
+      if (!parentPath) {
+        throw new Error('상위 폴더를 찾을 수 없습니다.');
+      }
+      const parentNode = dirs.get(mockLocalKey(parentPath));
+      const existingEntry = parentNode?.entries.find((e) => mockLocalKey(e.path) === targetKey);
+      if (!parentNode || !existingEntry) {
+        throw new Error('삭제할 항목을 찾을 수 없습니다.');
+      }
+      parentNode.entries = parentNode.entries.filter((e) => mockLocalKey(e.path) !== targetKey);
+
+      if (existingEntry.isDir) {
+        for (const k of Array.from(dirs.keys())) {
+          if (k === targetKey || k.startsWith(`${targetKey}\\`)) {
+            dirs.delete(k);
+          }
+        }
+      }
+
+      await get().refreshLocalDir();
+      return;
+    }
+
+    await invoke('delete_local_entry', { path });
+    await get().refreshLocalDir();
+  },
+
   pickAndUploadFiles: async (hostId, remoteDir) => {
     set({ actionError: null });
 
@@ -686,7 +1412,7 @@ export const useFileTransferStore = create<FileTransferStoreState>((set, get) =>
       const remotePath = remoteDir.endsWith(sep)
         ? `${remoteDir}${sampleName}`
         : `${remoteDir}${sep}${sampleName}`;
-      const job = startMockBrowserTransfer({
+      startMockBrowserTransfer({
         hostId,
         direction: 'upload',
         fileName: sampleName,
@@ -694,19 +1420,6 @@ export const useFileTransferStore = create<FileTransferStoreState>((set, get) =>
         remotePath,
         totalBytes: 16_777_216,
       });
-      const { dirs } = ensureMockHostFs(hostId);
-      const dirNode = dirs.get(remoteDir);
-      if (dirNode) {
-        dirNode.entries.push({
-          name: sampleName,
-          path: remotePath,
-          isDir: false,
-          size: job.totalBytes,
-          modifiedMs: Date.now(),
-          readonly: false,
-          permissions: '-rw-r--r--',
-        });
-      }
       return;
     }
 
@@ -739,13 +1452,14 @@ export const useFileTransferStore = create<FileTransferStoreState>((set, get) =>
         const remotePath = remoteDir.endsWith(sep)
           ? `${remoteDir}${name}`
           : `${remoteDir}${sep}${name}`;
+        const mockSize = findMockLocalFileSize(lp) ?? 24_576_000;
         startMockBrowserTransfer({
           hostId,
           direction: 'upload',
           fileName: name,
           localPath: lp,
           remotePath,
-          totalBytes: 24_576_000,
+          totalBytes: mockSize,
         });
       }
       return;
@@ -771,6 +1485,36 @@ export const useFileTransferStore = create<FileTransferStoreState>((set, get) =>
     if (errors.length > 0) {
       set({ actionError: errors.join(' · ') });
     }
+  },
+
+  uploadSelectedLocalFiles: async (hostId, entries, remoteDir) => {
+    const files = entries.filter((e) => !e.isDir);
+    if (files.length === 0) return;
+
+    set({ actionError: null, skippedNotice: null });
+    const { uiConflictPolicy, currentListing } = get();
+
+    let remaining = files;
+    if (
+      uiConflictPolicy === 'skip' &&
+      currentListing &&
+      currentListing.hostId === hostId &&
+      normalizeDirCompare(currentListing.currentPath) === normalizeDirCompare(remoteDir)
+    ) {
+      const isWinRemote = currentListing.separator === '\\' || /^[A-Za-z]:/.test(remoteDir);
+      const filtered = filterSkippedExisting(files, currentListing.entries, isWinRemote);
+      remaining = filtered.remaining;
+      if (filtered.skippedNames.length > 0) {
+        set({ skippedNotice: formatSkippedNotice('원격 폴더', filtered.skippedNames) });
+      }
+    }
+
+    if (remaining.length === 0) return;
+    await get().uploadLocalPaths(
+      hostId,
+      remaining.map((e) => e.path),
+      remoteDir,
+    );
   },
 
   downloadFile: async (hostId, entry) => {
@@ -903,6 +1647,65 @@ export const useFileTransferStore = create<FileTransferStoreState>((set, get) =>
     }
   },
 
+  downloadRemoteFilesToDir: async (hostId, entries, localDir) => {
+    const files = entries.filter((e) => !e.isDir);
+    if (files.length === 0) return;
+
+    set({ actionError: null, skippedNotice: null });
+    const { uiConflictPolicy, conflictPolicy, localListing } = get();
+
+    let remaining = files;
+    if (
+      uiConflictPolicy === 'skip' &&
+      localListing &&
+      normalizeDirCompare(localListing.currentPath) === normalizeDirCompare(localDir)
+    ) {
+      const isWinLocal = localListing.separator === '\\' || /^[A-Za-z]:/.test(localDir);
+      const filtered = filterSkippedExisting(files, localListing.entries, isWinLocal);
+      remaining = filtered.remaining;
+      if (filtered.skippedNames.length > 0) {
+        set({ skippedNotice: formatSkippedNotice('내 PC 폴더', filtered.skippedNames) });
+      }
+    }
+
+    if (remaining.length === 0) return;
+
+    set({ lastDownloadDir: localDir });
+
+    if (!isTauriRuntime()) {
+      for (const entry of remaining) {
+        startMockBrowserTransfer({
+          hostId,
+          direction: 'download',
+          fileName: entry.name,
+          localPath: joinLocalPath(localDir, entry.name),
+          remotePath: entry.path,
+          totalBytes: Math.max(4096, entry.size),
+        });
+      }
+      return;
+    }
+
+    const errors: string[] = [];
+    for (const entry of remaining) {
+      try {
+        const job = await invoke<TransferJobDto>('start_file_download', {
+          hostId,
+          remotePath: entry.path,
+          localSavePath: joinLocalPath(localDir, entry.name),
+          conflictPolicy,
+        });
+        maybeSwitchToUniverseOnTransfer();
+        ingestTransferProgress(job);
+      } catch (err) {
+        errors.push(`${entry.name}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (errors.length > 0) {
+      set({ actionError: errors.join(' · ') });
+    }
+  },
+
   cancelTransfer: async (transferId) => {
     if (!isTauriRuntime()) {
       const timer = mockTimers.get(transferId);
@@ -1028,12 +1831,15 @@ export function cleanupTransferListener(): void {
   listenerInitialized = false;
 }
 
-// Keep runtime conflictPolicy synced when the user updates defaultConflictPolicy in Settings
-// (or resets settings to defaults).
+// Keep runtime conflictPolicy & uiConflictPolicy synced when the user updates
+// defaultConflictPolicy in Settings (or resets settings to defaults).
 let lastDefaultConflictPolicy = useSettingsStore.getState().defaultConflictPolicy;
 useSettingsStore.subscribe((state) => {
   if (state.defaultConflictPolicy !== lastDefaultConflictPolicy) {
     lastDefaultConflictPolicy = state.defaultConflictPolicy;
-    useFileTransferStore.setState({ conflictPolicy: state.defaultConflictPolicy });
+    useFileTransferStore.setState({
+      conflictPolicy: state.defaultConflictPolicy,
+      uiConflictPolicy: state.defaultConflictPolicy,
+    });
   }
 });

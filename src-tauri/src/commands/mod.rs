@@ -11,8 +11,8 @@ use crate::hub::HostHub;
 use crate::mapper::{HostResolver, ProcessMapper};
 use crate::models::{
     now_epoch_ms, BlockIpResultDto, BlockedIpDto, CaptureHealth, CaptureMode, CaptureStatusDto,
-    FileConflictPolicy, HostInfoDto, KillProcessResultDto, PacketTickBatch, ProtocolKind,
-    RawPacketMeta, RegisterHostRequestDto, RemoteDirListingDto, RemoteFileEntryDto,
+    FileConflictPolicy, HostInfoDto, KillProcessResultDto, LocalDirListingDto, PacketTickBatch,
+    ProtocolKind, RawPacketMeta, RegisterHostRequestDto, RemoteDirListingDto, RemoteFileEntryDto,
     SimulationPreset, TransferJobDto, UpdateHostRequestDto, LOCAL_HOST_ID,
 };
 use crate::transfer::TransferManager;
@@ -1051,6 +1051,44 @@ pub async fn create_remote_dir(
         .transfer
         .create_remote_dir(&state.hub, &host_id, parent_path, name)
         .await
+}
+
+#[tauri::command]
+pub async fn list_local_dir(path: Option<String>) -> Result<LocalDirListingDto, String> {
+    tokio::task::spawn_blocking(move || crate::transfer::local_fs::list_local_dir(path.as_deref()))
+        .await
+        .map_err(|e| format!("로컬 디렉터리 조회 실행 실패: {e}"))?
+}
+
+#[tauri::command]
+pub async fn create_local_dir(
+    parent_path: String,
+    name: String,
+) -> Result<RemoteFileEntryDto, String> {
+    tokio::task::spawn_blocking(move || {
+        crate::transfer::local_fs::create_local_dir(&parent_path, &name)
+    })
+    .await
+    .map_err(|e| format!("로컬 폴더 생성 실행 실패: {e}"))?
+}
+
+#[tauri::command]
+pub async fn rename_local_entry(
+    path: String,
+    new_name: String,
+) -> Result<RemoteFileEntryDto, String> {
+    tokio::task::spawn_blocking(move || {
+        crate::transfer::local_fs::rename_local_entry(&path, &new_name)
+    })
+    .await
+    .map_err(|e| format!("로컬 항목 이름 변경 실행 실패: {e}"))?
+}
+
+#[tauri::command]
+pub async fn delete_local_entry(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || crate::transfer::local_fs::delete_local_entry(&path))
+        .await
+        .map_err(|e| format!("로컬 항목 삭제 실행 실패: {e}"))?
 }
 
 #[tauri::command]

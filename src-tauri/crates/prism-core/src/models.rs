@@ -402,6 +402,24 @@ pub struct RemoteDirListingDto {
     pub entries: Vec<RemoteFileEntryDto>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDriveDto {
+    pub label: String,
+    pub path: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDirListingDto {
+    pub current_path: String,
+    pub parent_path: Option<String>,
+    pub separator: String,
+    pub drives: Vec<LocalDriveDto>,
+    pub entries: Vec<RemoteFileEntryDto>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferJobDto {
@@ -820,5 +838,43 @@ mod tests {
         ] {
             assert!(jval.get(key).is_some(), "missing camelCase key {key}");
         }
+    }
+
+    #[test]
+    fn local_drive_and_dir_listing_dtos_serialize_camel_case() {
+        let drive = LocalDriveDto {
+            label: "C:\\".to_string(),
+            path: "C:\\".to_string(),
+            kind: "drive".to_string(),
+        };
+        let dval = serde_json::to_value(&drive).unwrap();
+        assert_eq!(dval["label"], "C:\\");
+        assert_eq!(dval["path"], "C:\\");
+        assert_eq!(dval["kind"], "drive");
+
+        let listing = LocalDirListingDto {
+            current_path: "C:\\Users\\Demo".to_string(),
+            parent_path: Some("C:\\Users".to_string()),
+            separator: "\\".to_string(),
+            drives: vec![drive],
+            entries: vec![RemoteFileEntryDto {
+                name: "notes.txt".to_string(),
+                path: "C:\\Users\\Demo\\notes.txt".to_string(),
+                is_dir: false,
+                size: 128,
+                modified_ms: Some(1_700_000_000_000),
+                readonly: false,
+                permissions: Some("rw-".to_string()),
+            }],
+        };
+        let lval = serde_json::to_value(&listing).unwrap();
+        assert_eq!(lval["currentPath"], "C:\\Users\\Demo");
+        assert_eq!(lval["parentPath"], "C:\\Users");
+        assert_eq!(lval["separator"], "\\");
+        assert!(lval.get("current_path").is_none());
+        assert!(lval.get("parent_path").is_none());
+        assert_eq!(lval["drives"][0]["kind"], "drive");
+        assert_eq!(lval["entries"][0]["isDir"], false);
+        assert_eq!(lval["entries"][0]["modifiedMs"], 1_700_000_000_000u64);
     }
 }

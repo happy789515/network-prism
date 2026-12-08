@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod demo_fs;
+pub mod local_fs;
 pub mod sftp;
 
 use crate::capture::CancelSignal;

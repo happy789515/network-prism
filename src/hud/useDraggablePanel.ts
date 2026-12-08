@@ -48,9 +48,9 @@ export const DEFAULT_PANEL_BOUNDS: Record<DraggablePanelId, PanelSizeBounds> = {
     minHeight: 220,
   },
   fileTransferDrawer: {
-    minWidth: 360,
-    maxWidth: 860,
-    minHeight: 300,
+    minWidth: 420,
+    maxWidth: 1320,
+    minHeight: 360,
   },
 };
 

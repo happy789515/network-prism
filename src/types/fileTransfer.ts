@@ -12,6 +12,28 @@ export type TransferStatus =
 
 export type FileConflictPolicy = 'overwrite' | 'rename';
 
+export type LocalDriveKind = 'drive' | 'home' | 'downloads' | 'desktop' | 'documents';
+
+export interface LocalDriveDto {
+  label: string;
+  path: string;
+  kind: LocalDriveKind;
+}
+
+export interface LocalDirListingDto {
+  currentPath: string;
+  parentPath: string | null;
+  separator: '/' | '\\';
+  drives: LocalDriveDto[];
+  entries: RemoteFileEntryDto[];
+}
+
+export type TransferViewMode = 'dual' | 'remote';
+
+export type TransferPaneSide = 'local' | 'remote';
+
+export type UiConflictPolicy = FileConflictPolicy | 'skip';
+
 export interface RemoteFileEntryDto {
   name: string;
   path: string;
