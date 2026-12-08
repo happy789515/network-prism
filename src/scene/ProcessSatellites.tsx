@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { memo, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useFrame } from '@react-three/fiber';
 import { Html } from '@react-three/drei';
 import * as THREE from 'three';
@@ -24,6 +24,9 @@ import {
 const MAX_SATELLITES = 384;
 const MAX_VISIBLE_LABELS = 8;
 const TRAIL_ARC_RAD = Math.PI * 0.22;
+const LABEL_OFFSET: [number, number, number] = [0, 1.15, 0];
+const LABEL_Z_INDEX: [number, number] = [5, 0];
+const LABEL_STYLE = { pointerEvents: 'none' as const };
 
 // Pre-allocated scratch objects for Zero-GC useFrame updates
 const _origin = new THREE.Vector3(0, 0, 0);
@@ -112,7 +115,29 @@ interface SatelliteLabelProps {
   isIncomingCollision: boolean;
 }
 
-function SatelliteLabel({
+function arePropsEqual(prev: SatelliteLabelProps, next: SatelliteLabelProps): boolean {
+  if (
+    prev.satKeyStr !== next.satKeyStr ||
+    prev.hostId !== next.hostId ||
+    prev.isSelected !== next.isSelected ||
+    prev.isHovered !== next.isHovered ||
+    prev.isFavorite !== next.isFavorite ||
+    prev.isIncomingCollision !== next.isIncomingCollision ||
+    prev.process.name !== next.process.name ||
+    prev.process.pid !== next.process.pid
+  ) {
+    return false;
+  }
+  if (next.isSelected || next.isHovered) {
+    return (
+      prev.process.bytesInPerSec === next.process.bytesInPerSec &&
+      prev.process.bytesOutPerSec === next.process.bytesOutPerSec
+    );
+  }
+  return true;
+}
+
+const SatelliteLabel = memo(function SatelliteLabel({
   satKeyStr,
   hostId,
   process,
@@ -160,7 +185,7 @@ function SatelliteLabel({
 
   return (
     <group ref={groupRef}>
-      <Html position={[0, 1.15, 0]} center zIndexRange={[5, 0]} style={{ pointerEvents: 'none' }}>
+      <Html position={LABEL_OFFSET} center zIndexRange={LABEL_Z_INDEX} style={LABEL_STYLE}>
         <div
           className={`px-1.5 py-0.5 rounded font-mono text-[10px] whitespace-nowrap border transition-colors ${
             isIncomingCollision
@@ -190,7 +215,7 @@ function SatelliteLabel({
       </Html>
     </group>
   );
-}
+}, arePropsEqual);
 
 /**
  * Multi-galaxy inner-orbit process satellites (`MAX_SATELLITES = 384`) rendered via InstancedMesh

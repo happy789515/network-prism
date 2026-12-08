@@ -22,7 +22,11 @@ import {
   X,
 } from 'lucide-react';
 import { LOCAL_HOST_ID, type HostInfoDto } from '../types/network';
-import type { RemoteFileEntryDto, UiConflictPolicy } from '../types/fileTransfer';
+import type {
+  LocalDriveDto,
+  RemoteFileEntryDto,
+  UiConflictPolicy,
+} from '../types/fileTransfer';
 import { usePrismStore } from '../store/usePrismStore';
 import {
   extractBaseName,
@@ -39,6 +43,8 @@ import { RESIZE_EDGE_CURSOR, useDraggablePanel } from './useDraggablePanel';
 const MIN_SPLIT_PERCENT = 30;
 const MAX_SPLIT_PERCENT = 70;
 const DEFAULT_SPLIT_PERCENT = 50;
+const EMPTY_ENTRIES: RemoteFileEntryDto[] = [];
+const EMPTY_DRIVES: LocalDriveDto[] = [];
 
 function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -160,6 +166,14 @@ export function FileTransferDrawer(): JSX.Element | null {
     () => selectedRemoteEntries.filter((e) => !e.isDir),
     [selectedRemoteEntries],
   );
+
+  const handleLocalSelectionChange = useCallback((next: RemoteFileEntryDto[]) => {
+    setSelectedLocalEntries((prev) => (prev.length === 0 && next.length === 0 ? prev : next));
+  }, []);
+
+  const handleRemoteSelectionChange = useCallback((next: RemoteFileEntryDto[]) => {
+    setSelectedRemoteEntries((prev) => (prev.length === 0 && next.length === 0 ? prev : next));
+  }, []);
 
   // Ensure local directory is loaded when drawer opens in dual mode
   useEffect(() => {
@@ -675,10 +689,10 @@ export function FileTransferDrawer(): JSX.Element | null {
                   currentPath={localListing?.currentPath ?? null}
                   parentPath={localListing?.parentPath ?? null}
                   separator={localListing?.separator ?? '\\'}
-                  entries={localListing?.entries ?? []}
+                  entries={localListing?.entries ?? EMPTY_ENTRIES}
                   loading={localLoading}
                   error={localError}
-                  drives={localListing?.drives ?? []}
+                  drives={localListing?.drives ?? EMPTY_DRIVES}
                   onOpenExplorer={openLocalFolder}
                   onRenameEntry={async (path, newName) => {
                     await renameLocalEntry(path, newName);
@@ -703,7 +717,7 @@ export function FileTransferDrawer(): JSX.Element | null {
                       );
                     }
                   }}
-                  onSelectionChange={setSelectedLocalEntries}
+                  onSelectionChange={handleLocalSelectionChange}
                   dragPayload={interPaneDrag}
                   onDragStartPayload={handleDragStartPayload}
                   onDragEndPayload={handleDragEndPayload}
@@ -789,7 +803,7 @@ export function FileTransferDrawer(): JSX.Element | null {
                   currentPath={currentListing?.currentPath ?? null}
                   parentPath={currentListing?.parentPath ?? null}
                   separator={currentListing?.separator ?? '/'}
-                  entries={currentListing?.entries ?? []}
+                  entries={currentListing?.entries ?? EMPTY_ENTRIES}
                   loading={listingLoading}
                   error={listingError}
                   remoteHosts={remoteHosts}
@@ -839,7 +853,7 @@ export function FileTransferDrawer(): JSX.Element | null {
                       }
                     }
                   }}
-                  onSelectionChange={setSelectedRemoteEntries}
+                  onSelectionChange={handleRemoteSelectionChange}
                   dragPayload={interPaneDrag}
                   onDragStartPayload={handleDragStartPayload}
                   onDragEndPayload={handleDragEndPayload}
@@ -861,7 +875,7 @@ export function FileTransferDrawer(): JSX.Element | null {
                 currentPath={currentListing?.currentPath ?? null}
                 parentPath={currentListing?.parentPath ?? null}
                 separator={currentListing?.separator ?? '/'}
-                entries={currentListing?.entries ?? []}
+                entries={currentListing?.entries ?? EMPTY_ENTRIES}
                 loading={listingLoading}
                 error={listingError}
                 remoteHosts={remoteHosts}
@@ -903,7 +917,7 @@ export function FileTransferDrawer(): JSX.Element | null {
                     void downloadFile(targetHostId, entry);
                   }
                 }}
-                onSelectionChange={setSelectedRemoteEntries}
+                onSelectionChange={handleRemoteSelectionChange}
                 dragPayload={interPaneDrag}
                 onDragStartPayload={handleDragStartPayload}
                 onDragEndPayload={handleDragEndPayload}

@@ -55,6 +55,10 @@ import { formatTotalBytes } from './hudUtils';
 type SortField = 'name' | 'size' | 'modifiedMs';
 type SortDir = 'asc' | 'desc';
 
+const EMPTY_ENTRIES: RemoteFileEntryDto[] = [];
+const EMPTY_DRIVES: LocalDriveDto[] = [];
+const EMPTY_REMOTE_HOSTS: HostInfoDto[] = [];
+
 export interface InterPaneDragPayload {
   sourcePane: TransferPaneSide;
   entries: RemoteFileEntryDto[];
@@ -263,11 +267,11 @@ export const FileTransferPane = forwardRef<FileTransferPaneHandle, FileTransferP
       entries,
       loading,
       error,
-      drives = [],
+      drives = EMPTY_DRIVES,
       onOpenExplorer,
       onRenameEntry,
       onDeleteEntries,
-      remoteHosts = [],
+      remoteHosts = EMPTY_REMOTE_HOSTS,
       selectedHostId,
       selectedHost,
       transport,
@@ -295,6 +299,7 @@ export const FileTransferPane = forwardRef<FileTransferPaneHandle, FileTransferP
     const [sortDir, setSortDir] = useState<SortDir>('asc');
     const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
     const anchorPathRef = useRef<string | null>(null);
+    const lastSelectionKeyRef = useRef<string | null>(null);
 
     const [editingPath, setEditingPath] = useState(false);
     const [pathDraft, setPathDraft] = useState('');
@@ -318,7 +323,7 @@ export const FileTransferPane = forwardRef<FileTransferPaneHandle, FileTransferP
 
     // Reset transient folder state when directory/host changes
     useEffect(() => {
-      setSelectedPaths(new Set());
+      setSelectedPaths((prev) => (prev.size === 0 ? prev : new Set()));
       anchorPathRef.current = null;
       setFilterText('');
       setEditingPath(false);
@@ -340,9 +345,9 @@ export const FileTransferPane = forwardRef<FileTransferPaneHandle, FileTransferP
 
     // Prune stale selected paths when entries refresh within the same directory
     useEffect(() => {
-      const validPaths = new Set(entries.map((e) => e.path));
       setSelectedPaths((prev) => {
         if (prev.size === 0) return prev;
+        const validPaths = new Set(entries.map((e) => e.path));
         let changed = false;
         const next = new Set<string>();
         for (const p of prev) {
@@ -375,10 +380,11 @@ export const FileTransferPane = forwardRef<FileTransferPaneHandle, FileTransferP
       return list;
     }, [entries, filterText, sortField, sortDir]);
 
-    const selectedEntries = useMemo(
-      () => filteredEntries.filter((e) => selectedPaths.has(e.path)),
-      [filteredEntries, selectedPaths],
-    );
+    const selectedEntries = useMemo(() => {
+      if (selectedPaths.size === 0) return EMPTY_ENTRIES;
+      const matched = filteredEntries.filter((e) => selectedPaths.has(e.path));
+      return matched.length === 0 ? EMPTY_ENTRIES : matched;
+    }, [filteredEntries, selectedPaths]);
 
     const selectableFiles = useMemo(
       () => filteredEntries.filter((e) => !e.isDir),
@@ -399,6 +405,9 @@ export const FileTransferPane = forwardRef<FileTransferPaneHandle, FileTransferP
       selectableFiles.length > 0 && selectedFiles.length === selectableFiles.length;
 
     useEffect(() => {
+      const selectionKey = selectedEntries.map((e) => e.path).join('\0');
+      if (lastSelectionKeyRef.current === selectionKey) return;
+      lastSelectionKeyRef.current = selectionKey;
       onSelectionChange(selectedEntries);
     }, [selectedEntries, onSelectionChange]);
 
