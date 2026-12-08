@@ -10,6 +10,7 @@ import { computeSatellitePosition } from './prismPalette';
 
 const UNIVERSE_CAMERA_POS = new THREE.Vector3(0, 310, 520);
 const ORIGIN = new THREE.Vector3(0, 0, 0);
+const CORE_OVERVIEW_DISTANCE = 86;
 
 // Pre-allocated scratch vectors for Zero-GC useFrame camera tracking
 const _galaxyOrigin = new THREE.Vector3();
@@ -33,11 +34,12 @@ export function CameraRig(): JSX.Element {
   const selectedNode = usePrismStore((s) => s.selectedNode);
   const activeHostId = usePrismStore((s) => s.activeHostId);
   const viewMode = usePrismStore((s) => s.viewMode);
+  const cameraWarpSeq = usePrismStore((s) => s.cameraWarpSeq);
 
   const selectionKey = selectedNode
     ? `${selectedNode.kind}:${selectedNode.hostId ?? activeHostId}:${selectedNode.id}`
     : 'none';
-  const warpTriggerKey = `${viewMode}|${activeHostId}|${selectionKey}`;
+  const warpTriggerKey = `${viewMode}|${activeHostId}|${selectionKey}|${cameraWarpSeq}`;
 
   const prevWarpKeyRef = useRef<string>(warpTriggerKey);
   const flyActiveRef = useRef(false);
@@ -46,6 +48,7 @@ export function CameraRig(): JSX.Element {
   useEffect(() => {
     if (prevWarpKeyRef.current !== warpTriggerKey) {
       prevWarpKeyRef.current = warpTriggerKey;
+      userInteractingRef.current = false;
       flyActiveRef.current = true;
     }
   }, [warpTriggerKey]);
@@ -95,7 +98,7 @@ export function CameraRig(): JSX.Element {
         _targetPos.copy(_galaxyOrigin);
       }
       hasValidTarget = true;
-      desiredDistance = 36;
+      desiredDistance = CORE_OVERVIEW_DISTANCE;
     } else if (currentSelected.kind === 'process') {
       const pid = Number(currentSelected.id);
       const hostId = currentSelected.hostId ?? curActiveHostId;
@@ -108,6 +111,8 @@ export function CameraRig(): JSX.Element {
         desiredDistance = 16;
       } else {
         _targetPos.copy(_galaxyOrigin);
+        _nodeOrigin.copy(_galaxyOrigin);
+        hasValidTarget = true;
       }
     } else if (currentSelected.kind === 'remote') {
       const hostId = currentSelected.hostId ?? curActiveHostId;
@@ -134,6 +139,7 @@ export function CameraRig(): JSX.Element {
         desiredDistance = 18;
       } else {
         _targetPos.copy(_nodeOrigin);
+        hasValidTarget = true;
       }
     }
 
@@ -160,6 +166,10 @@ export function CameraRig(): JSX.Element {
             _offsetDir.set(0, 0.45, 1);
           }
           _offsetDir.normalize();
+          if (_offsetDir.y < 0.4) {
+            _offsetDir.y = 0.4;
+            _offsetDir.normalize();
+          }
         } else {
           _offsetDir.copy(_targetPos).sub(_nodeOrigin);
           if (_offsetDir.lengthSq() < 0.001) {

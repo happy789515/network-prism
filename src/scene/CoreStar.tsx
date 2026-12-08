@@ -776,8 +776,8 @@ function GalaxyCoreStar({
           e.stopPropagation();
           if (e.delta > 8) return;
           const store = usePrismStore.getState();
+          store.focusGalaxy(host.hostId, { preserveSelection: true });
           store.selectNode({ kind: 'core', id: host.hostId, hostId: host.hostId });
-          store.focusGalaxy(host.hostId);
         }}
         onPointerOver={(e) => {
           e.stopPropagation();

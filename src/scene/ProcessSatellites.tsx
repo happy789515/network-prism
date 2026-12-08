@@ -109,16 +109,13 @@ function SatelliteLabel({
   useFrame((state) => {
     const group = groupRef.current;
     if (!group) return;
-    const nowMs =
-      sceneBuffer.latestSummary.timestampMs > 0
-        ? sceneBuffer.latestSummary.timestampMs
-        : Date.now();
+    const wallNowMs = Date.now();
     const sat = sceneBuffer.satellites.get(satKeyStr);
     const collision = sceneBuffer.activeCollisions.get(satKeyStr);
     if (
       !sat ||
       (collision && collision.impacted) ||
-      isProcessDestroyed(process.pid, nowMs, hostId)
+      isProcessDestroyed(process.pid, wallNowMs, hostId)
     ) {
       group.visible = false;
       return;
@@ -248,11 +245,25 @@ export function ProcessSatellites(): JSX.Element {
 
   useEffect(() => {
     const bound = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 1200);
-    if (coreMeshRef.current) coreMeshRef.current.boundingSphere = bound;
-    if (haloMeshRef.current) haloMeshRef.current.boundingSphere = bound;
+    if (coreMeshRef.current) {
+      coreMeshRef.current.boundingSphere = bound;
+      coreMeshRef.current.count = 0;
+    }
+    if (haloMeshRef.current) {
+      haloMeshRef.current.boundingSphere = bound;
+      haloMeshRef.current.count = 0;
+    }
     if (hitMeshRef.current) {
       hitMeshRef.current.boundingSphere = bound;
       hitMeshRef.current.count = 0;
+    }
+    if (trailArcMeshRef.current) {
+      trailArcMeshRef.current.boundingSphere = bound;
+      trailArcMeshRef.current.count = 0;
+    }
+    if (highlightOrbitMeshRef.current) {
+      highlightOrbitMeshRef.current.boundingSphere = bound;
+      highlightOrbitMeshRef.current.count = 0;
     }
 
     return () => {
@@ -393,10 +404,11 @@ export function ProcessSatellites(): JSX.Element {
     const dt = Math.min(delta, 0.05);
     const elapsedSec = state.clock.elapsedTime;
     const cosmosSec = sceneBuffer.cosmosTimeSec;
+    const wallNowMs = Date.now();
     const nowMs =
       sceneBuffer.latestSummary.timestampMs > 0
         ? sceneBuffer.latestSummary.timestampMs
-        : Date.now();
+        : wallNowMs;
     const storeState = usePrismStore.getState();
     const sel: SelectedNodeRef | null = storeState.selectedNode;
     const query = storeState.processSearch.trim().toLowerCase();
@@ -453,7 +465,7 @@ export function ProcessSatellites(): JSX.Element {
       const collision = sceneBuffer.activeCollisions.get(key);
       if (
         (collision && collision.impacted) ||
-        isProcessDestroyed(sat.pid, nowMs, sat.hostId)
+        isProcessDestroyed(sat.pid, wallNowMs, sat.hostId)
       ) {
         continue;
       }
@@ -492,7 +504,8 @@ export function ProcessSatellites(): JSX.Element {
 
       const rate = sat.bytesInPerSec + sat.bytesOutPerSec;
       const logScale = 0.62 + Math.min(Math.log10(1 + rate) * 0.14, 0.88);
-      const hostNowMs = sceneBuffer.hostSummaries.get(sat.hostId)?.timestampMs || nowMs;
+      const hostSummaryTs = sceneBuffer.hostSummaries.get(sat.hostId)?.timestampMs ?? 0;
+      const hostNowMs = hostSummaryTs > 0 ? hostSummaryTs : wallNowMs;
       const ageMs = Math.max(0, hostNowMs - sat.lastSeenMs);
       const ttlFade = ageMs > 12_000 ? Math.max(0.18, 1 - (ageMs - 12_000) / 13_000) : 1;
 

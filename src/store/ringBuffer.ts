@@ -132,6 +132,7 @@ export interface PrismSceneBuffer {
   galaxyOrigins: Map<string, [number, number, number]>;
   hostSummaries: Map<string, TickSummaryDto>;
   hostIpToHostId: Map<string, string>;
+  hostOwnIps: Map<string, Set<string>>;
   activeHostId: string;
   viewMode: 'galaxy' | 'universe';
   cameraShakeUntilSec: number;
@@ -213,6 +214,7 @@ export const sceneBuffer: PrismSceneBuffer = {
   galaxyOrigins: new Map([[LOCAL_HOST_ID, [0, 0, 0]]]),
   hostSummaries: new Map(),
   hostIpToHostId: new Map(),
+  hostOwnIps: new Map([[LOCAL_HOST_ID, new Set()]]),
   activeHostId: LOCAL_HOST_ID,
   viewMode: 'galaxy',
   cameraShakeUntilSec: 0,
@@ -251,12 +253,18 @@ function originsEqual(
   return Boolean(a && a[0] === b[0] && a[1] === b[1] && a[2] === b[2]);
 }
 
+function isPeerRoutableHostIp(ip: string): boolean {
+  return ip.length > 0 && ip !== '0.0.0.0' && !ip.startsWith('127.');
+}
+
 export function syncHostsToSceneBuffer(hosts: HostInfoDto[]): void {
   const validHostIds = new Set<string>();
   sceneBuffer.hostIpToHostId.clear();
+  sceneBuffer.hostOwnIps.clear();
 
   if (hosts.length === 0) {
     sceneBuffer.galaxyOrigins.set(LOCAL_HOST_ID, [0, 0, 0]);
+    sceneBuffer.hostOwnIps.set(LOCAL_HOST_ID, new Set());
     validHostIds.add(LOCAL_HOST_ID);
   }
 
@@ -271,9 +279,19 @@ export function syncHostsToSceneBuffer(hosts: HostInfoDto[]): void {
     const prevOrigin = sceneBuffer.galaxyOrigins.get(host.hostId);
     sceneBuffer.galaxyOrigins.set(host.hostId, nextOrigin);
 
+    const ownSet = new Set<string>();
     for (let j = 0; j < host.hostIps.length; j += 1) {
-      sceneBuffer.hostIpToHostId.set(host.hostIps[j], host.hostId);
+      const ip = host.hostIps[j];
+      ownSet.add(ip);
+      if (!isPeerRoutableHostIp(ip)) {
+        continue;
+      }
+      // Keep LOCAL_HOST_ID ownership authoritative if another host reports a colliding IP.
+      if (!sceneBuffer.hostIpToHostId.has(ip) || host.hostId === LOCAL_HOST_ID) {
+        sceneBuffer.hostIpToHostId.set(ip, host.hostId);
+      }
     }
+    sceneBuffer.hostOwnIps.set(host.hostId, ownSet);
 
     if (!originsEqual(prevOrigin, nextOrigin)) {
       for (const sat of sceneBuffer.satellites.values()) {
@@ -865,10 +883,12 @@ export function ingestTickBatch(batch: PacketTickBatch): void {
   const hostId = batch.hostId ?? LOCAL_HOST_ID;
   const origin = getGalaxyOrigin(hostId);
   const nowMs = batch.summary.timestampMs > 0 ? batch.summary.timestampMs : Date.now();
+  const normalizedSummary =
+    batch.summary.timestampMs > 0 ? batch.summary : { ...batch.summary, timestampMs: nowMs };
 
-  sceneBuffer.hostSummaries.set(hostId, batch.summary);
+  sceneBuffer.hostSummaries.set(hostId, normalizedSummary);
   if (hostId === sceneBuffer.activeHostId || sceneBuffer.latestSummary.timestampMs === 0) {
-    sceneBuffer.latestSummary = batch.summary;
+    sceneBuffer.latestSummary = normalizedSummary;
   }
 
   const wallNow = Date.now();

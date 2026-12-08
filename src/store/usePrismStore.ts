@@ -73,6 +73,7 @@ export interface PrismStoreState {
   hosts: HostInfoDto[];
   activeHostId: string;
   viewMode: 'galaxy' | 'universe';
+  cameraWarpSeq: number;
   multiGalaxyDemo: boolean;
   hostRegisterOpen: boolean;
   hostEditTargetId: string | null;
@@ -105,7 +106,7 @@ export interface PrismStoreState {
   disconnectHost: (hostId: string) => Promise<void>;
   deployRemoteAgent: (hostId: string, sshPassword?: string) => Promise<DeployAgentResultDto>;
   setMultiGalaxyDemo: (enabled: boolean) => Promise<void>;
-  focusGalaxy: (hostId: string) => void;
+  focusGalaxy: (hostId: string, options?: { preserveSelection?: boolean }) => void;
   setUniverseView: () => void;
   setHostRegisterOpen: (open: boolean) => void;
   openHostEdit: (hostId: string) => void;
@@ -1099,6 +1100,14 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
         ? current.activeHostId
         : LOCAL_HOST_ID;
       sceneBuffer.activeHostId = nextActiveHostId;
+      if (nextActiveHostId !== current.activeHostId) {
+        const fallbackSummary =
+          sceneBuffer.hostSummaries.get(nextActiveHostId) ??
+          hostSnapshots.get(nextActiveHostId)?.summary;
+        if (fallbackSummary && fallbackSummary.timestampMs > 0) {
+          sceneBuffer.latestSummary = fallbackSummary;
+        }
+      }
 
       const nextSelectedNode =
         current.selectedNode?.hostId && !validIds.has(current.selectedNode.hostId)
@@ -1248,6 +1257,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       hosts: [DEFAULT_LOCAL_HOST],
       activeHostId: LOCAL_HOST_ID,
       viewMode: 'galaxy',
+      cameraWarpSeq: 0,
       multiGalaxyDemo: false,
       hostRegisterOpen: false,
       hostEditTargetId: null,
@@ -1656,7 +1666,7 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
         applyHostsList(nextHosts);
       },
 
-      focusGalaxy: (hostId: string) => {
+      focusGalaxy: (hostId: string, options?: { preserveSelection?: boolean }) => {
         const state = get();
         const exists = state.hosts.some((h) => h.hostId === hostId);
         const targetHostId = exists ? hostId : LOCAL_HOST_ID;
@@ -1667,37 +1677,42 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
         const hostSummary =
           sceneBuffer.hostSummaries.get(targetHostId) ??
           hostSnapshots.get(targetHostId)?.summary;
-        if (hostSummary) {
+        if (hostSummary && hostSummary.timestampMs > 0) {
           sceneBuffer.latestSummary = hostSummary;
         }
 
+        const sameHostSelection =
+          state.selectedNode !== null &&
+          (state.selectedNode.hostId ?? state.activeHostId) === targetHostId;
         const nextSelected =
-          state.selectedNode &&
-          (state.selectedNode.hostId ?? state.activeHostId) !== targetHostId
-            ? null
-            : state.selectedNode;
+          sameHostSelection &&
+          (options?.preserveSelection || state.selectedNode?.kind !== 'core')
+            ? state.selectedNode
+            : null;
 
-        set({
+        set((prev) => ({
           activeHostId: targetHostId,
           viewMode: 'galaxy',
           selectedNode: nextSelected,
+          cameraWarpSeq: prev.cameraWarpSeq + 1,
           ...buildProjectedState(state.hosts, targetHostId, 'galaxy', state.dvrMode),
-        });
+        }));
       },
 
       setUniverseView: () => {
         const state = get();
         sceneBuffer.viewMode = 'universe';
-        set({
+        set((prev) => ({
           viewMode: 'universe',
           selectedNode: null,
+          cameraWarpSeq: prev.cameraWarpSeq + 1,
           ...buildProjectedState(
             state.hosts,
             state.activeHostId,
             'universe',
             state.dvrMode,
           ),
-        });
+        }));
       },
 
       setHostRegisterOpen: (open: boolean) => {
@@ -1892,28 +1907,33 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
         }
         const state = get();
         if (node.hostId && node.hostId !== state.activeHostId) {
-          sceneBuffer.activeHostId = node.hostId;
+          const targetHostId = node.hostId;
+          sceneBuffer.activeHostId = targetHostId;
           sceneBuffer.viewMode = 'galaxy';
           const hostSummary =
-            sceneBuffer.hostSummaries.get(node.hostId) ??
-            hostSnapshots.get(node.hostId)?.summary;
-          if (hostSummary) {
+            sceneBuffer.hostSummaries.get(targetHostId) ??
+            hostSnapshots.get(targetHostId)?.summary;
+          if (hostSummary && hostSummary.timestampMs > 0) {
             sceneBuffer.latestSummary = hostSummary;
           }
-          set({
+          set((prev) => ({
             selectedNode: node,
-            activeHostId: node.hostId,
+            activeHostId: targetHostId,
             viewMode: 'galaxy',
+            cameraWarpSeq: prev.cameraWarpSeq + 1,
             ...buildProjectedState(
               state.hosts,
-              node.hostId,
+              targetHostId,
               'galaxy',
               state.dvrMode,
             ),
-          });
+          }));
           return;
         }
-        set({ selectedNode: node });
+        set((prev) => ({
+          selectedNode: node,
+          cameraWarpSeq: prev.cameraWarpSeq + 1,
+        }));
       },
 
       setPaused: (paused: boolean) => {

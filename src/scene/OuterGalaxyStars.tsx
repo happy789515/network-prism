@@ -97,8 +97,14 @@ export function OuterGalaxyStars(): JSX.Element {
 
   useEffect(() => {
     const bound = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 1200);
-    if (coreMeshRef.current) coreMeshRef.current.boundingSphere = bound;
-    if (haloMeshRef.current) haloMeshRef.current.boundingSphere = bound;
+    if (coreMeshRef.current) {
+      coreMeshRef.current.boundingSphere = bound;
+      coreMeshRef.current.count = 0;
+    }
+    if (haloMeshRef.current) {
+      haloMeshRef.current.boundingSphere = bound;
+      haloMeshRef.current.count = 0;
+    }
     if (hitMeshRef.current) {
       hitMeshRef.current.boundingSphere = bound;
       hitMeshRef.current.count = 0;
@@ -172,7 +178,13 @@ export function OuterGalaxyStars(): JSX.Element {
       const runtime = sceneBuffer.remoteStars.get(key);
       if (!runtime) continue;
       const peerHostId = sceneBuffer.hostIpToHostId.get(ip);
-      if (peerHostId && peerHostId !== activeHostId) continue;
+      if (
+        peerHostId &&
+        peerHostId !== activeHostId &&
+        !sceneBuffer.hostOwnIps.get(activeHostId)?.has(ip)
+      ) {
+        continue;
+      }
       const resolvedHost = sceneBuffer.hostnames.get(ip) ?? runtime.hostname;
       labels.push({
         key,
@@ -224,10 +236,11 @@ export function OuterGalaxyStars(): JSX.Element {
 
     const dt = Math.min(delta, 0.05);
     const cosmosSec = sceneBuffer.cosmosTimeSec;
+    const wallNowMs = Date.now();
     const nowMs =
       sceneBuffer.latestSummary.timestampMs > 0
         ? sceneBuffer.latestSummary.timestampMs
-        : Date.now();
+        : wallNowMs;
     const storeState = usePrismStore.getState();
     const sel = storeState.selectedNode;
     const protocolFilter = storeState.protocolFilter;
@@ -286,14 +299,19 @@ export function OuterGalaxyStars(): JSX.Element {
 
       // Hide duplicate rim star if this IP belongs to another registered peer galaxy
       const peerHostId = hostIpToHostId.get(star.ip);
-      if (peerHostId && peerHostId !== star.hostId) {
+      if (
+        peerHostId &&
+        peerHostId !== star.hostId &&
+        !sceneBuffer.hostOwnIps.get(star.hostId)?.has(star.ip)
+      ) {
         continue;
       }
 
       instanceKeysRef.current[idx] = key;
       _starPos.set(star.x, star.y, star.z);
 
-      const hostNowMs = sceneBuffer.hostSummaries.get(star.hostId)?.timestampMs || nowMs;
+      const hostSummaryTs = sceneBuffer.hostSummaries.get(star.hostId)?.timestampMs ?? 0;
+      const hostNowMs = hostSummaryTs > 0 ? hostSummaryTs : wallNowMs;
       const ageMs = Math.max(0, hostNowMs - star.lastSeenMs);
       const ttlFade = ageMs > 12_000 ? Math.max(0.1, 1 - (ageMs - 12_000) / 13_000) : 1.0;
 
