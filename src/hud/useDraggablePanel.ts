@@ -507,16 +507,16 @@ export function useDraggablePanel(
       const effectiveWidth = clampedStoredSize
         ? clampedStoredSize.width
         : Math.round(rect.width) || boundsRef.current.minWidth;
-      const effectiveHeight = isCollapsedRef.current
-        ? Math.round(rect.height) || 48
-        : clampedStoredSize
-          ? clampedStoredSize.height
-          : Math.round(rect.height) || minExpandedHeightRef.current;
       const effectiveMinExpanded = isCollapsedRef.current
         ? 0
         : clampedStoredSize
           ? Math.min(minExpandedHeightRef.current, clampedStoredSize.height)
           : minExpandedHeightRef.current;
+      const effectiveHeight = isCollapsedRef.current
+        ? Math.round(rect.height) || 48
+        : clampedStoredSize
+          ? clampedStoredSize.height
+          : effectiveMinExpanded;
 
       const captureTarget = e.currentTarget;
       dragSessionRef.current = {
@@ -889,19 +889,16 @@ export function useDraggablePanel(
       : measuredSize
         ? measuredSize.width
         : resolvedBounds.minWidth;
-    const effectiveH = isCollapsed
-      ? measuredSize?.height ?? 48
-      : clampedSize
-        ? clampedSize.height
-        : measuredSize
-          ? measuredSize.height
-          : minExpandedHeight;
-
     const effectiveMinExpanded = isCollapsed
       ? 0
       : clampedSize
         ? Math.min(minExpandedHeight, clampedSize.height)
         : minExpandedHeight;
+    const effectiveH = isCollapsed
+      ? measuredSize?.height ?? 48
+      : clampedSize
+        ? clampedSize.height
+        : effectiveMinExpanded;
 
     const clampedPos =
       isResizing && liveResizePos
