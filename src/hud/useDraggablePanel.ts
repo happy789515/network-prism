@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -20,8 +21,7 @@ const DOCKED_HORIZONTAL_PADDING = 32;
 const MAX_HEIGHT_VIEWPORT_PADDING = 32;
 const DRAG_THRESHOLD_PX = 3;
 const RESIZE_THRESHOLD_PX = 2;
-const FALLBACK_PANEL_WIDTH = 360;
-const FALLBACK_PANEL_HEIGHT = 320;
+const DBLCLICK_SUPPRESS_AFTER_GESTURE_MS = 600;
 const MIN_FLOATING_MAX_HEIGHT = 180;
 
 const INTERACTIVE_TARGET_SELECTOR =
@@ -168,6 +168,8 @@ interface DragSession {
   startTop: number;
   width: number;
   height: number;
+  minExpandedHeight: number;
+  captureTarget: HTMLElement | null;
   moved: boolean;
 }
 
@@ -180,8 +182,11 @@ interface ResizeSession {
   startTop: number;
   startWidth: number;
   startHeight: number;
+  storedWidth?: number;
+  storedHeight?: number;
   wasFloating: boolean;
   dockedMaxHeight?: number;
+  captureTarget: HTMLElement | null;
   moved: boolean;
 }
 
@@ -190,7 +195,6 @@ export interface ResizeHandleProps {
   onPointerMove: (e: ReactPointerEvent<HTMLElement>) => void;
   onPointerUp: (e: ReactPointerEvent<HTMLElement>) => void;
   onPointerCancel: (e: ReactPointerEvent<HTMLElement>) => void;
-  onDoubleClick: (e: ReactMouseEvent<HTMLElement>) => void;
   onClick: (e: ReactMouseEvent<HTMLElement>) => void;
   'data-no-drag': true;
   title: string;
@@ -257,15 +261,25 @@ export function useDraggablePanel(
   const boundsRef = useRef<PanelSizeBounds>(resolvedBounds);
   boundsRef.current = resolvedBounds;
 
+  const minExpandedHeightRef = useRef(minExpandedHeight);
+  minExpandedHeightRef.current = minExpandedHeight;
+
+  const isCollapsedRef = useRef(isCollapsed);
+  isCollapsedRef.current = isCollapsed;
+
   const panelElRef = useRef<HTMLElement | null>(null);
   const [panelNode, setPanelNode] = useState<HTMLElement | null>(null);
 
   const dragSessionRef = useRef<DragSession | null>(null);
   const liveDragPosRef = useRef<PanelPosition | null>(null);
+  const dragWindowCleanupRef = useRef<(() => void) | null>(null);
 
   const resizeSessionRef = useRef<ResizeSession | null>(null);
   const liveSizeRef = useRef<PanelSize | null>(null);
   const liveResizePosRef = useRef<PanelPosition | null>(null);
+  const resizeWindowCleanupRef = useRef<(() => void) | null>(null);
+
+  const lastGestureEndMsRef = useRef<number>(0);
 
   const [liveDragPos, setLiveDragPos] = useState<PanelPosition | null>(null);
   const [liveResizePos, setLiveResizePos] = useState<PanelPosition | null>(null);
@@ -275,10 +289,7 @@ export function useDraggablePanel(
   const [activeResizeEdge, setActiveResizeEdge] = useState<ResizeEdge | null>(null);
 
   const [viewport, setViewport] = useState(getViewportSize);
-  const [measuredSize, setMeasuredSize] = useState<PanelSize>({
-    width: FALLBACK_PANEL_WIDTH,
-    height: FALLBACK_PANEL_HEIGHT,
-  });
+  const [measuredSize, setMeasuredSize] = useState<PanelSize | null>(null);
   const [isFrontPanel, setIsFrontPanel] = useState<boolean>(
     () => activeFloatingPanelId === panelId,
   );
@@ -287,6 +298,27 @@ export function useDraggablePanel(
     panelElRef.current = node;
     setPanelNode(node);
   }, []);
+
+  const detachDragWindowListeners = useCallback(() => {
+    if (dragWindowCleanupRef.current) {
+      dragWindowCleanupRef.current();
+      dragWindowCleanupRef.current = null;
+    }
+  }, []);
+
+  const detachResizeWindowListeners = useCallback(() => {
+    if (resizeWindowCleanupRef.current) {
+      resizeWindowCleanupRef.current();
+      resizeWindowCleanupRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      detachDragWindowListeners();
+      detachResizeWindowListeners();
+    };
+  }, [detachDragWindowListeners, detachResizeWindowListeners]);
 
   useEffect(() => {
     const sync = () => {
@@ -303,12 +335,17 @@ export function useDraggablePanel(
     setActiveFloatingPanel(panelId);
   }, [panelId]);
 
-  const resetLayout = useCallback(() => {
+  const resetPosition = useCallback(() => {
+    detachDragWindowListeners();
+    detachResizeWindowListeners();
+
     dragSessionRef.current = null;
     liveDragPosRef.current = null;
     resizeSessionRef.current = null;
     liveSizeRef.current = null;
     liveResizePosRef.current = null;
+
+    setPanelPosition(panelId, null);
 
     setLiveDragPos(null);
     setLiveResizePos(null);
@@ -316,10 +353,34 @@ export function useDraggablePanel(
     setIsDragging(false);
     setIsResizing(false);
     setActiveResizeEdge(null);
+  }, [detachDragWindowListeners, detachResizeWindowListeners, panelId, setPanelPosition]);
+
+  const resetLayout = useCallback(() => {
+    detachDragWindowListeners();
+    detachResizeWindowListeners();
+
+    dragSessionRef.current = null;
+    liveDragPosRef.current = null;
+    resizeSessionRef.current = null;
+    liveSizeRef.current = null;
+    liveResizePosRef.current = null;
 
     setPanelPosition(panelId, null);
     setPanelSize(panelId, null);
-  }, [panelId, setPanelPosition, setPanelSize]);
+
+    setLiveDragPos(null);
+    setLiveResizePos(null);
+    setLiveSize(null);
+    setIsDragging(false);
+    setIsResizing(false);
+    setActiveResizeEdge(null);
+  }, [
+    detachDragWindowListeners,
+    detachResizeWindowListeners,
+    panelId,
+    setPanelPosition,
+    setPanelSize,
+  ]);
 
   // Track viewport resizes so floating & resized panels never overflow off-screen.
   useEffect(() => {
@@ -330,9 +391,12 @@ export function useDraggablePanel(
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // Measure actual rendered panel size whenever the panel mounts or resizes.
-  useEffect(() => {
-    if (!panelNode) return;
+  // Measure actual rendered panel size synchronously on mount/remount and observe resizes.
+  useLayoutEffect(() => {
+    if (!panelNode) {
+      setMeasuredSize(null);
+      return;
+    }
 
     const measure = () => {
       const rect = panelNode.getBoundingClientRect();
@@ -340,7 +404,7 @@ export function useDraggablePanel(
       setMeasuredSize((prev) => {
         const nextW = Math.round(rect.width);
         const nextH = Math.round(rect.height);
-        if (Math.abs(prev.width - nextW) <= 1 && Math.abs(prev.height - nextH) <= 1) {
+        if (prev && Math.abs(prev.width - nextW) <= 1 && Math.abs(prev.height - nextH) <= 1) {
           return prev;
         }
         return { width: nextW, height: nextH };
@@ -356,48 +420,12 @@ export function useDraggablePanel(
   }, [panelNode]);
 
   // --- Drag handlers ---
-  const onDragPointerDown = useCallback(
-    (e: ReactPointerEvent<HTMLElement>) => {
-      if (e.button !== 0) return;
-      if (isInteractiveTarget(e.target)) return;
-
-      const panelEl = panelElRef.current;
-      if (!panelEl) return;
-
-      e.stopPropagation();
-      e.preventDefault();
-
-      const rect = panelEl.getBoundingClientRect();
-      dragSessionRef.current = {
-        pointerId: e.pointerId,
-        startClientX: e.clientX,
-        startClientY: e.clientY,
-        startLeft: rect.left,
-        startTop: rect.top,
-        width: rect.width || FALLBACK_PANEL_WIDTH,
-        height: rect.height || FALLBACK_PANEL_HEIGHT,
-        moved: false,
-      };
-      liveDragPosRef.current = null;
-
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId);
-      } catch {
-        // Ignore if pointer capture is unsupported in synthetic events.
-      }
-      bringToFront();
-    },
-    [bringToFront],
-  );
-
-  const onDragPointerMove = useCallback((e: ReactPointerEvent<HTMLElement>) => {
+  const handleDragMove = useCallback((pointerId: number, clientX: number, clientY: number) => {
     const session = dragSessionRef.current;
-    if (!session || session.pointerId !== e.pointerId) return;
+    if (!session || session.pointerId !== pointerId) return;
 
-    e.stopPropagation();
-
-    const dx = e.clientX - session.startClientX;
-    const dy = e.clientY - session.startClientY;
+    const dx = clientX - session.startClientX;
+    const dy = clientY - session.startClientY;
 
     if (!session.moved) {
       if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
@@ -414,59 +442,162 @@ export function useDraggablePanel(
       session.width,
       session.height,
       currentViewport,
-      0,
+      session.minExpandedHeight,
     );
 
     liveDragPosRef.current = clamped;
     setLiveDragPos(clamped);
   }, []);
 
-  const finishDrag = useCallback(
-    (e: ReactPointerEvent<HTMLElement>) => {
+  const finishDragSession = useCallback(
+    (pointerId: number) => {
       const session = dragSessionRef.current;
-      if (!session || session.pointerId !== e.pointerId) return;
+      if (!session || session.pointerId !== pointerId) return;
 
-      e.stopPropagation();
+      detachDragWindowListeners();
 
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      if (session.captureTarget) {
         try {
-          e.currentTarget.releasePointerCapture(e.pointerId);
+          if (session.captureTarget.hasPointerCapture(pointerId)) {
+            session.captureTarget.releasePointerCapture(pointerId);
+          }
         } catch {
           // Ignore release failure.
         }
       }
 
       const finalPos = session.moved ? liveDragPosRef.current : null;
+      if (session.moved) {
+        lastGestureEndMsRef.current = Date.now();
+      }
+
+      // Commit to store synchronously before clearing live state to prevent flash/revert.
+      if (finalPos) {
+        setPanelPosition(panelId, finalPos);
+      }
+
       dragSessionRef.current = null;
       liveDragPosRef.current = null;
       setIsDragging(false);
       setLiveDragPos(null);
-
-      if (finalPos) {
-        setPanelPosition(panelId, finalPos);
-      }
     },
-    [panelId, setPanelPosition],
+    [detachDragWindowListeners, panelId, setPanelPosition],
+  );
+
+  const onDragPointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLElement>) => {
+      if (e.button !== 0) return;
+      if (isInteractiveTarget(e.target)) return;
+
+      const panelEl = panelElRef.current;
+      if (!panelEl) return;
+
+      e.stopPropagation();
+      e.preventDefault();
+
+      detachDragWindowListeners();
+
+      const rect = panelEl.getBoundingClientRect();
+      const currentViewport = getViewportSize();
+      const currentStoredSize = useSettingsStore.getState().panelSizes[panelId];
+      const clampedStoredSize = currentStoredSize
+        ? clampPanelSize(currentStoredSize, boundsRef.current, currentViewport, true)
+        : null;
+
+      const effectiveWidth = clampedStoredSize
+        ? clampedStoredSize.width
+        : Math.round(rect.width) || boundsRef.current.minWidth;
+      const effectiveHeight = isCollapsedRef.current
+        ? Math.round(rect.height) || 48
+        : clampedStoredSize
+          ? clampedStoredSize.height
+          : Math.round(rect.height) || minExpandedHeightRef.current;
+      const effectiveMinExpanded = isCollapsedRef.current
+        ? 0
+        : clampedStoredSize
+          ? Math.min(minExpandedHeightRef.current, clampedStoredSize.height)
+          : minExpandedHeightRef.current;
+
+      const captureTarget = e.currentTarget;
+      dragSessionRef.current = {
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startLeft: rect.left,
+        startTop: rect.top,
+        width: effectiveWidth,
+        height: effectiveHeight,
+        minExpandedHeight: effectiveMinExpanded,
+        captureTarget,
+        moved: false,
+      };
+      liveDragPosRef.current = null;
+
+      try {
+        captureTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer capture is unsupported in synthetic events.
+      }
+
+      const pointerId = e.pointerId;
+      const onWindowPointerMove = (ev: PointerEvent) => {
+        handleDragMove(ev.pointerId, ev.clientX, ev.clientY);
+      };
+      const onWindowPointerEnd = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        finishDragSession(ev.pointerId);
+      };
+      window.addEventListener('pointermove', onWindowPointerMove);
+      window.addEventListener('pointerup', onWindowPointerEnd);
+      window.addEventListener('pointercancel', onWindowPointerEnd);
+      dragWindowCleanupRef.current = () => {
+        window.removeEventListener('pointermove', onWindowPointerMove);
+        window.removeEventListener('pointerup', onWindowPointerEnd);
+        window.removeEventListener('pointercancel', onWindowPointerEnd);
+      };
+
+      bringToFront();
+    },
+    [bringToFront, detachDragWindowListeners, finishDragSession, handleDragMove, panelId],
+  );
+
+  const onDragPointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLElement>) => {
+      if (dragSessionRef.current?.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      handleDragMove(e.pointerId, e.clientX, e.clientY);
+    },
+    [handleDragMove],
+  );
+
+  const finishDrag = useCallback(
+    (e: ReactPointerEvent<HTMLElement>) => {
+      if (dragSessionRef.current?.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      finishDragSession(e.pointerId);
+    },
+    [finishDragSession],
   );
 
   const onDragDoubleClick = useCallback(
     (e: ReactMouseEvent<HTMLElement>) => {
       if (isInteractiveTarget(e.target)) return;
       e.stopPropagation();
-      resetLayout();
+      if (Date.now() - lastGestureEndMsRef.current < DBLCLICK_SUPPRESS_AFTER_GESTURE_MS) {
+        return;
+      }
+      resetPosition();
     },
-    [resetLayout],
+    [resetPosition],
   );
 
   // --- Resize handlers ---
-  const onResizePointerMove = useCallback((e: ReactPointerEvent<HTMLElement>) => {
+  const handleResizeMove = useCallback((pointerId: number, clientX: number, clientY: number) => {
     const session = resizeSessionRef.current;
-    if (!session || session.pointerId !== e.pointerId) return;
+    if (!session || session.pointerId !== pointerId) return;
 
-    e.stopPropagation();
-
-    const dx = e.clientX - session.startClientX;
-    const dy = e.clientY - session.startClientY;
+    const dx = clientX - session.startClientX;
+    const dy = clientY - session.startClientY;
 
     if (!session.moved) {
       if (Math.hypot(dx, dy) < RESIZE_THRESHOLD_PX) return;
@@ -489,14 +620,14 @@ export function useDraggablePanel(
     const hasN = session.edge.includes('n');
 
     if (!session.wasFloating) {
-      let nextW = clamp(session.startWidth, limits.minW, limits.maxW);
+      let nextW = session.storedWidth ?? clamp(session.startWidth, limits.minW, limits.maxW);
       if (hasE) {
         nextW = clamp(session.startWidth + dx, limits.minW, limits.maxW);
       } else if (hasW) {
         nextW = clamp(session.startWidth - dx, limits.minW, limits.maxW);
       }
 
-      let nextH = clamp(session.startHeight, limits.minH, limits.maxH);
+      let nextH = session.storedHeight ?? clamp(session.startHeight, limits.minH, limits.maxH);
       if (hasS) {
         nextH = clamp(session.startHeight + dy, limits.minH, limits.maxH);
       } else if (hasN) {
@@ -516,7 +647,7 @@ export function useDraggablePanel(
     const startRight = session.startLeft + session.startWidth;
     const startBottom = session.startTop + session.startHeight;
 
-    let nextW = clamp(session.startWidth, limits.minW, limits.maxW);
+    let nextW = session.storedWidth ?? clamp(session.startWidth, limits.minW, limits.maxW);
     let nextLeft = session.startLeft;
 
     if (hasE) {
@@ -537,7 +668,7 @@ export function useDraggablePanel(
       nextLeft = startRight - nextW;
     }
 
-    let nextH = clamp(session.startHeight, limits.minH, limits.maxH);
+    let nextH = session.storedHeight ?? clamp(session.startHeight, limits.minH, limits.maxH);
     let nextTop = session.startTop;
 
     if (hasS) {
@@ -562,27 +693,34 @@ export function useDraggablePanel(
       width: Math.round(nextW),
       height: Math.round(nextH),
     };
-    const nextPos: PanelPosition = {
-      x: Math.round(nextLeft),
-      y: Math.round(nextTop),
-    };
-
     liveSizeRef.current = nextSize;
-    liveResizePosRef.current = nextPos;
     setLiveSize(nextSize);
-    setLiveResizePos(nextPos);
+
+    if (hasW || hasN) {
+      const nextPos: PanelPosition = {
+        x: Math.round(nextLeft),
+        y: Math.round(nextTop),
+      };
+      liveResizePosRef.current = nextPos;
+      setLiveResizePos(nextPos);
+    } else {
+      liveResizePosRef.current = null;
+      setLiveResizePos(null);
+    }
   }, []);
 
-  const finishResize = useCallback(
-    (e: ReactPointerEvent<HTMLElement>) => {
+  const finishResizeSession = useCallback(
+    (pointerId: number) => {
       const session = resizeSessionRef.current;
-      if (!session || session.pointerId !== e.pointerId) return;
+      if (!session || session.pointerId !== pointerId) return;
 
-      e.stopPropagation();
+      detachResizeWindowListeners();
 
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      if (session.captureTarget) {
         try {
-          e.currentTarget.releasePointerCapture(e.pointerId);
+          if (session.captureTarget.hasPointerCapture(pointerId)) {
+            session.captureTarget.releasePointerCapture(pointerId);
+          }
         } catch {
           // Ignore release failure.
         }
@@ -590,6 +728,17 @@ export function useDraggablePanel(
 
       const finalSize = session.moved ? liveSizeRef.current : null;
       const finalPos = session.moved && session.wasFloating ? liveResizePosRef.current : null;
+      if (session.moved) {
+        lastGestureEndMsRef.current = Date.now();
+      }
+
+      // Commit to store synchronously before clearing live state to prevent flash/revert.
+      if (finalSize) {
+        setPanelSize(panelId, finalSize);
+      }
+      if (finalPos) {
+        setPanelPosition(panelId, finalPos);
+      }
 
       resizeSessionRef.current = null;
       liveSizeRef.current = null;
@@ -598,24 +747,26 @@ export function useDraggablePanel(
       setActiveResizeEdge(null);
       setLiveSize(null);
       setLiveResizePos(null);
-
-      if (finalSize) {
-        setPanelSize(panelId, finalSize);
-      }
-      if (finalPos) {
-        setPanelPosition(panelId, finalPos);
-      }
     },
-    [panelId, setPanelPosition, setPanelSize],
+    [detachResizeWindowListeners, panelId, setPanelPosition, setPanelSize],
   );
 
-  const onResizeDoubleClick = useCallback(
-    (e: ReactMouseEvent<HTMLElement>) => {
+  const onResizePointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLElement>) => {
+      if (resizeSessionRef.current?.pointerId !== e.pointerId) return;
       e.stopPropagation();
-      e.preventDefault();
-      resetLayout();
+      handleResizeMove(e.pointerId, e.clientX, e.clientY);
     },
-    [resetLayout],
+    [handleResizeMove],
+  );
+
+  const finishResize = useCallback(
+    (e: ReactPointerEvent<HTMLElement>) => {
+      if (resizeSessionRef.current?.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      finishResizeSession(e.pointerId);
+    },
+    [finishResizeSession],
   );
 
   const onResizeClick = useCallback((e: ReactMouseEvent<HTMLElement>) => {
@@ -633,13 +784,18 @@ export function useDraggablePanel(
         e.stopPropagation();
         e.preventDefault();
 
+        detachResizeWindowListeners();
+
         const rect = panelEl.getBoundingClientRect();
-        const currentlyFloating = useSettingsStore.getState().panelPositions[panelId] !== null;
+        const storeState = useSettingsStore.getState();
+        const currentlyFloating = storeState.panelPositions[panelId] !== null;
+        const currentStoredSize = storeState.panelSizes[panelId];
         const parentHeight =
           !currentlyFloating && panelEl.parentElement
             ? Math.floor(panelEl.parentElement.clientHeight)
             : 0;
 
+        const captureTarget = e.currentTarget;
         resizeSessionRef.current = {
           edge,
           pointerId: e.pointerId,
@@ -647,32 +803,61 @@ export function useDraggablePanel(
           startClientY: e.clientY,
           startLeft: rect.left,
           startTop: rect.top,
-          startWidth: Math.round(rect.width) || FALLBACK_PANEL_WIDTH,
-          startHeight: Math.round(rect.height) || FALLBACK_PANEL_HEIGHT,
+          startWidth: Math.round(rect.width) || boundsRef.current.minWidth,
+          startHeight: Math.round(rect.height) || minExpandedHeightRef.current,
+          storedWidth: currentStoredSize?.width,
+          storedHeight: currentStoredSize?.height,
           wasFloating: currentlyFloating,
           dockedMaxHeight: parentHeight > 0 ? parentHeight : undefined,
+          captureTarget,
           moved: false,
         };
         liveSizeRef.current = null;
         liveResizePosRef.current = null;
 
         try {
-          e.currentTarget.setPointerCapture(e.pointerId);
+          captureTarget.setPointerCapture(e.pointerId);
         } catch {
           // Ignore if pointer capture is unsupported in synthetic events.
         }
+
+        const pointerId = e.pointerId;
+        const onWindowPointerMove = (ev: PointerEvent) => {
+          handleResizeMove(ev.pointerId, ev.clientX, ev.clientY);
+        };
+        const onWindowPointerEnd = (ev: PointerEvent) => {
+          if (ev.pointerId !== pointerId) return;
+          finishResizeSession(ev.pointerId);
+        };
+        window.addEventListener('pointermove', onWindowPointerMove);
+        window.addEventListener('pointerup', onWindowPointerEnd);
+        window.addEventListener('pointercancel', onWindowPointerEnd);
+        resizeWindowCleanupRef.current = () => {
+          window.removeEventListener('pointermove', onWindowPointerMove);
+          window.removeEventListener('pointerup', onWindowPointerEnd);
+          window.removeEventListener('pointercancel', onWindowPointerEnd);
+        };
+
         bringToFront();
       },
       onPointerMove: onResizePointerMove,
       onPointerUp: finishResize,
       onPointerCancel: finishResize,
-      onDoubleClick: onResizeDoubleClick,
       onClick: onResizeClick,
       'data-no-drag': true,
-      title: '드래그하여 크기 조절 · 더블클릭으로 위치·크기 초기화',
+      title: '드래그하여 크기 조절',
       'aria-label': RESIZE_EDGE_LABEL[edge],
     }),
-    [panelId, bringToFront, onResizePointerMove, finishResize, onResizeDoubleClick, onResizeClick],
+    [
+      panelId,
+      bringToFront,
+      detachResizeWindowListeners,
+      handleResizeMove,
+      finishResizeSession,
+      onResizePointerMove,
+      finishResize,
+      onResizeClick,
+    ],
   );
 
   const activeRawPos = liveResizePos ?? liveDragPos ?? storedPos;
@@ -699,19 +884,24 @@ export function useDraggablePanel(
       return dockedStyle;
     }
 
-    const effectiveW = clampedSize ? clampedSize.width : measuredSize.width;
+    const effectiveW = clampedSize
+      ? clampedSize.width
+      : measuredSize
+        ? measuredSize.width
+        : resolvedBounds.minWidth;
     const effectiveH = isCollapsed
-      ? measuredSize.height
+      ? measuredSize?.height ?? 48
       : clampedSize
         ? clampedSize.height
-        : measuredSize.height;
-
-    const effectiveMinExpanded =
-      isDragging || isResizing || isCollapsed
-        ? 0
-        : clampedSize
-          ? Math.min(minExpandedHeight, clampedSize.height)
+        : measuredSize
+          ? measuredSize.height
           : minExpandedHeight;
+
+    const effectiveMinExpanded = isCollapsed
+      ? 0
+      : clampedSize
+        ? Math.min(minExpandedHeight, clampedSize.height)
+        : minExpandedHeight;
 
     const clampedPos =
       isResizing && liveResizePos
@@ -761,8 +951,7 @@ export function useDraggablePanel(
     viewport,
     isFloating,
     isCollapsed,
-    measuredSize.width,
-    measuredSize.height,
+    measuredSize,
     isDragging,
     minExpandedHeight,
     isFrontPanel,
@@ -775,7 +964,7 @@ export function useDraggablePanel(
       onPointerUp: finishDrag,
       onPointerCancel: finishDrag,
       onDoubleClick: onDragDoubleClick,
-      title: '드래그하여 이동 · 더블클릭으로 위치·크기 초기화',
+      title: '드래그하여 이동 · 더블클릭으로 기본 위치로 복원',
     }),
     [onDragPointerDown, onDragPointerMove, finishDrag, onDragDoubleClick],
   );
@@ -789,7 +978,7 @@ export function useDraggablePanel(
     panelStyle,
     dragHandleProps,
     getResizeHandleProps,
-    resetPosition: resetLayout,
+    resetPosition,
     resetLayout,
     bringToFront,
   };

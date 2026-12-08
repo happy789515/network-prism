@@ -477,6 +477,9 @@ export function FileTransferDrawer(): JSX.Element | null {
       ? 'w-[min(980px,calc(100vw-32px))]'
       : 'w-[min(460px,calc(100vw-32px))]';
 
+  const hasCustomWidth = panelStyle?.width !== undefined;
+  const hasCustomHeight = panelStyle?.height !== undefined;
+
   const conflictOptions: Array<{ value: UiConflictPolicy; label: string; activeClass: string }> = [
     {
       value: 'overwrite',
@@ -504,7 +507,13 @@ export function FileTransferDrawer(): JSX.Element | null {
         onWheel={(e) => e.stopPropagation()}
         onPointerDown={bringToFront}
         aria-label="COSMOS COMMANDER 양방향 파일 전송"
-        className={`relative pointer-events-auto ${defaultWidthClass} h-[min(660px,100%)] max-w-[calc(100vw-32px)] max-h-full flex flex-col rounded-2xl bg-slate-950/82 backdrop-blur-md border ${
+        className={`${isFloating ? '' : 'relative '}pointer-events-auto ${
+          hasCustomWidth ? '' : `${defaultWidthClass} max-w-[calc(100vw-32px)] `
+        }${
+          hasCustomHeight ? '' : 'h-[min(660px,100%)] '
+        }${
+          isFloating || hasCustomHeight ? '' : 'max-h-full '
+        }flex flex-col rounded-2xl bg-slate-950/82 backdrop-blur-md border ${
           isDragging || isResizing
             ? 'border-cyan-300/75 shadow-[0_0_40px_rgba(0,240,255,0.28)]'
             : 'border-cyan-500/30 shadow-[0_0_32px_rgba(0,240,255,0.16)]'

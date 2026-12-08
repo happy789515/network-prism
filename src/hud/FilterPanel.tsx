@@ -266,6 +266,9 @@ export function FilterPanel(): JSX.Element | null {
     return null;
   }
 
+  const hasCustomWidth = panelStyle?.width !== undefined;
+  const hasCustomHeight = panelStyle?.height !== undefined;
+
   return (
     <aside
       ref={panelRef}
@@ -273,7 +276,11 @@ export function FilterPanel(): JSX.Element | null {
       onWheel={(e) => e.stopPropagation()}
       onPointerDown={bringToFront}
       aria-label="프리즘 필터 및 워프"
-      className={`relative pointer-events-auto w-72 lg:w-80 max-h-full flex flex-col rounded-2xl bg-slate-950/70 backdrop-blur-md border ${
+      className={`${isFloating ? '' : 'relative '}pointer-events-auto ${
+        hasCustomWidth ? '' : 'w-72 lg:w-80 '
+      }${
+        isFloating || hasCustomHeight ? '' : 'max-h-full '
+      }flex flex-col rounded-2xl bg-slate-950/70 backdrop-blur-md border ${
         isDragging || isResizing
           ? 'border-cyan-300/70 shadow-[0_0_34px_rgba(0,240,255,0.22)]'
           : 'border-cyan-500/20 shadow-[0_0_25px_rgba(0,240,255,0.08)]'
