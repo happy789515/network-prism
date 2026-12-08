@@ -75,6 +75,8 @@ const CDN_ENDPOINTS: &[MockRemoteEndpoint] = &[
     MockRemoteEndpoint { ip: Ipv4Addr::new(104, 16, 249, 249), hostname: "cdn.cloudflare.net", protocol: ProtocolKind::Https, port: 443 },
 ];
 
+const ANOMALY_EXFIL_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 99, 201);
+
 const RADAR_SCANNERS: &[MockRemoteEndpoint] = &[
     MockRemoteEndpoint { ip: Ipv4Addr::new(185, 220, 101, 47), hostname: "scanner-node-185.example.net", protocol: ProtocolKind::Icmp, port: 0 },
     MockRemoteEndpoint { ip: Ipv4Addr::new(45, 155, 205, 91), hostname: "probe-45-155.example.net", protocol: ProtocolKind::Tcp, port: 22 },
@@ -313,6 +315,65 @@ impl MockTrafficSource {
                         _ => rng.gen_range(128..=1480),
                     };
                     out.push(make_meta(proc, remote_ip, proto, remote_port, dir, bytes, timestamp_ms, rng));
+                }
+            }
+            SimulationPreset::AnomalyBurst => {
+                // Header-only synthetic anomaly pattern (Rule 3: no payload bytes):
+                // 1) High BPS/PPS traffic spike to CDN endpoints
+                for i in 0..90usize {
+                    let ep = &CDN_ENDPOINTS[i % CDN_ENDPOINTS.len()];
+                    let proc = if i % 3 == 0 { PROC_CHROME } else { PROC_STEAM };
+                    let bytes = rng.gen_range(1380..=1500);
+                    out.push(make_meta(
+                        proc,
+                        ep.ip,
+                        ep.protocol,
+                        ep.port,
+                        PacketDirection::Inbound,
+                        bytes,
+                        timestamp_ms,
+                        rng,
+                    ));
+                }
+
+                // 2) Multi-IP / multi-port scan burst (ICMP + TCP probes across 24 distinct endpoints)
+                for i in 0..24u8 {
+                    let scan_ip = Ipv4Addr::new(198, 18, 20 + (i / 12), 10 + (i % 12) * 7);
+                    let proto = if i % 3 == 0 {
+                        ProtocolKind::Icmp
+                    } else {
+                        ProtocolKind::Tcp
+                    };
+                    let port = if proto == ProtocolKind::Icmp {
+                        0
+                    } else {
+                        20 + u16::from(i) * 137
+                    };
+                    out.push(make_meta(
+                        PROC_SVCHOST,
+                        scan_ip,
+                        proto,
+                        port,
+                        PacketDirection::Outbound,
+                        rng.gen_range(48..=96),
+                        timestamp_ms,
+                        rng,
+                    ));
+                }
+
+                // 3) Large outbound volume spike to newly appearing remote IP 198.18.99.201
+                for i in 0..20usize {
+                    let port = if i % 2 == 0 { 443 } else { 8443 };
+                    out.push(make_meta(
+                        PROC_CODE,
+                        ANOMALY_EXFIL_IP,
+                        ProtocolKind::Https,
+                        port,
+                        PacketDirection::Outbound,
+                        rng.gen_range(1400..=1480),
+                        timestamp_ms,
+                        rng,
+                    ));
                 }
             }
         }
@@ -555,6 +616,25 @@ mod tests {
             }
         }
         assert!(unique_ips.len() >= 200, "expected >= 200 unique stars, got {}", unique_ips.len());
+
+        MockTrafficSource::generate_tick_packets(SimulationPreset::AnomalyBurst, 6, &mut rng, 1500, &mut buf);
+        assert!(buf.len() >= 130, "expected high PPS burst, got {}", buf.len());
+        let exfil_out_bytes: u32 = buf
+            .iter()
+            .filter(|p| p.remote_ip() == Ipv4Addr::new(198, 18, 99, 201) && p.direction == PacketDirection::Outbound)
+            .map(|p| p.bytes)
+            .sum();
+        assert!(
+            exfil_out_bytes >= 25_000,
+            "expected large outbound transfer to 198.18.99.201, got {exfil_out_bytes}"
+        );
+        let scan_ips: HashSet<Ipv4Addr> = buf
+            .iter()
+            .filter(|p| p.remote_ip().octets()[0] == 198 && p.remote_ip().octets()[1] == 18 && p.remote_ip() != Ipv4Addr::new(198, 18, 99, 201))
+            .map(|p| p.remote_ip())
+            .collect();
+        assert!(scan_ips.len() >= 20, "expected multi-IP scan burst, got {}", scan_ips.len());
+        assert!(buf.iter().any(|p| p.protocol == ProtocolKind::Icmp));
     }
 
     #[test]

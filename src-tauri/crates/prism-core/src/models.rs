@@ -62,6 +62,7 @@ pub enum SimulationPreset {
     WarpDownload,
     RadarSweep,
     SupernovaStress,
+    AnomalyBurst,
 }
 
 impl SimulationPreset {
@@ -72,6 +73,7 @@ impl SimulationPreset {
             Self::WarpDownload => 2,
             Self::RadarSweep => 3,
             Self::SupernovaStress => 4,
+            Self::AnomalyBurst => 5,
         }
     }
 
@@ -82,6 +84,7 @@ impl SimulationPreset {
             2 => Self::WarpDownload,
             3 => Self::RadarSweep,
             4 => Self::SupernovaStress,
+            5 => Self::AnomalyBurst,
             _ => Self::DailyBrowsing,
         }
     }
@@ -152,6 +155,17 @@ pub enum RemoteAgentStatus {
     Ready,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostTopologyMetaDto {
+    pub interface_name: Option<String>,
+    pub subnet_cidr: Option<String>,
+    pub subnet_mask: Option<String>,
+    pub gateway_ip: Option<String>,
+    pub parent_host_id: Option<String>,
+    pub tunnel_via_host: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostInfoDto {
@@ -179,6 +193,51 @@ pub struct HostInfoDto {
     pub expected_agent_version: Option<String>,
     #[serde(default = "default_true")]
     pub auto_connect: bool,
+    #[serde(default)]
+    pub topology: Option<HostTopologyMetaDto>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AnomalyKind {
+    TrafficSpike,
+    PortScanBurst,
+    NewHostOutbound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AnomalySeverity {
+    Warning,
+    Critical,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AnomalyAlertDto {
+    pub id: String,
+    pub timestamp_ms: u64,
+    pub host_id: String,
+    pub host_label: String,
+    pub kind: AnomalyKind,
+    pub severity: AnomalySeverity,
+    pub title: String,
+    pub reason: String,
+    pub remote_ip: Option<String>,
+    pub hostname: Option<String>,
+    pub pid: Option<u32>,
+    pub process_name: Option<String>,
+    pub metric_value: u64,
+    pub acknowledged: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundSettingsDto {
+    pub minimize_to_tray_on_close: bool,
+    pub anomaly_notifications_enabled: bool,
+    pub monitoring_paused: bool,
+    pub unread_alert_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -509,6 +568,9 @@ mod tests {
         assert_eq!(serde_json::to_string(&SimulationPreset::WarpDownload).unwrap(), "\"warp-download\"");
         assert_eq!(serde_json::to_string(&SimulationPreset::RadarSweep).unwrap(), "\"radar-sweep\"");
         assert_eq!(serde_json::to_string(&SimulationPreset::SupernovaStress).unwrap(), "\"supernova-stress\"");
+        assert_eq!(serde_json::to_string(&SimulationPreset::AnomalyBurst).unwrap(), "\"anomaly-burst\"");
+        assert_eq!(SimulationPreset::AnomalyBurst.to_u8(), 5);
+        assert_eq!(SimulationPreset::from_u8(5), SimulationPreset::AnomalyBurst);
 
         assert_eq!(serde_json::to_string(&CaptureHealth::Running).unwrap(), "\"running\"");
         assert_eq!(serde_json::to_string(&CaptureHealth::ElevationRequired).unwrap(), "\"elevation-required\"");
@@ -686,12 +748,26 @@ mod tests {
             remote_agent_version: None,
             expected_agent_version: Some("0.1.0".to_string()),
             auto_connect: true,
+            topology: Some(HostTopologyMetaDto {
+                interface_name: Some("eth0".to_string()),
+                subnet_cidr: Some("10.0.0.0/24".to_string()),
+                subnet_mask: Some("255.255.255.0".to_string()),
+                gateway_ip: Some("10.0.0.1".to_string()),
+                parent_host_id: Some("local".to_string()),
+                tunnel_via_host: Some("10.0.0.5:22".to_string()),
+            }),
         };
         let json: serde_json::Value = serde_json::to_value(&dto).unwrap();
         assert_eq!(json["agentStatus"], "not-installed");
         assert_eq!(json["remoteAgentVersion"], serde_json::Value::Null);
         assert_eq!(json["expectedAgentVersion"], "0.1.0");
         assert_eq!(json["autoConnect"], true);
+        assert_eq!(json["topology"]["interfaceName"], "eth0");
+        assert_eq!(json["topology"]["subnetCidr"], "10.0.0.0/24");
+        assert_eq!(json["topology"]["subnetMask"], "255.255.255.0");
+        assert_eq!(json["topology"]["gatewayIp"], "10.0.0.1");
+        assert_eq!(json["topology"]["parentHostId"], "local");
+        assert_eq!(json["topology"]["tunnelViaHost"], "10.0.0.5:22");
 
         let legacy = serde_json::json!({
             "hostId": "legacy-1",
@@ -712,6 +788,7 @@ mod tests {
         assert_eq!(parsed.remote_agent_version, None);
         assert_eq!(parsed.expected_agent_version, None);
         assert!(parsed.auto_connect);
+        assert_eq!(parsed.topology, None);
     }
 
     #[test]
@@ -876,5 +953,64 @@ mod tests {
         assert_eq!(lval["drives"][0]["kind"], "drive");
         assert_eq!(lval["entries"][0]["isDir"], false);
         assert_eq!(lval["entries"][0]["modifiedMs"], 1_700_000_000_000u64);
+    }
+
+    #[test]
+    fn anomaly_and_background_settings_dtos_serialize_camel_case_contract() {
+        assert_eq!(serde_json::to_string(&AnomalyKind::TrafficSpike).unwrap(), "\"traffic-spike\"");
+        assert_eq!(serde_json::to_string(&AnomalyKind::PortScanBurst).unwrap(), "\"port-scan-burst\"");
+        assert_eq!(serde_json::to_string(&AnomalyKind::NewHostOutbound).unwrap(), "\"new-host-outbound\"");
+        assert_eq!(serde_json::to_string(&AnomalySeverity::Warning).unwrap(), "\"warning\"");
+        assert_eq!(serde_json::to_string(&AnomalySeverity::Critical).unwrap(), "\"critical\"");
+
+        let alert = AnomalyAlertDto {
+            id: "anom-1".to_string(),
+            timestamp_ms: 1_700_000_000_500,
+            host_id: "local".to_string(),
+            host_label: "My PC".to_string(),
+            kind: AnomalyKind::NewHostOutbound,
+            severity: AnomalySeverity::Critical,
+            title: "신규 원격지 대량 송신".to_string(),
+            reason: "198.18.99.201 outbound spike".to_string(),
+            remote_ip: Some("198.18.99.201".to_string()),
+            hostname: None,
+            pid: Some(14280),
+            process_name: Some("chrome.exe".to_string()),
+            metric_value: 2_500_000,
+            acknowledged: false,
+        };
+        let aval = serde_json::to_value(&alert).unwrap();
+        for key in [
+            "id",
+            "timestampMs",
+            "hostId",
+            "hostLabel",
+            "kind",
+            "severity",
+            "title",
+            "reason",
+            "remoteIp",
+            "hostname",
+            "pid",
+            "processName",
+            "metricValue",
+            "acknowledged",
+        ] {
+            assert!(aval.get(key).is_some(), "missing camelCase key {key}");
+        }
+        assert_eq!(aval["kind"], "new-host-outbound");
+        assert_eq!(aval["severity"], "critical");
+
+        let bg = BackgroundSettingsDto {
+            minimize_to_tray_on_close: true,
+            anomaly_notifications_enabled: true,
+            monitoring_paused: false,
+            unread_alert_count: 3,
+        };
+        let bval = serde_json::to_value(&bg).unwrap();
+        assert_eq!(bval["minimizeToTrayOnClose"], true);
+        assert_eq!(bval["anomalyNotificationsEnabled"], true);
+        assert_eq!(bval["monitoringPaused"], false);
+        assert_eq!(bval["unreadAlertCount"], 3);
     }
 }

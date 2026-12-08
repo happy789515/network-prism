@@ -7,9 +7,9 @@ use crate::firewall::{new_blocked_ip_map, validate_blockable_ip, BlockedIpEntry,
 use crate::mapper::{HostResolver, ProcessMapper};
 use crate::models::{
     now_epoch_ms, BlockIpResultDto, BlockedIpDto, DeployAgentResultDto, HostConnectionHealth,
-    HostInfoDto, HostOs, HostTransportMode, KillProcessResultDto, PacketDirection, PacketTickBatch,
-    ProtocolKind, RawPacketMeta, RegisterHostRequestDto, RemoteAgentStatus, SshAuthMode,
-    SshTunnelConfigDto, UpdateHostRequestDto, LOCAL_HOST_ID,
+    HostInfoDto, HostOs, HostTopologyMetaDto, HostTransportMode, KillProcessResultDto,
+    PacketDirection, PacketTickBatch, ProtocolKind, RawPacketMeta, RegisterHostRequestDto,
+    RemoteAgentStatus, SshAuthMode, SshTunnelConfigDto, UpdateHostRequestDto, LOCAL_HOST_ID,
 };
 use crate::transfer::agent::AgentTransferInbound;
 use crate::transfer::demo_fs::DemoVirtualFs;
@@ -78,6 +78,241 @@ fn current_local_os() -> HostOs {
     #[cfg(not(windows))]
     {
         HostOs::Linux
+    }
+}
+
+fn ipv4_prefix_to_mask(prefix_len: u8) -> String {
+    let clamped = prefix_len.min(32);
+    let mask_bits: u32 = if clamped == 0 {
+        0
+    } else {
+        u32::MAX << (32 - clamped)
+    };
+    Ipv4Addr::from(mask_bits).to_string()
+}
+
+fn ipv4_network_cidr(ip: Ipv4Addr, prefix_len: u8) -> String {
+    let clamped = prefix_len.min(32);
+    let mask_bits: u32 = if clamped == 0 {
+        0
+    } else {
+        u32::MAX << (32 - clamped)
+    };
+    let net = Ipv4Addr::from(u32::from(ip) & mask_bits);
+    format!("{net}/{clamped}")
+}
+
+fn fallback_gateway_for_ip(ip: Ipv4Addr) -> String {
+    let [a, b, c, _] = ip.octets();
+    format!("{a}.{b}.{c}.1")
+}
+
+#[cfg(windows)]
+fn detect_windows_adapter_topology(preferred_ip: Option<Ipv4Addr>) -> Option<HostTopologyMetaDto> {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX,
+        IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_INCLUDE_PREFIX;
+    let mut size: u32 = 16 * 1024;
+    let mut buf = vec![0u8; size as usize];
+
+    for _ in 0..3 {
+        let ptr = buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        let res = unsafe { GetAdaptersAddresses(AF_INET.0 as u32, flags, None, Some(ptr), &mut size) };
+        if res == NO_ERROR.0 {
+            break;
+        }
+        if res == ERROR_BUFFER_OVERFLOW.0 && size > 0 {
+            buf.resize(size as usize, 0);
+            continue;
+        }
+        return None;
+    }
+
+    let mut best: Option<(bool, HostTopologyMetaDto)> = None;
+    let mut cur = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !cur.is_null() {
+        let adapter = unsafe { &*cur };
+        cur = adapter.Next;
+
+        if adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK || adapter.OperStatus != IfOperStatusUp {
+            continue;
+        }
+
+        let iface_name = if !adapter.FriendlyName.0.is_null() {
+            unsafe { adapter.FriendlyName.to_string().ok() }
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+
+        let mut unicast_match: Option<(Ipv4Addr, u8)> = None;
+        let mut first_unicast: Option<(Ipv4Addr, u8)> = None;
+        let mut u_cur = adapter.FirstUnicastAddress;
+        while !u_cur.is_null() {
+            let ua = unsafe { &*u_cur };
+            u_cur = ua.Next;
+            let sa = ua.Address.lpSockaddr;
+            if sa.is_null() {
+                continue;
+            }
+            let family = unsafe { (*sa).sa_family };
+            if family == AF_INET {
+                let sin = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
+                let ip = Ipv4Addr::from(u32::from_be(unsafe { sin.sin_addr.S_un.S_addr }));
+                if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
+                    let prefix = if ua.OnLinkPrefixLength <= 32 {
+                        ua.OnLinkPrefixLength
+                    } else {
+                        24
+                    };
+                    if first_unicast.is_none() {
+                        first_unicast = Some((ip, prefix));
+                    }
+                    if preferred_ip == Some(ip) {
+                        unicast_match = Some((ip, prefix));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some((ip, prefix)) = unicast_match.or(first_unicast) else {
+            continue;
+        };
+
+        let mut gateway_ip: Option<String> = None;
+        let mut g_cur = adapter.FirstGatewayAddress;
+        while !g_cur.is_null() {
+            let ga = unsafe { &*g_cur };
+            g_cur = ga.Next;
+            let sa = ga.Address.lpSockaddr;
+            if sa.is_null() {
+                continue;
+            }
+            let family = unsafe { (*sa).sa_family };
+            if family == AF_INET {
+                let sin = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
+                let gw = Ipv4Addr::from(u32::from_be(unsafe { sin.sin_addr.S_un.S_addr }));
+                if !gw.is_unspecified() {
+                    gateway_ip = Some(gw.to_string());
+                    break;
+                }
+            }
+        }
+
+        let is_preferred = preferred_ip == Some(ip);
+        let meta = HostTopologyMetaDto {
+            interface_name: iface_name.or_else(|| Some("Ethernet".to_string())),
+            subnet_cidr: Some(ipv4_network_cidr(ip, prefix)),
+            subnet_mask: Some(ipv4_prefix_to_mask(prefix)),
+            gateway_ip: gateway_ip.or_else(|| Some(fallback_gateway_for_ip(ip))),
+            parent_host_id: None,
+            tunnel_via_host: None,
+        };
+
+        if is_preferred {
+            return Some(meta);
+        }
+        if best.is_none() {
+            best = Some((meta.gateway_ip.is_some(), meta));
+        }
+        let _ = core::mem::size_of::<*const c_void>();
+    }
+
+    best.map(|(_, m)| m)
+}
+
+fn detect_local_topology(preferred_ip: Option<Ipv4Addr>) -> HostTopologyMetaDto {
+    #[cfg(windows)]
+    if let Some(meta) = detect_windows_adapter_topology(preferred_ip) {
+        return meta;
+    }
+
+    let ip = preferred_ip.unwrap_or(Ipv4Addr::new(192, 168, 1, 42));
+    HostTopologyMetaDto {
+        interface_name: Some("Primary IPv4".to_string()),
+        subnet_cidr: Some(ipv4_network_cidr(ip, 24)),
+        subnet_mask: Some(ipv4_prefix_to_mask(24)),
+        gateway_ip: Some(fallback_gateway_for_ip(ip)),
+        parent_host_id: None,
+        tunnel_via_host: None,
+    }
+}
+
+fn default_interface_name_for_os(os: HostOs) -> String {
+    match os {
+        HostOs::Windows => "Ethernet".to_string(),
+        HostOs::Linux => "eth0".to_string(),
+    }
+}
+
+fn first_ipv4_from_list(host_ips: &[String]) -> Option<Ipv4Addr> {
+    host_ips
+        .iter()
+        .filter_map(|raw| raw.parse::<Ipv4Addr>().ok())
+        .find(|ip| !ip.is_loopback() && !ip.is_unspecified())
+}
+
+fn extract_host_ip_from_endpoint(endpoint: Option<&str>) -> Option<Ipv4Addr> {
+    let ep = endpoint?.trim();
+    let without_scheme = ep
+        .strip_prefix("ws://")
+        .or_else(|| ep.strip_prefix("wss://"))
+        .unwrap_or(ep);
+    let host_part = without_scheme.split('/').next()?;
+    let ip_part = host_part.split(':').next()?;
+    ip_part.parse::<Ipv4Addr>().ok()
+}
+
+fn build_remote_topology(
+    os: HostOs,
+    transport: HostTransportMode,
+    endpoint: Option<&str>,
+    ssh_config: Option<&SshTunnelConfigDto>,
+    host_ips: &[String],
+) -> HostTopologyMetaDto {
+    let primary_ip = first_ipv4_from_list(host_ips)
+        .or_else(|| extract_host_ip_from_endpoint(endpoint))
+        .or_else(|| {
+            ssh_config
+                .and_then(|c| c.ssh_host.trim().parse::<Ipv4Addr>().ok())
+                .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        });
+
+    let (subnet_cidr, subnet_mask, gateway_ip) = match primary_ip {
+        Some(ip) => (
+            Some(ipv4_network_cidr(ip, 24)),
+            Some(ipv4_prefix_to_mask(24)),
+            Some(fallback_gateway_for_ip(ip)),
+        ),
+        None => (None, None, None),
+    };
+
+    let (parent_host_id, tunnel_via_host) = match transport {
+        HostTransportMode::Direct => (None, None),
+        HostTransportMode::SshTunnel => (
+            Some(LOCAL_HOST_ID.to_string()),
+            ssh_config.map(|c| format!("{}:{}", c.ssh_host.trim(), c.ssh_port)),
+        ),
+    };
+
+    HostTopologyMetaDto {
+        interface_name: Some(default_interface_name_for_os(os)),
+        subnet_cidr,
+        subnet_mask,
+        gateway_ip,
+        parent_host_id,
+        tunnel_via_host,
     }
 }
 
@@ -362,6 +597,8 @@ impl DemoGalaxyState {
     }
 }
 
+pub type BatchObserver = Arc<dyn Fn(&str, &PacketTickBatch) + Send + Sync>;
+
 pub struct HostHub {
     hosts: Arc<RwLock<HashMap<String, HostRecord>>>,
     host_order: Arc<RwLock<Vec<String>>>,
@@ -372,6 +609,8 @@ pub struct HostHub {
     app_handle: Arc<RwLock<Option<AppHandle>>>,
     persistence_path: RwLock<Option<PathBuf>>,
     excluded_pids: Arc<RwLock<HashSet<u32>>>,
+    monitoring_paused: Arc<AtomicBool>,
+    batch_observer: Arc<RwLock<Option<BatchObserver>>>,
     next_seq: AtomicU64,
 }
 
@@ -384,6 +623,8 @@ impl HostHub {
         if !local_ips.iter().any(|ip| ip == "192.168.1.42") {
             local_ips.push("192.168.1.42".to_string());
         }
+        let primary_local_ip = first_ipv4_from_list(&local_ips);
+        let local_topology = detect_local_topology(primary_local_ip);
 
         let local_record = HostRecord {
             info: HostInfoDto {
@@ -405,6 +646,7 @@ impl HostHub {
                 remote_agent_version: None,
                 expected_agent_version: None,
                 auto_connect: false,
+                topology: Some(local_topology),
             },
             token: String::new(),
             ssh_password: None,
@@ -430,8 +672,18 @@ impl HostHub {
             app_handle: Arc::new(RwLock::new(None)),
             persistence_path: RwLock::new(None),
             excluded_pids: Arc::new(RwLock::new(initial_excluded)),
+            monitoring_paused: Arc::new(AtomicBool::new(false)),
+            batch_observer: Arc::new(RwLock::new(None)),
             next_seq: AtomicU64::new(1),
         }
+    }
+
+    pub fn set_monitoring_paused(&self, paused: bool) {
+        self.monitoring_paused.store(paused, Ordering::Release);
+    }
+
+    pub fn set_batch_observer(&self, observer: BatchObserver) {
+        *self.batch_observer.write() = Some(observer);
     }
 
     pub fn excluded_pids(&self) -> Arc<RwLock<HashSet<u32>>> {
@@ -466,6 +718,8 @@ impl HostHub {
                     if !local.info.host_ips.iter().any(|existing| existing == ip) {
                         local.info.host_ips.insert(0, ip.to_string());
                     }
+                    let parsed_ip = ip.parse::<Ipv4Addr>().ok();
+                    local.info.topology = Some(detect_local_topology(parsed_ip));
                 }
             }
         }
@@ -516,6 +770,13 @@ impl HostHub {
             } else {
                 None
             };
+            let topology = build_remote_topology(
+                rec.os,
+                rec.transport,
+                rec.endpoint.as_deref(),
+                rec.ssh_config.as_ref(),
+                &[],
+            );
             let info = HostInfoDto {
                 host_id: rec.host_id.clone(),
                 label: rec.label,
@@ -539,6 +800,7 @@ impl HostHub {
                 remote_agent_version: None,
                 expected_agent_version,
                 auto_connect: rec.auto_connect,
+                topology: Some(topology),
             };
             order.push(rec.host_id.clone());
             hosts.insert(
@@ -691,6 +953,13 @@ impl HostHub {
             } else {
                 None
             };
+            let topology = build_remote_topology(
+                req.os,
+                req.transport,
+                endpoint.as_deref(),
+                ssh_config.as_ref(),
+                &[],
+            );
             let info = HostInfoDto {
                 host_id: candidate.clone(),
                 label,
@@ -710,6 +979,7 @@ impl HostHub {
                 remote_agent_version: None,
                 expected_agent_version,
                 auto_connect: req.auto_connect,
+                topology: Some(topology),
             };
             order.push(candidate.clone());
             hosts.insert(
@@ -935,6 +1205,13 @@ impl HostHub {
                 } else {
                     None
                 };
+                rec.info.topology = Some(build_remote_topology(
+                    rec.info.os,
+                    rec.info.transport,
+                    rec.info.endpoint.as_deref(),
+                    rec.info.ssh_config.as_ref(),
+                    &rec.info.host_ips,
+                ));
                 rec.cached_blocked_ips.clear();
 
                 let is_pw_ssh = rec.info.transport == HostTransportMode::SshTunnel
@@ -1099,6 +1376,8 @@ impl HostHub {
         let deploy_locks_ref = Arc::clone(&self.deploy_locks);
         let channel_slot = Arc::clone(&self.channel_slot);
         let app_handle = Arc::clone(&self.app_handle);
+        let monitoring_paused = Arc::clone(&self.monitoring_paused);
+        let batch_observer = Arc::clone(&self.batch_observer);
         let hid = host_id.to_string();
 
         self.emit_hosts_snapshot();
@@ -1115,6 +1394,8 @@ impl HostHub {
                 deploy_locks_ref,
                 channel_slot,
                 app_handle,
+                monitoring_paused,
+                batch_observer,
                 skip_agent_probe,
             )
             .await;
@@ -1405,6 +1686,8 @@ impl HostHub {
             let mut order = self.host_order.write();
             let slot = Self::allocate_free_slot_locked(&hosts);
             let origin = compute_galaxy_origin(slot);
+            let demo_ips = vec![own_ip.to_string()];
+            let topology = build_remote_topology(os, HostTransportMode::Direct, None, None, &demo_ips);
             let info = HostInfoDto {
                 host_id: host_id.to_string(),
                 label: label.to_string(),
@@ -1412,7 +1695,7 @@ impl HostHub {
                 transport: HostTransportMode::Direct,
                 endpoint: None,
                 ssh_config: None,
-                host_ips: vec![own_ip.to_string()],
+                host_ips: demo_ips,
                 health: HostConnectionHealth::Simulated,
                 simulated: true,
                 allow_control: true,
@@ -1424,6 +1707,7 @@ impl HostHub {
                 remote_agent_version: None,
                 expected_agent_version: None,
                 auto_connect: false,
+                topology: Some(topology),
             };
             order.push(host_id.to_string());
             hosts.insert(
@@ -1451,7 +1735,17 @@ impl HostHub {
         let cancel = CancelSignal::new();
 
         let channel_slot = Arc::clone(&self.channel_slot);
+        let monitoring_paused = Arc::clone(&self.monitoring_paused);
+        let batch_observer = Arc::clone(&self.batch_observer);
+        let demo_label = label.to_string();
         let sink: BatchSink = Arc::new(move |batch| {
+            if monitoring_paused.load(Ordering::Acquire) {
+                return;
+            }
+            let observer = batch_observer.read().clone();
+            if let Some(obs) = observer {
+                obs(&demo_label, &batch);
+            }
             let maybe_ch = channel_slot.read().clone();
             if let Some(ch) = maybe_ch {
                 let _ = ch.send(batch);
@@ -2316,6 +2610,8 @@ async fn run_remote_connection(
     deploy_locks: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     channel_slot: Arc<RwLock<Option<Channel<PacketTickBatch>>>>,
     app_handle: Arc<RwLock<Option<AppHandle>>>,
+    monitoring_paused: Arc<AtomicBool>,
+    batch_observer: Arc<RwLock<Option<BatchObserver>>>,
     skip_agent_probe: bool,
 ) {
     let is_linux_ssh = record.info.transport == HostTransportMode::SshTunnel
@@ -2923,6 +3219,8 @@ async fn run_remote_connection(
             &conn,
             &channel_slot,
             &app_handle,
+            &monitoring_paused,
+            &batch_observer,
         );
     }
     let mut cancel_rx = conn.cancel.subscribe();
@@ -2970,6 +3268,8 @@ async fn run_remote_connection(
                                 &conn,
                                 &channel_slot,
                                 &app_handle,
+                                &monitoring_paused,
+                                &batch_observer,
                             );
                         }
                     }
@@ -3021,6 +3321,8 @@ fn handle_server_message(
     conn: &Arc<ActiveRemoteConn>,
     channel_slot: &Arc<RwLock<Option<Channel<PacketTickBatch>>>>,
     app_handle: &Arc<RwLock<Option<AppHandle>>>,
+    monitoring_paused: &Arc<AtomicBool>,
+    batch_observer: &Arc<RwLock<Option<BatchObserver>>>,
 ) {
     match msg {
         AgentServerMessage::Handshake {
@@ -3046,6 +3348,13 @@ fn handle_server_message(
                     rec.info.allow_control = allow_control;
                     rec.info.health = HostConnectionHealth::Connected;
                     rec.info.message = None;
+                    rec.info.topology = Some(build_remote_topology(
+                        os,
+                        rec.info.transport,
+                        rec.info.endpoint.as_deref(),
+                        rec.info.ssh_config.as_ref(),
+                        &rec.info.host_ips,
+                    ));
                     rec.cached_blocked_ips.clear();
                     for mut dto in blocked_ips {
                         dto.host_id = host_id.to_string();
@@ -3063,7 +3372,19 @@ fn handle_server_message(
             }
         }
         AgentServerMessage::Tick { mut batch } => {
+            if monitoring_paused.load(Ordering::Acquire) {
+                return;
+            }
             batch.host_id = host_id.to_string();
+            let host_label = hosts
+                .read()
+                .get(host_id)
+                .map(|r| r.info.label.clone())
+                .unwrap_or_else(|| host_id.to_string());
+            let observer = batch_observer.read().clone();
+            if let Some(obs) = observer {
+                obs(&host_label, &batch);
+            }
             let maybe_ch = channel_slot.read().clone();
             if let Some(ch) = maybe_ch {
                 let _ = ch.send(batch);
@@ -4773,5 +5094,107 @@ mod tests {
             .unwrap();
         assert_eq!(after_cancel.health, HostConnectionHealth::Connected);
         assert_eq!(after_cancel.message.as_deref(), Some("fresh connection"));
+    }
+
+    #[test]
+    fn host_topology_is_populated_for_local_demo_direct_and_ssh_tunnel_hosts() {
+        let slot = Arc::new(RwLock::new(None));
+        let hub = HostHub::new(slot);
+
+        let local = hub.list_hosts().into_iter().find(|h| h.host_id == LOCAL_HOST_ID).unwrap();
+        let local_topo = local.topology.expect("local host should have topology");
+        assert!(local_topo.interface_name.is_some());
+        assert!(local_topo.subnet_cidr.is_some());
+        assert!(local_topo.subnet_mask.is_some());
+        assert!(local_topo.gateway_ip.is_some());
+        assert_eq!(local_topo.parent_host_id, None);
+        assert_eq!(local_topo.tunnel_via_host, None);
+
+        let direct = hub
+            .register_host(RegisterHostRequestDto {
+                label: "Direct Edge".to_string(),
+                os: HostOs::Linux,
+                transport: HostTransportMode::Direct,
+                endpoint: Some("ws://10.55.2.9:7749".to_string()),
+                ssh_config: None,
+                token: "tok".to_string(),
+                ssh_password: None,
+                auto_connect: false,
+            })
+            .unwrap();
+        let direct_topo = direct.topology.expect("direct host should have topology");
+        assert_eq!(direct_topo.interface_name.as_deref(), Some("eth0"));
+        assert_eq!(direct_topo.subnet_cidr.as_deref(), Some("10.55.2.0/24"));
+        assert_eq!(direct_topo.subnet_mask.as_deref(), Some("255.255.255.0"));
+        assert_eq!(direct_topo.gateway_ip.as_deref(), Some("10.55.2.1"));
+        assert_eq!(direct_topo.parent_host_id, None);
+        assert_eq!(direct_topo.tunnel_via_host, None);
+
+        let ssh = hub
+            .register_host(RegisterHostRequestDto {
+                label: "SSH Core".to_string(),
+                os: HostOs::Linux,
+                transport: HostTransportMode::SshTunnel,
+                endpoint: None,
+                ssh_config: Some(SshTunnelConfigDto {
+                    ssh_host: "10.66.7.14".to_string(),
+                    ssh_port: 2222,
+                    ssh_user: "ubuntu".to_string(),
+                    auth_mode: SshAuthMode::Key,
+                    identity_file: None,
+                    remote_agent_port: 7749,
+                }),
+                token: "tok".to_string(),
+                ssh_password: None,
+                auto_connect: false,
+            })
+            .unwrap();
+        let ssh_topo = ssh.topology.expect("ssh-tunnel host should have topology");
+        assert_eq!(ssh_topo.parent_host_id.as_deref(), Some(LOCAL_HOST_ID));
+        assert_eq!(ssh_topo.tunnel_via_host.as_deref(), Some("10.66.7.14:2222"));
+        assert_eq!(ssh_topo.subnet_cidr.as_deref(), Some("10.66.7.0/24"));
+    }
+
+    #[tokio::test]
+    async fn demo_hosts_populate_topology_and_feed_batch_observer_when_unpaused() {
+        use std::sync::atomic::AtomicUsize;
+
+        let slot = Arc::new(RwLock::new(None));
+        let hub = HostHub::new(slot);
+        let observed = Arc::new(AtomicUsize::new(0));
+        let observed_c = Arc::clone(&observed);
+        hub.set_batch_observer(Arc::new(move |_label, batch| {
+            assert!(
+                batch.host_id == DEMO_LINUX_HOST_ID || batch.host_id == DEMO_WIN_HOST_ID,
+                "unexpected host_id {}",
+                batch.host_id
+            );
+            observed_c.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let hosts = hub.set_multi_galaxy_demo(true);
+        let demo_linux = hosts.iter().find(|h| h.host_id == DEMO_LINUX_HOST_ID).unwrap();
+        let topo = demo_linux.topology.as_ref().expect("demo host topology");
+        assert_eq!(topo.subnet_cidr.as_deref(), Some("10.42.0.0/24"));
+        assert_eq!(topo.gateway_ip.as_deref(), Some("10.42.0.1"));
+
+        for _ in 0..20 {
+            if observed.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(observed.load(Ordering::Relaxed) > 0, "expected demo batches to feed observer");
+
+        hub.set_monitoring_paused(true);
+        let paused_count = observed.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let after_pause = observed.load(Ordering::Relaxed);
+        assert!(
+            after_pause <= paused_count + 1,
+            "expected observer to stop advancing when paused ({paused_count} -> {after_pause})"
+        );
+
+        hub.set_multi_galaxy_demo(false);
     }
 }

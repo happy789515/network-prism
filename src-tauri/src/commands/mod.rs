@@ -1,4 +1,5 @@
-use crate::aggregator::spawn_aggregator_loop;
+use crate::aggregator::{spawn_aggregator_loop, LocalBatchObserver};
+use crate::anomaly::AnomalyDetector;
 use crate::capture::mock::{lookup_mock_hostname, lookup_mock_process_name, MockTrafficSource};
 use crate::capture::raw_socket::{is_process_elevated, RawSocketSource};
 use crate::capture::{CancelSignal, CaptureStartError, PacketSource};
@@ -7,23 +8,38 @@ use crate::firewall::{
     add_windows_firewall_block, cleanup_stale_network_prism_rules, new_blocked_ip_map,
     remove_windows_firewall_block, validate_blockable_ip, BlockedIpEntry, BlockedIpMap,
 };
-use crate::hub::HostHub;
+use crate::hub::{BatchObserver, HostHub};
 use crate::mapper::{HostResolver, ProcessMapper};
 use crate::models::{
-    now_epoch_ms, BlockIpResultDto, BlockedIpDto, CaptureHealth, CaptureMode, CaptureStatusDto,
-    FileConflictPolicy, HostInfoDto, KillProcessResultDto, LocalDirListingDto, PacketTickBatch,
-    ProtocolKind, RawPacketMeta, RegisterHostRequestDto, RemoteDirListingDto, RemoteFileEntryDto,
-    SimulationPreset, TransferJobDto, UpdateHostRequestDto, LOCAL_HOST_ID,
+    now_epoch_ms, AnomalyAlertDto, BackgroundSettingsDto, BlockIpResultDto, BlockedIpDto,
+    CaptureHealth, CaptureMode, CaptureStatusDto, FileConflictPolicy, HostInfoDto,
+    KillProcessResultDto, LocalDirListingDto, PacketTickBatch, ProtocolKind, RawPacketMeta,
+    RegisterHostRequestDto, RemoteDirListingDto, RemoteFileEntryDto, SimulationPreset,
+    TransferJobDto, UpdateHostRequestDto, LOCAL_HOST_ID,
 };
 use crate::transfer::TransferManager;
 use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tokio::sync::{mpsc, Notify};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackgroundSettingsDisk {
+    #[serde(default = "default_true")]
+    minimize_to_tray_on_close: bool,
+    #[serde(default = "default_true")]
+    anomaly_notifications_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
 
 pub struct AppState {
     packet_tx: mpsc::Sender<RawPacketMeta>,
@@ -40,8 +56,49 @@ pub struct AppState {
     status: RwLock<CaptureStatusDto>,
     started: AtomicBool,
     hosts_loaded: AtomicBool,
+    app_handle: Arc<RwLock<Option<AppHandle>>>,
+    anomaly_detector: Arc<Mutex<AnomalyDetector>>,
+    minimize_to_tray_on_close: Arc<AtomicBool>,
+    anomaly_notifications_enabled: Arc<AtomicBool>,
+    monitoring_paused: Arc<AtomicBool>,
+    allow_exit: Arc<AtomicBool>,
+    bg_settings_path: RwLock<Option<PathBuf>>,
     pub hub: Arc<HostHub>,
     pub transfer: Arc<TransferManager>,
+}
+
+fn handle_batch_for_anomalies(
+    detector: &Arc<Mutex<AnomalyDetector>>,
+    app_handle: &Arc<RwLock<Option<AppHandle>>>,
+    monitoring_paused: &Arc<AtomicBool>,
+    anomaly_notifications_enabled: &Arc<AtomicBool>,
+    host_label: &str,
+    batch: &PacketTickBatch,
+) {
+    if monitoring_paused.load(Ordering::Acquire) {
+        return;
+    }
+    let (emitted, unread, latest_title) = {
+        let mut guard = detector.lock();
+        let emitted = guard.inspect_batch(host_label, batch);
+        if emitted.is_empty() {
+            return;
+        }
+        (emitted, guard.unread_count(), guard.latest_unacked_title())
+    };
+
+    let maybe_app = app_handle.read().clone();
+    if let Some(app) = maybe_app {
+        let notify = anomaly_notifications_enabled.load(Ordering::Acquire);
+        let paused = monitoring_paused.load(Ordering::Acquire);
+        for alert in &emitted {
+            let _ = app.emit("anomaly-detected", alert);
+            if notify {
+                crate::tray::send_anomaly_toast(&app, alert);
+            }
+        }
+        crate::tray::update_tray_visuals(&app, unread, paused, latest_title.as_deref());
+    }
 }
 
 fn resolve_target_host_id(host_id: Option<String>) -> String {
@@ -58,7 +115,32 @@ impl AppState {
         let is_admin = is_process_elevated();
         let blocked_ips = new_blocked_ip_map();
         let channel_slot = Arc::new(RwLock::new(None));
+        let app_handle = Arc::new(RwLock::new(None));
+        let anomaly_detector = Arc::new(Mutex::new(AnomalyDetector::new()));
+        let minimize_to_tray_on_close = Arc::new(AtomicBool::new(true));
+        let anomaly_notifications_enabled = Arc::new(AtomicBool::new(true));
+        let monitoring_paused = Arc::new(AtomicBool::new(false));
+        let allow_exit = Arc::new(AtomicBool::new(false));
+
         let hub = Arc::new(HostHub::new(Arc::clone(&channel_slot)));
+        {
+            let detector = Arc::clone(&anomaly_detector);
+            let app_ref = Arc::clone(&app_handle);
+            let paused_ref = Arc::clone(&monitoring_paused);
+            let notify_ref = Arc::clone(&anomaly_notifications_enabled);
+            let observer: BatchObserver = Arc::new(move |host_label, batch| {
+                handle_batch_for_anomalies(
+                    &detector,
+                    &app_ref,
+                    &paused_ref,
+                    &notify_ref,
+                    host_label,
+                    batch,
+                );
+            });
+            hub.set_batch_observer(observer);
+        }
+
         let transfer = Arc::new(TransferManager::new());
 
         Self {
@@ -86,9 +168,216 @@ impl AppState {
             }),
             started: AtomicBool::new(false),
             hosts_loaded: AtomicBool::new(false),
+            app_handle,
+            anomaly_detector,
+            minimize_to_tray_on_close,
+            anomaly_notifications_enabled,
+            monitoring_paused,
+            allow_exit,
+            bg_settings_path: RwLock::new(None),
             hub,
             transfer,
         }
+    }
+
+    pub fn set_app_handle(&self, handle: AppHandle) {
+        *self.app_handle.write() = Some(handle);
+    }
+
+    pub fn init_background_settings(&self, base_data_dir: PathBuf) {
+        let path = base_data_dir.join("background_settings.json");
+        *self.bg_settings_path.write() = Some(path.clone());
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<BackgroundSettingsDisk>(&raw) {
+                self.minimize_to_tray_on_close
+                    .store(parsed.minimize_to_tray_on_close, Ordering::Release);
+                self.anomaly_notifications_enabled
+                    .store(parsed.anomaly_notifications_enabled, Ordering::Release);
+            }
+        }
+    }
+
+    fn persist_background_settings(&self) {
+        let Some(path) = self.bg_settings_path.read().clone() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let payload = BackgroundSettingsDisk {
+            minimize_to_tray_on_close: self.minimize_to_tray_on_close.load(Ordering::Acquire),
+            anomaly_notifications_enabled: self
+                .anomaly_notifications_enabled
+                .load(Ordering::Acquire),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&payload) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
+
+    pub fn should_minimize_to_tray_on_close(&self) -> bool {
+        self.minimize_to_tray_on_close.load(Ordering::Acquire)
+    }
+
+    pub fn is_exit_allowed(&self) -> bool {
+        self.allow_exit.load(Ordering::Acquire)
+    }
+
+    pub fn request_exit(&self) {
+        self.allow_exit.store(true, Ordering::Release);
+    }
+
+    pub fn is_monitoring_paused(&self) -> bool {
+        self.monitoring_paused.load(Ordering::Acquire)
+    }
+
+    pub fn get_background_settings(&self) -> BackgroundSettingsDto {
+        let unread_alert_count = self.anomaly_detector.lock().unread_count();
+        BackgroundSettingsDto {
+            minimize_to_tray_on_close: self.minimize_to_tray_on_close.load(Ordering::Acquire),
+            anomaly_notifications_enabled: self
+                .anomaly_notifications_enabled
+                .load(Ordering::Acquire),
+            monitoring_paused: self.monitoring_paused.load(Ordering::Acquire),
+            unread_alert_count,
+        }
+    }
+
+    pub fn set_background_settings_values(
+        &self,
+        minimize_to_tray_on_close: Option<bool>,
+        anomaly_notifications_enabled: Option<bool>,
+        monitoring_paused: Option<bool>,
+        app: Option<&AppHandle>,
+    ) -> BackgroundSettingsDto {
+        if let Some(val) = minimize_to_tray_on_close {
+            self.minimize_to_tray_on_close.store(val, Ordering::Release);
+        }
+        if let Some(val) = anomaly_notifications_enabled {
+            self.anomaly_notifications_enabled
+                .store(val, Ordering::Release);
+        }
+        if minimize_to_tray_on_close.is_some() || anomaly_notifications_enabled.is_some() {
+            self.persist_background_settings();
+        }
+        if let Some(paused) = monitoring_paused {
+            self.set_monitoring_paused_internal(paused, app);
+        }
+        self.get_background_settings()
+    }
+
+    pub fn set_monitoring_paused_with_app(&self, app: &AppHandle, paused: bool) -> BackgroundSettingsDto {
+        self.set_monitoring_paused_internal(paused, Some(app))
+    }
+
+    pub fn set_monitoring_paused_internal(
+        &self,
+        paused: bool,
+        app: Option<&AppHandle>,
+    ) -> BackgroundSettingsDto {
+        let prev = self.monitoring_paused.swap(paused, Ordering::AcqRel);
+        self.hub.set_monitoring_paused(paused);
+
+        if paused {
+            if let Some(cancel) = self.active_cancel.lock().take() {
+                cancel.cancel();
+            }
+        } else if self.started.load(Ordering::Acquire) && self.active_cancel.lock().is_none() {
+            self.resume_local_source_without_reset();
+        }
+
+        if prev != paused {
+            if let Some(handle) = app {
+                let _ = handle.emit("monitoring-paused-changed", paused);
+            }
+        }
+
+        if let Some(handle) = app {
+            let (unread, latest) = {
+                let guard = self.anomaly_detector.lock();
+                (guard.unread_count(), guard.latest_unacked_title())
+            };
+            crate::tray::update_tray_visuals(handle, unread, paused, latest.as_deref());
+        }
+
+        self.get_background_settings()
+    }
+
+    fn resume_local_source_without_reset(&self) {
+        let mode = self.status.read().mode;
+        let cancel = CancelSignal::new();
+        match mode {
+            CaptureMode::Simulation => {
+                if self
+                    .mock_source
+                    .start(self.packet_tx.clone(), cancel.clone())
+                    .is_ok()
+                {
+                    *self.active_cancel.lock() = Some(cancel);
+                }
+            }
+            CaptureMode::Live => {
+                match self.raw_source.start(self.packet_tx.clone(), cancel.clone()) {
+                    Ok(_) => {
+                        *self.active_cancel.lock() = Some(cancel);
+                    }
+                    Err(_) => {
+                        let fallback_cancel = CancelSignal::new();
+                        if self
+                            .mock_source
+                            .start(self.packet_tx.clone(), fallback_cancel.clone())
+                            .is_ok()
+                        {
+                            *self.active_cancel.lock() = Some(fallback_cancel);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn list_anomaly_alerts(&self) -> Vec<AnomalyAlertDto> {
+        self.anomaly_detector.lock().list_alerts()
+    }
+
+    pub fn latest_unacked_alert(&self) -> Option<AnomalyAlertDto> {
+        self.anomaly_detector
+            .lock()
+            .list_alerts()
+            .into_iter()
+            .find(|a| !a.acknowledged)
+    }
+
+    pub fn acknowledge_anomaly_alerts_with_app(&self, app: &AppHandle) -> BackgroundSettingsDto {
+        let changed = self.anomaly_detector.lock().acknowledge_all();
+        if changed > 0 {
+            let paused = self.monitoring_paused.load(Ordering::Acquire);
+            crate::tray::update_tray_visuals(app, 0, paused, None);
+        }
+        self.get_background_settings()
+    }
+
+    pub fn clear_anomaly_alerts_with_app(&self, app: &AppHandle) -> BackgroundSettingsDto {
+        self.anomaly_detector.lock().clear_alerts();
+        let paused = self.monitoring_paused.load(Ordering::Acquire);
+        crate::tray::update_tray_visuals(app, 0, paused, None);
+        self.get_background_settings()
+    }
+
+    pub fn mute_anomaly_target(&self, target: &str) -> Vec<String> {
+        let mut guard = self.anomaly_detector.lock();
+        guard.mute_target(target);
+        guard.list_muted_targets()
+    }
+
+    pub fn unmute_anomaly_target(&self, target: &str) -> Vec<String> {
+        let mut guard = self.anomaly_detector.lock();
+        guard.unmute_target(target);
+        guard.list_muted_targets()
+    }
+
+    pub fn list_muted_anomaly_targets(&self) -> Vec<String> {
+        self.anomaly_detector.lock().list_muted_targets()
     }
 
     pub async fn init_hosts_and_start(&self, hosts_path: PathBuf) {
@@ -116,6 +405,20 @@ impl AppState {
 
         if let Some(rx) = self.packet_rx.lock().take() {
             let resolver = Arc::new(HostResolver::new());
+            let detector = Arc::clone(&self.anomaly_detector);
+            let app_ref = Arc::clone(&self.app_handle);
+            let paused_ref = Arc::clone(&self.monitoring_paused);
+            let notify_ref = Arc::clone(&self.anomaly_notifications_enabled);
+            let observer: LocalBatchObserver = Arc::new(move |host_label, batch| {
+                handle_batch_for_anomalies(
+                    &detector,
+                    &app_ref,
+                    &paused_ref,
+                    &notify_ref,
+                    host_label,
+                    batch,
+                );
+            });
             spawn_aggregator_loop(
                 rx,
                 Arc::clone(&self.channel_slot),
@@ -126,7 +429,13 @@ impl AppState {
                 Arc::clone(&self.evict_ip_queue),
                 Arc::clone(&self.blocked_ips),
                 self.hub.excluded_pids(),
+                Arc::clone(&self.monitoring_paused),
+                Some(observer),
             );
+        }
+
+        if self.monitoring_paused.load(Ordering::Acquire) {
+            return;
         }
 
         if is_process_elevated() {
@@ -226,6 +535,17 @@ impl AppState {
 
     pub fn switch_mode(&self, mode: CaptureMode) -> Result<CaptureStatusDto, String> {
         self.ensure_started();
+        if self.monitoring_paused.swap(false, Ordering::AcqRel) {
+            self.hub.set_monitoring_paused(false);
+            if let Some(app) = self.app_handle.read().clone() {
+                let _ = app.emit("monitoring-paused-changed", false);
+                let (unread, latest) = {
+                    let guard = self.anomaly_detector.lock();
+                    (guard.unread_count(), guard.latest_unacked_title())
+                };
+                crate::tray::update_tray_visuals(&app, unread, false, latest.as_deref());
+            }
+        }
         match mode {
             CaptureMode::Simulation => self.start_simulation_internal(
                 CaptureHealth::Running,
@@ -1171,6 +1491,72 @@ pub async fn open_local_folder(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn get_background_settings(state: State<'_, AppState>) -> BackgroundSettingsDto {
+    state.get_background_settings()
+}
+
+#[tauri::command]
+pub fn set_background_settings(
+    minimize_to_tray_on_close: Option<bool>,
+    anomaly_notifications_enabled: Option<bool>,
+    monitoring_paused: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> BackgroundSettingsDto {
+    state.set_background_settings_values(
+        minimize_to_tray_on_close,
+        anomaly_notifications_enabled,
+        monitoring_paused,
+        Some(&app),
+    )
+}
+
+#[tauri::command]
+pub fn set_monitoring_paused(
+    paused: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> BackgroundSettingsDto {
+    state.set_monitoring_paused_with_app(&app, paused)
+}
+
+#[tauri::command]
+pub fn list_anomaly_alerts(state: State<'_, AppState>) -> Vec<AnomalyAlertDto> {
+    state.list_anomaly_alerts()
+}
+
+#[tauri::command]
+pub fn acknowledge_anomaly_alerts(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> BackgroundSettingsDto {
+    state.acknowledge_anomaly_alerts_with_app(&app)
+}
+
+#[tauri::command]
+pub fn clear_anomaly_alerts(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> BackgroundSettingsDto {
+    state.clear_anomaly_alerts_with_app(&app)
+}
+
+#[tauri::command]
+pub fn mute_anomaly_target(target: String, state: State<'_, AppState>) -> Vec<String> {
+    state.mute_anomaly_target(&target)
+}
+
+#[tauri::command]
+pub fn unmute_anomaly_target(target: String, state: State<'_, AppState>) -> Vec<String> {
+    state.unmute_anomaly_target(&target)
+}
+
+#[tauri::command]
+pub fn list_muted_anomaly_targets(state: State<'_, AppState>) -> Vec<String> {
+    state.list_muted_anomaly_targets()
+}
+
+#[tauri::command]
 pub fn request_elevation_restart(app: AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -1304,5 +1690,46 @@ mod tests {
         assert_eq!(cleared.len(), 1);
         assert!(cleared[0].success && !cleared[0].blocked);
         assert!(state.get_blocked_ips().is_empty());
+    }
+
+    #[test]
+    fn background_settings_pause_and_anomaly_controls_preserve_app_state() {
+        let state = AppState::new();
+        let initial = state.get_background_settings();
+        assert!(initial.minimize_to_tray_on_close);
+        assert!(initial.anomaly_notifications_enabled);
+        assert!(!initial.monitoring_paused);
+        assert_eq!(initial.unread_alert_count, 0);
+
+        let updated = state.set_background_settings_values(Some(false), Some(false), None, None);
+        assert!(!updated.minimize_to_tray_on_close);
+        assert!(!updated.anomaly_notifications_enabled);
+        assert!(!state.should_minimize_to_tray_on_close());
+
+        // Block an IP and kill a mock PID, then pause & resume -> state is preserved
+        let block = state.block_remote_ip_sync("1.1.1.1".to_string(), None, Some(ProtocolKind::Dns));
+        assert!(block.success && block.blocked);
+        let kill = state.kill_process(14280);
+        assert!(kill.success);
+
+        let paused = state.set_monitoring_paused_internal(true, None);
+        assert!(paused.monitoring_paused);
+        assert!(state.is_monitoring_paused());
+
+        let resumed = state.set_monitoring_paused_internal(false, None);
+        assert!(!resumed.monitoring_paused);
+        assert_eq!(state.get_blocked_ips().len(), 1);
+        assert!(state.mock_source.is_killed(14280));
+
+        // Mute / unmute round-trip
+        assert_eq!(
+            state.mute_anomaly_target("198.18.99.201"),
+            vec!["198.18.99.201".to_string()]
+        );
+        assert_eq!(
+            state.list_muted_anomaly_targets(),
+            vec!["198.18.99.201".to_string()]
+        );
+        assert!(state.unmute_anomaly_target("198.18.99.201").is_empty());
     }
 }

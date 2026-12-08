@@ -1,4 +1,5 @@
 pub mod aggregator;
+pub mod anomaly;
 pub mod capture;
 pub mod commands;
 pub mod control;
@@ -7,6 +8,7 @@ pub mod hub;
 pub mod mapper;
 pub mod models;
 pub mod transfer;
+pub mod tray;
 
 use commands::AppState;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,6 +92,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(AppState::new())
         .setup(|app| {
             let elevated = capture::raw_socket::is_process_elevated();
@@ -125,10 +128,13 @@ pub fn run() {
             let handle = app.handle().clone();
             {
                 let state = handle.state::<AppState>();
+                state.set_app_handle(handle.clone());
+                state.init_background_settings(base_data_dir.clone());
                 state.hub.set_app_handle(handle.clone());
                 state.transfer.set_app_handle(handle.clone());
                 state.transfer.init_settings(base_data_dir.clone());
             }
+            tray::setup_system_tray(&handle)?;
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<AppState>();
                 state.init_hosts_and_start(hosts_json_path).await;
@@ -136,9 +142,23 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(move |window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                if window.label() == "main" {
+                    let state = window.state::<AppState>();
+                    if !state.is_exit_allowed() && state.should_minimize_to_tray_on_close() {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        if !main_minimized_for_events.swap(true, Ordering::AcqRel) {
+                            let _ = window.emit("window-minimized-changed", true);
+                        }
+                    }
+                }
+            }
             tauri::WindowEvent::Destroyed => {
-                let state = window.state::<AppState>();
-                state.shutdown();
+                if window.label() == "main" {
+                    let state = window.state::<AppState>();
+                    state.shutdown();
+                }
             }
             tauri::WindowEvent::Resized(size) => {
                 if window.label() == "main" {
@@ -154,6 +174,8 @@ pub fn run() {
                     if main_minimized_for_events.swap(false, Ordering::AcqRel) {
                         let _ = window.emit("window-minimized-changed", false);
                     }
+                    let state = window.state::<AppState>();
+                    state.acknowledge_anomaly_alerts_with_app(window.app_handle());
                 }
             }
             _ => {}
@@ -191,6 +213,15 @@ pub fn run() {
             commands::get_default_download_dir,
             commands::set_default_download_dir,
             commands::open_local_folder,
+            commands::get_background_settings,
+            commands::set_background_settings,
+            commands::set_monitoring_paused,
+            commands::list_anomaly_alerts,
+            commands::acknowledge_anomaly_alerts,
+            commands::clear_anomaly_alerts,
+            commands::mute_anomaly_target,
+            commands::unmute_anomaly_target,
+            commands::list_muted_anomaly_targets,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Network Prism Tauri application");

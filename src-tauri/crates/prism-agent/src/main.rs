@@ -58,6 +58,7 @@ enum CliPreset {
     WarpDownload,
     RadarSweep,
     SupernovaStress,
+    AnomalyBurst,
 }
 
 impl From<CliPreset> for SimulationPreset {
@@ -68,6 +69,7 @@ impl From<CliPreset> for SimulationPreset {
             CliPreset::WarpDownload => SimulationPreset::WarpDownload,
             CliPreset::RadarSweep => SimulationPreset::RadarSweep,
             CliPreset::SupernovaStress => SimulationPreset::SupernovaStress,
+            CliPreset::AnomalyBurst => SimulationPreset::AnomalyBurst,
         }
     }
 }
