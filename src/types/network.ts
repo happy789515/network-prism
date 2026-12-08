@@ -25,6 +25,15 @@ export interface SshTunnelConfigDto {
   remoteAgentPort: number;
 }
 
+export interface HostTopologyMetaDto {
+  interfaceName: string | null;
+  subnetCidr: string | null;
+  subnetMask: string | null;
+  gatewayIp: string | null;
+  parentHostId: string | null;
+  tunnelViaHost: string | null;
+}
+
 export interface HostInfoDto {
   hostId: string;
   label: string;
@@ -44,6 +53,7 @@ export interface HostInfoDto {
   remoteAgentVersion?: string | null;
   expectedAgentVersion?: string | null;
   autoConnect?: boolean;
+  topology?: HostTopologyMetaDto | null;
 }
 
 export interface RegisterHostRequestDto {
@@ -80,7 +90,8 @@ export type SimulationPreset =
   | 'daily-browsing'
   | 'warp-download'
   | 'radar-sweep'
-  | 'supernova-stress';
+  | 'supernova-stress'
+  | 'anomaly-burst';
 
 export type CaptureHealth =
   | 'running'
@@ -188,4 +199,32 @@ export interface DeployAgentResultDto {
   arch: string | null;
   setcapApplied: boolean;
   message: string;
+}
+
+export type AnomalyKind = 'traffic-spike' | 'port-scan-burst' | 'new-host-outbound';
+
+export type AnomalySeverity = 'warning' | 'critical';
+
+export interface AnomalyAlertDto {
+  id: string;
+  timestampMs: number;
+  hostId: string;
+  hostLabel: string;
+  kind: AnomalyKind;
+  severity: AnomalySeverity;
+  title: string;
+  reason: string;
+  remoteIp: string | null;
+  hostname: string | null;
+  pid: number | null;
+  processName: string | null;
+  metricValue: number;
+  acknowledged: boolean;
+}
+
+export interface BackgroundSettingsDto {
+  minimizeToTrayOnClose: boolean;
+  anomalyNotificationsEnabled: boolean;
+  monitoringPaused: boolean;
+  unreadAlertCount: number;
 }
