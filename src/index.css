@@ -49,4 +49,34 @@
   .cosmos-scrollbar::-webkit-scrollbar-thumb:hover {
     background: rgba(0, 240, 255, 0.55);
   }
+
+  @keyframes topology-edge-flow {
+    from {
+      stroke-dashoffset: 28;
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+
+  .topology-flow-dash {
+    stroke-dasharray: 6 8;
+    animation-name: topology-edge-flow;
+    animation-timing-function: linear;
+    animation-iteration-count: infinite;
+  }
+
+  @keyframes topology-match-pulse {
+    0%,
+    100% {
+      stroke-opacity: 0.95;
+    }
+    50% {
+      stroke-opacity: 0.45;
+    }
+  }
+
+  .topology-match-ring {
+    animation: topology-match-pulse 1.6s ease-in-out infinite;
+  }
 }
