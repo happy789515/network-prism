@@ -109,6 +109,9 @@ export interface PrismStoreState {
   dvrBookmarks: DvrBookmark[];
   dvrExpanded: boolean;
   topologyFocusMode: boolean;
+  topologyViewMode: 'diagram' | 'list';
+  topologyScope: 'ego' | 'full';
+  topologyFloatingOpen: boolean;
   anomalyAlerts: AnomalyAlertDto[];
   unreadAnomalyCount: number;
   mutedAnomalyTargets: string[];
@@ -170,6 +173,10 @@ export interface PrismStoreState {
   toggleFavoriteRemote: (ip: string) => void;
   toggleTopologyFocusMode: () => void;
   setTopologyFocusMode: (enabled: boolean) => void;
+  setTopologyViewMode: (mode: 'diagram' | 'list') => void;
+  setTopologyScope: (scope: 'ego' | 'full') => void;
+  setTopologyFloatingOpen: (open: boolean) => void;
+  toggleTopologyFloatingOpen: () => void;
   setAnomalyPanelOpen: (open: boolean) => void;
   toggleAnomalyPanel: () => void;
   acknowledgeAnomalyAlert: (id: string) => void;
@@ -1527,6 +1534,9 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       dvrBookmarks: [],
       dvrExpanded: true,
       topologyFocusMode: false,
+      topologyViewMode: 'diagram',
+      topologyScope: 'ego',
+      topologyFloatingOpen: false,
       anomalyAlerts: [],
       unreadAnomalyCount: 0,
       mutedAnomalyTargets: [],
@@ -3152,6 +3162,33 @@ export const usePrismStore: UseBoundStore<StoreApi<PrismStoreState>> = create<Pr
       setTopologyFocusMode: (enabled: boolean) => {
         set({ topologyFocusMode: enabled });
         syncTopologyHighlightFromState({ topologyFocusMode: enabled });
+      },
+
+      setTopologyViewMode: (mode: 'diagram' | 'list') => {
+        set({ topologyViewMode: mode });
+      },
+
+      setTopologyScope: (scope: 'ego' | 'full') => {
+        set({ topologyScope: scope });
+      },
+
+      setTopologyFloatingOpen: (open: boolean) => {
+        set((state) => ({
+          topologyFloatingOpen: open,
+          ...(open && state.selectedNode === null ? { topologyScope: 'full' as const } : {}),
+          ...(open && state.cinematicHidden ? { cinematicHidden: false } : {}),
+        }));
+      },
+
+      toggleTopologyFloatingOpen: () => {
+        set((state) => {
+          const nextOpen = !state.topologyFloatingOpen;
+          return {
+            topologyFloatingOpen: nextOpen,
+            ...(nextOpen && state.selectedNode === null ? { topologyScope: 'full' as const } : {}),
+            ...(nextOpen && state.cinematicHidden ? { cinematicHidden: false } : {}),
+          };
+        });
       },
 
       setAnomalyPanelOpen: (open: boolean) => {

@@ -18,6 +18,68 @@ export type TopologyRelation = 'parent' | 'sibling' | 'child';
 
 export type TopologyNodeKind = 'core' | 'process' | 'remote' | 'subnet' | 'gateway';
 
+export type FullTopologyTier = 0 | 1 | 2 | 3;
+
+export interface FullTopologyNode {
+  key: string;
+  tier: FullTopologyTier;
+  kind: TopologyNodeKind;
+  id: string;
+  hostId: string;
+  label: string;
+  sublabel: string;
+  bytesPerSec: number;
+  protocol: ProtocolKind | null;
+  health: string | null;
+  clickable: boolean;
+  targetNodeRef: SelectedNodeRef | null;
+  subnetQuery: string | null;
+  ip: string | null;
+  hostname: string | null;
+  pid: number | null;
+  activeConnections: number | null;
+  clusterGroup: string | null;
+  isSelected: boolean;
+}
+
+export interface FullTopologyLink {
+  key: string;
+  fromKey: string;
+  toKey: string;
+  relation: TopologyRelation;
+  bytesPerSec: number;
+  protocol: ProtocolKind | null;
+  dashed?: boolean;
+}
+
+export interface FullTopologyGraph {
+  hostId: string;
+  hostLabel: string;
+  coreKey: string;
+  selectedNodeKey: string | null;
+  nodes: FullTopologyNode[];
+  links: FullTopologyLink[];
+  totalProcessCount: number;
+  totalRemoteCount: number;
+  truncatedProcesses: number;
+  truncatedRemotes: number;
+  summaryText: string;
+}
+
+export interface BuildFullTopologyGraphInput {
+  activeHostId: string;
+  selectedNode: SelectedNodeRef | null;
+  hosts: HostInfoDto[];
+  processes: ProcessNodeDto[];
+  remoteStars: RemoteStarDto[];
+  satMap: Map<string, SatelliteRuntime>;
+  starMap: Map<string, RemoteStarRuntime>;
+  blackHoleMap?: Map<string, BlackHoleRuntime>;
+  nowMs?: number;
+  maxProcesses?: number;
+  maxRemotes?: number;
+}
+
 export interface TopologyNodeItem {
   kind: TopologyNodeKind;
   id: string;
@@ -31,6 +93,11 @@ export interface TopologyNodeItem {
   clickable: boolean;
   targetNodeRef: SelectedNodeRef | null;
   subnetQuery: string | null;
+  ip?: string | null;
+  hostname?: string | null;
+  pid?: number | null;
+  activeConnections?: number | null;
+  clusterGroup?: string | null;
 }
 
 export type TopologyCurrentNode = Omit<TopologyNodeItem, 'relation'> & {
@@ -221,6 +288,11 @@ function makeCoreItem(
     clickable: true,
     targetNodeRef: { kind: 'core', id: hostId, hostId },
     subnetQuery: host?.topology?.subnetCidr ?? null,
+    ip: host?.hostIps[0] ?? null,
+    hostname: host?.label ?? null,
+    pid: null,
+    activeConnections: null,
+    clusterGroup: host?.topology?.subnetCidr ?? (host?.os ? host.os.toUpperCase() : null),
   };
 }
 
@@ -229,6 +301,7 @@ function makeProcessItem(
   hostId: string,
   relation: TopologyRelation,
   sublabelOverride?: string,
+  hostname: string | null = null,
 ): TopologyNodeItem {
   return {
     kind: 'process',
@@ -243,6 +316,11 @@ function makeProcessItem(
     clickable: true,
     targetNodeRef: { kind: 'process', id: String(proc.pid), hostId },
     subnetQuery: null,
+    ip: null,
+    hostname,
+    pid: proc.pid,
+    activeConnections: proc.activeConnections,
+    clusterGroup: proc.name.toLowerCase(),
   };
 }
 
@@ -267,6 +345,11 @@ function makeRemoteItem(
     clickable: true,
     targetNodeRef: { kind: 'remote', id: star.ip, hostId },
     subnetQuery: star.subnetGroup,
+    ip: star.ip,
+    hostname: star.hostname,
+    pid: null,
+    activeConnections: null,
+    clusterGroup: star.subnetGroup,
   };
 }
 
@@ -310,6 +393,11 @@ function buildCoreTopology(
     clickable: true,
     targetNodeRef: { kind: 'core', id: hostId, hostId },
     subnetQuery: topo?.subnetCidr ?? null,
+    ip: host?.hostIps[0] ?? null,
+    hostname: host?.label ?? null,
+    pid: null,
+    activeConnections: null,
+    clusterGroup: topo?.subnetCidr ?? (host?.os ? host.os.toUpperCase() : null),
   };
 
   const parents: TopologyNodeItem[] = [];
@@ -359,12 +447,18 @@ function buildCoreTopology(
         clickable: false,
         targetNodeRef: null,
         subnetQuery: null,
+        ip: topo.gatewayIp ?? null,
+        hostname: null,
+        pid: null,
+        activeConnections: null,
+        clusterGroup: null,
       });
     }
   }
 
   if (topo?.gatewayIp) {
     const gwStar = starMap.get(starKey(hostId, topo.gatewayIp));
+    const gwSubnet = deriveSubnetGroup(topo.gatewayIp);
     parents.push({
       kind: 'gateway',
       id: topo.gatewayIp,
@@ -377,7 +471,12 @@ function buildCoreTopology(
       health: gwStar ? 'active' : 'gateway',
       clickable: Boolean(gwStar),
       targetNodeRef: gwStar ? { kind: 'remote', id: topo.gatewayIp, hostId } : null,
-      subnetQuery: deriveSubnetGroup(topo.gatewayIp),
+      subnetQuery: gwSubnet,
+      ip: topo.gatewayIp,
+      hostname: null,
+      pid: null,
+      activeConnections: null,
+      clusterGroup: gwSubnet,
     });
   }
 
@@ -395,6 +494,11 @@ function buildCoreTopology(
       clickable: true,
       targetNodeRef: null,
       subnetQuery: topo.subnetCidr,
+      ip: null,
+      hostname: null,
+      pid: null,
+      activeConnections: null,
+      clusterGroup: topo.subnetCidr,
     });
   }
 
@@ -436,7 +540,7 @@ function buildCoreTopology(
 
   const childProcesses = hostProcs
     .slice(0, Math.max(0, MAX_CHILDREN - childHosts.length))
-    .map((proc) => makeProcessItem(proc, hostId, 'child'));
+    .map((proc) => makeProcessItem(proc, hostId, 'child', undefined, host?.label ?? null));
 
   const children = [...childHosts, ...childProcesses];
 
@@ -474,6 +578,11 @@ function buildProcessTopology(
     clickable: true,
     targetNodeRef: { kind: 'process', id: pidStr, hostId },
     subnetQuery: null,
+    ip: null,
+    hostname: host?.label ?? null,
+    pid: proc?.pid ?? (Number.isFinite(pidNum) ? pidNum : null),
+    activeConnections: proc?.activeConnections ?? null,
+    clusterGroup: proc ? proc.name.toLowerCase() : null,
   };
 
   const hostBps = sumHostTraffic(hostProcs, hostStars);
@@ -534,7 +643,7 @@ function buildProcessTopology(
         : sameExecutable
           ? `PID ${other.pid} · 동일 프로세스군`
           : `PID ${other.pid} · 동일 호스트 위성`;
-    return makeProcessItem(other, hostId, 'sibling', detail);
+    return makeProcessItem(other, hostId, 'sibling', detail, host?.label ?? null);
   });
 
   const children: TopologyNodeItem[] = linkedStars
@@ -575,6 +684,11 @@ function buildRemoteTopology(
     clickable: true,
     targetNodeRef: { kind: 'remote', id: remoteIp, hostId },
     subnetQuery: subnetGroup,
+    ip: remoteIp,
+    hostname: star?.hostname ?? null,
+    pid: null,
+    activeConnections: null,
+    clusterGroup: subnetGroup,
   };
 
   const parents: TopologyNodeItem[] = [];
@@ -582,7 +696,13 @@ function buildRemoteTopology(
     const proc = hostProcs[i];
     if (hasRecentLink(proc.pid, remoteIp, nowMs, hostId)) {
       parents.push(
-        makeProcessItem(proc, hostId, 'parent', `PID ${proc.pid} · 활성 통신 프로세스`),
+        makeProcessItem(
+          proc,
+          hostId,
+          'parent',
+          `PID ${proc.pid} · 활성 통신 프로세스`,
+          host?.label ?? null,
+        ),
       );
     }
   }
@@ -615,6 +735,11 @@ function buildRemoteTopology(
     clickable: true,
     targetNodeRef: null,
     subnetQuery: subnetGroup,
+    ip: null,
+    hostname: null,
+    pid: null,
+    activeConnections: null,
+    clusterGroup: subnetGroup,
   });
 
   const siblings: TopologyNodeItem[] = hostStars
@@ -736,5 +861,494 @@ export function buildTopologyHighlightState(
     parentKeys,
     siblingKeys,
     childKeys,
+  };
+}
+
+function sumPeerSatTraffic(peerHostId: string, satMap: Map<string, SatelliteRuntime>): number {
+  let total = 0;
+  for (const sat of satMap.values()) {
+    if (sat.hostId === peerHostId) {
+      total += sat.bytesInPerSec + sat.bytesOutPerSec;
+    }
+  }
+  return total;
+}
+
+function makeFullPeerCoreNode(
+  peerHost: HostInfoDto | undefined,
+  peerHostId: string,
+  sublabel: string,
+  bytesPerSec: number,
+  isSelected: boolean,
+): FullTopologyNode {
+  return {
+    key: `peer:${peerHostId}`,
+    tier: 0,
+    kind: 'core',
+    id: peerHostId,
+    hostId: peerHostId,
+    label: peerHost?.label ?? (peerHostId === LOCAL_HOST_ID ? 'My PC' : peerHostId),
+    sublabel,
+    bytesPerSec,
+    protocol: null,
+    health: peerHost?.health ?? 'connected',
+    clickable: true,
+    targetNodeRef: { kind: 'core', id: peerHostId, hostId: peerHostId },
+    subnetQuery: peerHost?.topology?.subnetCidr ?? null,
+    ip: peerHost?.hostIps[0] ?? null,
+    hostname: peerHost?.label ?? null,
+    pid: null,
+    activeConnections: null,
+    clusterGroup: null,
+    isSelected,
+  };
+}
+
+/**
+ * Builds the 4-tier Multi-hop Full Topology Graph for a single galaxy:
+ * Tier 0 (Gateways/Subnets/Peer Hosts) -> Tier 1 (Active Core) -> Tier 2 (Processes) -> Tier 3 (Remote Stars).
+ */
+export function buildFullTopologyGraph({
+  activeHostId,
+  selectedNode,
+  hosts,
+  processes,
+  remoteStars,
+  satMap,
+  starMap,
+  blackHoleMap,
+  nowMs = Date.now(),
+  maxProcesses = 12,
+  maxRemotes = 36,
+}: BuildFullTopologyGraphInput): FullTopologyGraph {
+  const hostId = activeHostId || LOCAL_HOST_ID;
+  const host = hosts.find((h) => h.hostId === hostId);
+  const topo = host?.topology ?? null;
+  const hostLabel = host?.label ?? (hostId === LOCAL_HOST_ID ? 'My PC' : hostId);
+  const coreKey = `core:${hostId}`;
+
+  const hostProcs = collectHostProcesses(hostId, activeHostId, processes, satMap);
+  const hostStars = collectHostStars(hostId, activeHostId, remoteStars, starMap, blackHoleMap);
+  const hostBps = sumHostTraffic(hostProcs, hostStars);
+
+  const selectedHostId = selectedNode ? resolveTopologyHostId(selectedNode, hostId) : null;
+  const isCoreSelected = Boolean(
+    selectedNode && selectedNode.kind === 'core' && selectedHostId === hostId,
+  );
+
+  const nodes: FullTopologyNode[] = [];
+  const links: FullTopologyLink[] = [];
+  const seenTier0PeerIds = new Set<string>();
+  let tier0Count = 0;
+
+  const isPeerSelected = (peerId: string): boolean =>
+    Boolean(selectedNode && selectedNode.kind === 'core' && selectedHostId === peerId);
+
+  // Tier 0: Parent host, SSH tunnel via host/gateway, default gateway IP, local subnet, and connected peers.
+  if (topo?.parentHostId && topo.parentHostId !== hostId) {
+    const parentHost = hosts.find((h) => h.hostId === topo.parentHostId);
+    seenTier0PeerIds.add(topo.parentHostId);
+    const peerNode = makeFullPeerCoreNode(
+      parentHost,
+      topo.parentHostId,
+      `상위 호스트 · ${parentHost?.hostIps[0] ?? topo.parentHostId}`,
+      sumPeerSatTraffic(topo.parentHostId, satMap),
+      isPeerSelected(topo.parentHostId),
+    );
+    nodes.push(peerNode);
+    tier0Count += 1;
+    links.push({
+      key: `${peerNode.key}->${coreKey}`,
+      fromKey: peerNode.key,
+      toKey: coreKey,
+      relation: 'parent',
+      bytesPerSec: peerNode.bytesPerSec,
+      protocol: null,
+    });
+  }
+
+  if (topo?.tunnelViaHost) {
+    const viaHost = hosts.find(
+      (h) =>
+        h.hostId === topo.tunnelViaHost ||
+        h.label === topo.tunnelViaHost ||
+        h.sshConfig?.sshHost === topo.tunnelViaHost,
+    );
+    if (viaHost && viaHost.hostId !== hostId) {
+      if (!seenTier0PeerIds.has(viaHost.hostId)) {
+        seenTier0PeerIds.add(viaHost.hostId);
+        const viaNode = makeFullPeerCoreNode(
+          viaHost,
+          viaHost.hostId,
+          `SSH 터널 경유 · ${viaHost.sshConfig?.sshHost ?? viaHost.hostIps[0] ?? viaHost.hostId}`,
+          sumPeerSatTraffic(viaHost.hostId, satMap),
+          isPeerSelected(viaHost.hostId),
+        );
+        nodes.push(viaNode);
+        tier0Count += 1;
+        links.push({
+          key: `${viaNode.key}->${coreKey}`,
+          fromKey: viaNode.key,
+          toKey: coreKey,
+          relation: 'parent',
+          bytesPerSec: viaNode.bytesPerSec,
+          protocol: null,
+        });
+      }
+    } else if (!viaHost) {
+      const gwKey = `gw:${hostId}:tunnel:${topo.tunnelViaHost}`;
+      nodes.push({
+        key: gwKey,
+        tier: 0,
+        kind: 'gateway',
+        id: topo.tunnelViaHost,
+        hostId,
+        label: topo.tunnelViaHost,
+        sublabel: 'SSH 터널 경유 게이트웨이',
+        bytesPerSec: 0,
+        protocol: 'TCP',
+        health: host?.health ?? null,
+        clickable: false,
+        targetNodeRef: null,
+        subnetQuery: null,
+        ip: topo.gatewayIp ?? null,
+        hostname: null,
+        pid: null,
+        activeConnections: null,
+        clusterGroup: null,
+        isSelected: false,
+      });
+      tier0Count += 1;
+      links.push({
+        key: `${gwKey}->${coreKey}`,
+        fromKey: gwKey,
+        toKey: coreKey,
+        relation: 'parent',
+        bytesPerSec: 0,
+        protocol: 'TCP',
+      });
+    }
+  }
+
+  if (topo?.gatewayIp) {
+    const gwStar = starMap.get(starKey(hostId, topo.gatewayIp));
+    const gwSubnet = deriveSubnetGroup(topo.gatewayIp);
+    const gwKey = `gw:${hostId}:${topo.gatewayIp}`;
+    nodes.push({
+      key: gwKey,
+      tier: 0,
+      kind: 'gateway',
+      id: topo.gatewayIp,
+      hostId,
+      label: topo.gatewayIp,
+      sublabel: `${topo.interfaceName ?? 'NIC'} · 기본 게이트웨이`,
+      bytesPerSec: gwStar?.bytesPerSec ?? 0,
+      protocol: gwStar?.primaryProtocol ?? null,
+      health: gwStar ? 'active' : 'gateway',
+      clickable: Boolean(gwStar),
+      targetNodeRef: gwStar ? { kind: 'remote', id: topo.gatewayIp, hostId } : null,
+      subnetQuery: gwSubnet,
+      ip: topo.gatewayIp,
+      hostname: null,
+      pid: null,
+      activeConnections: null,
+      clusterGroup: null,
+      isSelected: false,
+    });
+    tier0Count += 1;
+    links.push({
+      key: `${gwKey}->${coreKey}`,
+      fromKey: gwKey,
+      toKey: coreKey,
+      relation: 'parent',
+      bytesPerSec: gwStar?.bytesPerSec ?? 0,
+      protocol: gwStar?.primaryProtocol ?? null,
+    });
+  }
+
+  if (topo?.subnetCidr) {
+    const subnetKey = `subnet:${hostId}:${topo.subnetCidr}`;
+    nodes.push({
+      key: subnetKey,
+      tier: 0,
+      kind: 'subnet',
+      id: topo.subnetCidr,
+      hostId,
+      label: topo.subnetCidr,
+      sublabel: `${topo.interfaceName ?? '로컬 인터페이스'}${topo.subnetMask ? ` · ${topo.subnetMask}` : ''}`,
+      bytesPerSec: hostBps,
+      protocol: null,
+      health: null,
+      clickable: true,
+      targetNodeRef: null,
+      subnetQuery: topo.subnetCidr,
+      ip: null,
+      hostname: null,
+      pid: null,
+      activeConnections: null,
+      clusterGroup: null,
+      isSelected: false,
+    });
+    tier0Count += 1;
+    links.push({
+      key: `${subnetKey}->${coreKey}`,
+      fromKey: subnetKey,
+      toKey: coreKey,
+      relation: 'parent',
+      bytesPerSec: hostBps,
+      protocol: null,
+    });
+  }
+
+  const peerPriority = (peer: HostInfoDto): number => {
+    if (peer.topology?.parentHostId === hostId) return 3;
+    if (topo?.parentHostId && peer.topology?.parentHostId === topo.parentHostId) return 2;
+    const isTunnelLinked = Boolean(
+      (peer.topology?.tunnelViaHost &&
+        (peer.topology.tunnelViaHost === hostId ||
+          peer.topology.tunnelViaHost === host?.label ||
+          peer.topology.tunnelViaHost === host?.sshConfig?.sshHost)) ||
+        topo?.tunnelViaHost === peer.hostId,
+    );
+    if (isTunnelLinked) return 1;
+    return 0;
+  };
+
+  const extraPeers = hosts
+    .filter((h) => h.hostId !== hostId && !seenTier0PeerIds.has(h.hostId))
+    .sort((a, b) => {
+      const pDiff = peerPriority(b) - peerPriority(a);
+      if (pDiff !== 0) return pDiff;
+      const aConn = a.health === 'connected' || a.health === 'simulated' ? 1 : 0;
+      const bConn = b.health === 'connected' || b.health === 'simulated' ? 1 : 0;
+      if (aConn !== bConn) return bConn - aConn;
+      return a.label.localeCompare(b.label);
+    })
+    .slice(0, 4);
+
+  for (let i = 0; i < extraPeers.length; i += 1) {
+    const peer = extraPeers[i];
+    const isChildHost = peer.topology?.parentHostId === hostId;
+    const peerNode = makeFullPeerCoreNode(
+      peer,
+      peer.hostId,
+      isChildHost
+        ? `하위 호스트 · ${peer.hostIps[0] ?? peer.transport}`
+        : `${peer.os.toUpperCase()} · ${peer.topology?.subnetCidr ?? peer.hostIps[0] ?? peer.transport}`,
+      sumPeerSatTraffic(peer.hostId, satMap),
+      isPeerSelected(peer.hostId),
+    );
+    nodes.push(peerNode);
+    tier0Count += 1;
+    links.push({
+      key: `${peerNode.key}->${coreKey}`,
+      fromKey: peerNode.key,
+      toKey: coreKey,
+      relation: 'sibling',
+      bytesPerSec: peerNode.bytesPerSec,
+      protocol: null,
+      dashed: true,
+    });
+  }
+
+  // Tier 1: Active Host Core
+  nodes.push({
+    key: coreKey,
+    tier: 1,
+    kind: 'core',
+    id: hostId,
+    hostId,
+    label: hostLabel,
+    sublabel: `${host?.hostIps[0] ?? '중심 항성'}${topo?.subnetCidr ? ` · ${topo.subnetCidr}` : ''}`,
+    bytesPerSec: hostBps,
+    protocol: null,
+    health: host?.health ?? 'connected',
+    clickable: true,
+    targetNodeRef: { kind: 'core', id: hostId, hostId },
+    subnetQuery: topo?.subnetCidr ?? null,
+    ip: host?.hostIps[0] ?? null,
+    hostname: host?.label ?? null,
+    pid: null,
+    activeConnections: null,
+    clusterGroup: null,
+    isSelected: isCoreSelected,
+  });
+
+  // Tier 2: Top Processes + guaranteed selected process or processes linked to selected remote
+  const procLimit = Math.max(1, maxProcesses);
+  const selectedProcs: ProcessNodeDto[] = hostProcs.slice(0, procLimit);
+  const includedPids = new Set<number>(selectedProcs.map((p) => p.pid));
+
+  const selectedProcId =
+    selectedNode?.kind === 'process' && selectedHostId === hostId ? Number(selectedNode.id) : null;
+  const selectedRemoteIpForProcs =
+    selectedNode?.kind === 'remote' && selectedHostId === hostId ? selectedNode.id : null;
+
+  if (selectedProcId !== null && Number.isFinite(selectedProcId) && !includedPids.has(selectedProcId)) {
+    const match = hostProcs.find((p) => p.pid === selectedProcId);
+    if (match) {
+      selectedProcs.push(match);
+      includedPids.add(match.pid);
+    }
+  }
+  if (selectedRemoteIpForProcs) {
+    for (let i = 0; i < hostProcs.length; i += 1) {
+      const proc = hostProcs[i];
+      if (!includedPids.has(proc.pid) && hasRecentLink(proc.pid, selectedRemoteIpForProcs, nowMs, hostId)) {
+        selectedProcs.push(proc);
+        includedPids.add(proc.pid);
+      }
+    }
+  }
+
+  const procNodes: FullTopologyNode[] = [];
+  for (let i = 0; i < selectedProcs.length; i += 1) {
+    const proc = selectedProcs[i];
+    const procKey = `proc:${hostId}:${proc.pid}`;
+    const bps = proc.bytesInPerSec + proc.bytesOutPerSec;
+    const isSel = Boolean(
+      selectedNode?.kind === 'process' &&
+        selectedHostId === hostId &&
+        selectedNode.id === String(proc.pid),
+    );
+    const procNode: FullTopologyNode = {
+      key: procKey,
+      tier: 2,
+      kind: 'process',
+      id: String(proc.pid),
+      hostId,
+      label: proc.name,
+      sublabel: `PID ${proc.pid} · ${proc.activeConnections} conn`,
+      bytesPerSec: bps,
+      protocol: null,
+      health: 'active',
+      clickable: true,
+      targetNodeRef: { kind: 'process', id: String(proc.pid), hostId },
+      subnetQuery: null,
+      ip: null,
+      hostname: host?.label ?? null,
+      pid: proc.pid,
+      activeConnections: proc.activeConnections,
+      clusterGroup: null,
+      isSelected: isSel,
+    };
+    procNodes.push(procNode);
+    nodes.push(procNode);
+    links.push({
+      key: `${coreKey}->${procKey}`,
+      fromKey: coreKey,
+      toKey: procKey,
+      relation: 'child',
+      bytesPerSec: bps,
+      protocol: null,
+    });
+  }
+
+  // Tier 3: Top Remote Stars + guaranteed selected remote or stars linked to selected process
+  const remoteLimit = Math.max(1, maxRemotes);
+  const selectedStars: StarSnapshot[] = hostStars.slice(0, remoteLimit);
+  const includedIps = new Set<string>(selectedStars.map((s) => s.ip));
+
+  const selectedRemoteId =
+    selectedNode?.kind === 'remote' && selectedHostId === hostId ? selectedNode.id : null;
+  const selectedPidForStars =
+    selectedNode?.kind === 'process' && selectedHostId === hostId ? Number(selectedNode.id) : null;
+
+  if (selectedRemoteId && !includedIps.has(selectedRemoteId)) {
+    const match = hostStars.find((s) => s.ip === selectedRemoteId);
+    if (match) {
+      selectedStars.push(match);
+      includedIps.add(match.ip);
+    }
+  }
+  if (selectedPidForStars !== null && Number.isFinite(selectedPidForStars)) {
+    for (let i = 0; i < hostStars.length; i += 1) {
+      const star = hostStars[i];
+      if (!includedIps.has(star.ip) && hasRecentLink(selectedPidForStars, star.ip, nowMs, hostId)) {
+        selectedStars.push(star);
+        includedIps.add(star.ip);
+      }
+    }
+  }
+
+  const remoteNodes: FullTopologyNode[] = [];
+  for (let i = 0; i < selectedStars.length; i += 1) {
+    const star = selectedStars[i];
+    const remoteKey = `remote:${hostId}:${star.ip}`;
+    const isSel = Boolean(
+      selectedNode?.kind === 'remote' && selectedHostId === hostId && selectedNode.id === star.ip,
+    );
+    const remoteNode: FullTopologyNode = {
+      key: remoteKey,
+      tier: 3,
+      kind: 'remote',
+      id: star.ip,
+      hostId,
+      label: star.hostname ?? star.ip,
+      sublabel: star.hostname ? `${star.ip} · ${star.subnetGroup}` : star.subnetGroup,
+      bytesPerSec: star.bytesPerSec,
+      protocol: star.primaryProtocol,
+      health: star.blocked ? 'blocked' : 'active',
+      clickable: true,
+      targetNodeRef: { kind: 'remote', id: star.ip, hostId },
+      subnetQuery: star.subnetGroup,
+      ip: star.ip,
+      hostname: star.hostname,
+      pid: null,
+      activeConnections: null,
+      clusterGroup: star.subnetGroup,
+      isSelected: isSel,
+    };
+    remoteNodes.push(remoteNode);
+    nodes.push(remoteNode);
+
+    let linkedProcCount = 0;
+    for (let j = 0; j < selectedProcs.length; j += 1) {
+      const proc = selectedProcs[j];
+      if (hasRecentLink(proc.pid, star.ip, nowMs, hostId)) {
+        linkedProcCount += 1;
+        const procKey = `proc:${hostId}:${proc.pid}`;
+        links.push({
+          key: `${procKey}->${remoteKey}`,
+          fromKey: procKey,
+          toKey: remoteKey,
+          relation: 'child',
+          bytesPerSec: star.bytesPerSec,
+          protocol: star.primaryProtocol,
+        });
+      }
+    }
+
+    if (linkedProcCount === 0) {
+      links.push({
+        key: `${coreKey}->${remoteKey}`,
+        fromKey: coreKey,
+        toKey: remoteKey,
+        relation: 'child',
+        bytesPerSec: star.bytesPerSec,
+        protocol: star.primaryProtocol,
+        dashed: true,
+      });
+    }
+  }
+
+  const selectedNodeKey = nodes.find((n) => n.isSelected)?.key ?? null;
+  const totalProcessCount = hostProcs.length;
+  const totalRemoteCount = hostStars.length;
+  const truncatedProcesses = Math.max(0, totalProcessCount - procNodes.length);
+  const truncatedRemotes = Math.max(0, totalRemoteCount - remoteNodes.length);
+
+  return {
+    hostId,
+    hostLabel,
+    coreKey,
+    selectedNodeKey,
+    nodes,
+    links,
+    totalProcessCount,
+    totalRemoteCount,
+    truncatedProcesses,
+    truncatedRemotes,
+    summaryText: `${hostLabel} 전체 맵 · 게이트웨이/피어 ${tier0Count} · 프로세스 ${procNodes.length}/${totalProcessCount} · 원격 별 ${remoteNodes.length}/${totalRemoteCount}`,
   };
 }

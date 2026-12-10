@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
 import type { FileConflictPolicy } from '../types/fileTransfer';
 
-export type DraggablePanelId = 'filterPanel' | 'fileTransferDrawer';
+export type DraggablePanelId = 'filterPanel' | 'fileTransferDrawer' | 'topologyPanel';
 
 export interface PanelPosition {
   x: number;
@@ -58,11 +58,13 @@ export const SETTINGS_STORAGE_KEY = 'network-prism.settings.v1';
 export const DEFAULT_PANEL_POSITIONS: Record<DraggablePanelId, PanelPosition | null> = {
   filterPanel: null,
   fileTransferDrawer: null,
+  topologyPanel: null,
 };
 
 export const DEFAULT_PANEL_SIZES: Record<DraggablePanelId, PanelSize | null> = {
   filterPanel: null,
   fileTransferDrawer: null,
+  topologyPanel: null,
 };
 
 type PersistedSettings = Pick<
@@ -181,6 +183,7 @@ function sanitizePersistedSettings(raw: unknown): Partial<PersistedSettings> {
     out.panelPositions = {
       filterPanel: sanitizePanelPosition(posObj.filterPanel),
       fileTransferDrawer: sanitizePanelPosition(posObj.fileTransferDrawer),
+      topologyPanel: sanitizePanelPosition(posObj.topologyPanel),
     };
   }
   if (obj.panelSizes && typeof obj.panelSizes === 'object') {
@@ -188,6 +191,7 @@ function sanitizePersistedSettings(raw: unknown): Partial<PersistedSettings> {
     out.panelSizes = {
       filterPanel: sanitizePanelSize(sizeObj.filterPanel),
       fileTransferDrawer: sanitizePanelSize(sizeObj.fileTransferDrawer),
+      topologyPanel: sanitizePanelSize(sizeObj.topologyPanel),
     };
   }
 

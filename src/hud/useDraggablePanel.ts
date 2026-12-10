@@ -52,6 +52,11 @@ export const DEFAULT_PANEL_BOUNDS: Record<DraggablePanelId, PanelSizeBounds> = {
     maxWidth: 1320,
     minHeight: 360,
   },
+  topologyPanel: {
+    minWidth: 520,
+    maxWidth: 1440,
+    minHeight: 380,
+  },
 };
 
 export const RESIZE_EDGE_CURSOR: Record<ResizeEdge, string> = {
