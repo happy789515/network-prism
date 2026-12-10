@@ -8,6 +8,7 @@ import {
   Globe,
   Globe2,
   History,
+  Network,
   Pause,
   Play,
   ShieldCheck,
@@ -38,6 +39,8 @@ export function TopTelemetryBar(): JSX.Element {
   const anomalyPanelOpen = usePrismStore((s) => s.anomalyPanelOpen);
   const monitoringPaused = usePrismStore((s) => s.monitoringPaused);
   const toggleAnomalyPanel = usePrismStore((s) => s.toggleAnomalyPanel);
+  const topologyFloatingOpen = usePrismStore((s) => s.topologyFloatingOpen);
+  const toggleTopologyFloatingOpen = usePrismStore((s) => s.toggleTopologyFloatingOpen);
 
   const healthBadge = getHealthBadgeInfo(status.health, status.mode);
   const activeHost = hosts.find((h) => h.hostId === activeHostId) ?? hosts[0];
@@ -230,6 +233,25 @@ export function TopTelemetryBar(): JSX.Element {
               className="ml-1 h-1.5 w-1.5 rounded-full bg-amber-400"
             />
           )}
+        </button>
+
+        <button
+          type="button"
+          onClick={toggleTopologyFloatingOpen}
+          aria-pressed={topologyFloatingOpen}
+          title="네트워크 토폴로지 맵 열기/닫기 (T)"
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-semibold transition focus:outline-none ${
+            topologyFloatingOpen
+              ? 'border-cyan-400/70 bg-cyan-500/20 text-cyan-100 shadow-[0_0_16px_rgba(0,240,255,0.28)]'
+              : 'border-slate-700/80 bg-slate-900/65 text-slate-300 hover:border-cyan-400/45 hover:bg-slate-800/80 hover:text-cyan-100'
+          }`}
+        >
+          <Network
+            className={`h-3.5 w-3.5 ${
+              topologyFloatingOpen ? 'text-cyan-300' : 'text-slate-300'
+            }`}
+          />
+          <span>토폴로지</span>
         </button>
 
         <button

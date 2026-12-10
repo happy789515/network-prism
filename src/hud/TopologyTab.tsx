@@ -6,8 +6,11 @@ import {
   GitBranch,
   Globe,
   Layers,
+  ListTree,
+  Maximize2,
   Network,
   Router,
+  Share2,
   Sparkles,
 } from 'lucide-react';
 import type { SelectedNodeRef } from '../store/ringBuffer';
@@ -18,6 +21,14 @@ import type {
   TopologyNodeKind,
 } from '../store/topologyIndex';
 import { formatBytesPerSec, PROTOCOL_META } from './hudUtils';
+import { TopologyDiagram } from './TopologyDiagram';
+
+export interface TopologyListViewProps {
+  graph: TopologyGraph;
+  onSelectNode: (node: SelectedNodeRef) => void;
+  onSelectSubnet?: (subnetQuery: string) => void;
+  expanded?: boolean;
+}
 
 export interface TopologyTabProps {
   graph: TopologyGraph;
@@ -25,6 +36,10 @@ export interface TopologyTabProps {
   onToggleFocusMode: () => void;
   onSelectNode: (node: SelectedNodeRef) => void;
   onSelectSubnet?: (subnetQuery: string) => void;
+  viewMode: 'diagram' | 'list';
+  onChangeViewMode: (mode: 'diagram' | 'list') => void;
+  floatingOpen: boolean;
+  onOpenFloating: () => void;
 }
 
 function getKindIcon(kind: TopologyNodeKind): JSX.Element {
@@ -248,9 +263,156 @@ function CurrentNodeCard({ current }: { current: TopologyCurrentNode }): JSX.Ele
 }
 
 /**
- * SF-styled interactive topology panel rendering `부모 (Parent)` -> `현재 노드` ->
- * `형제 (Sibling)` / `자식 (Child)` relationships with 3D topology focus toggling
- * and one-click node/subnet warp navigation.
+ * Hierarchical Parent / Current / Child / Sibling list view for a TopologyGraph.
+ */
+export function TopologyListView({
+  graph,
+  onSelectNode,
+  onSelectSubnet,
+  expanded = false,
+}: TopologyListViewProps): JSX.Element {
+  if (!graph.current) {
+    return (
+      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3.5 text-xs text-slate-300">
+        {graph.summaryText}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      {/* Parent Section */}
+      <section className="space-y-1.5">
+        <div className="flex items-center justify-between px-0.5">
+          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-indigo-200">
+            <span className="h-2 w-2 rounded-full bg-[#818cf8] shadow-[0_0_6px_#818cf8]" />
+            부모 (Parent)
+          </span>
+          <span className="rounded-full border border-indigo-400/35 bg-indigo-500/15 px-1.5 py-0 font-mono text-[10px] tabular-nums text-indigo-200">
+            {graph.parents.length}
+          </span>
+        </div>
+
+        {graph.parents.length === 0 ? (
+          <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 px-2.5 py-2 text-[11px] text-slate-500">
+            상위 부모 노드가 없습니다.
+          </div>
+        ) : (
+          <div className={expanded ? 'grid grid-cols-1 sm:grid-cols-2 gap-1.5' : 'space-y-1.5'}>
+            {graph.parents.map((item) => (
+              <TopologyItemRow
+                key={`parent:${item.kind}:${item.hostId}:${item.id}`}
+                item={item}
+                accentClass="border-indigo-500/30"
+                iconBgClass="border-indigo-400/45 bg-indigo-500/15 text-indigo-200"
+                onSelectNode={onSelectNode}
+                onSelectSubnet={onSelectSubnet}
+              />
+            ))}
+          </div>
+        )}
+      </section>
+
+      <div className="flex justify-center">
+        <ArrowDown className="h-3.5 w-3.5 text-cyan-400/60" />
+      </div>
+
+      {/* Current Selected Node */}
+      <CurrentNodeCard current={graph.current} />
+
+      <div className="flex justify-center">
+        <ArrowDown className="h-3.5 w-3.5 text-emerald-400/60" />
+      </div>
+
+      {/* Child Section */}
+      <section className="space-y-1.5">
+        <div className="flex items-center justify-between px-0.5">
+          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-emerald-200">
+            <span className="h-2 w-2 rounded-full bg-[#34d399] shadow-[0_0_6px_#34d399]" />
+            자식 (Child)
+          </span>
+          <span className="rounded-full border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0 font-mono text-[10px] tabular-nums text-emerald-200">
+            {graph.children.length}
+          </span>
+        </div>
+
+        {graph.children.length === 0 ? (
+          <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 px-2.5 py-2 text-[11px] text-slate-500">
+            연결된 하위 자식 노드가 없습니다.
+          </div>
+        ) : (
+          <div
+            className={
+              expanded
+                ? 'grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[340px] overflow-y-auto cosmos-scrollbar pr-0.5'
+                : 'space-y-1.5 max-h-48 overflow-y-auto cosmos-scrollbar pr-0.5'
+            }
+          >
+            {graph.children.map((item) => (
+              <TopologyItemRow
+                key={`child:${item.kind}:${item.hostId}:${item.id}`}
+                item={item}
+                accentClass="border-emerald-500/30"
+                iconBgClass="border-emerald-400/45 bg-emerald-500/15 text-emerald-200"
+                onSelectNode={onSelectNode}
+                onSelectSubnet={onSelectSubnet}
+              />
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Sibling Section */}
+      <section className="space-y-1.5 pt-1 border-t border-slate-800/80">
+        <div className="flex items-center justify-between px-0.5">
+          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-amber-200">
+            <GitBranch className="h-3 w-3 text-[#fbbf24]" />
+            형제 (Sibling)
+          </span>
+          <span className="rounded-full border border-amber-400/35 bg-amber-500/15 px-1.5 py-0 font-mono text-[10px] tabular-nums text-amber-200">
+            {graph.siblings.length}
+          </span>
+        </div>
+
+        {graph.siblings.length === 0 ? (
+          <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 px-2.5 py-2 text-[11px] text-slate-500">
+            동일 계층 형제 노드가 없습니다.
+          </div>
+        ) : (
+          <div
+            className={
+              expanded
+                ? 'grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[300px] overflow-y-auto cosmos-scrollbar pr-0.5'
+                : 'space-y-1.5 max-h-44 overflow-y-auto cosmos-scrollbar pr-0.5'
+            }
+          >
+            {graph.siblings.map((item) => (
+              <TopologyItemRow
+                key={`sibling:${item.kind}:${item.hostId}:${item.id}`}
+                item={item}
+                accentClass="border-amber-500/30"
+                iconBgClass="border-amber-400/45 bg-amber-500/15 text-amber-200"
+                onSelectNode={onSelectNode}
+                onSelectSubnet={onSelectSubnet}
+              />
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Summary Footer */}
+      <div className="flex items-center gap-1.5 rounded-lg border border-slate-800/80 bg-slate-900/45 px-2.5 py-1.5 font-mono text-[10px] text-slate-400">
+        <Network className="h-3 w-3 text-cyan-300 shrink-0" />
+        <span className="truncate">{graph.summaryText}</span>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * SF-styled interactive topology panel rendering either an interactive 2D SVG diagram
+ * or the hierarchical `부모 (Parent)` -> `현재 노드` -> `형제 (Sibling)` / `자식 (Child)` list,
+ * with 3D topology focus toggling and an expandable floating window launcher.
  */
 export function TopologyTab({
   graph,
@@ -258,6 +420,10 @@ export function TopologyTab({
   onToggleFocusMode,
   onSelectNode,
   onSelectSubnet,
+  viewMode,
+  onChangeViewMode,
+  floatingOpen,
+  onOpenFloating,
 }: TopologyTabProps): JSX.Element {
   if (!graph.current) {
     return (
@@ -315,118 +481,74 @@ export function TopologyTab({
         </div>
       </div>
 
-      {/* Parent Section */}
-      <section className="space-y-1.5">
-        <div className="flex items-center justify-between px-0.5">
-          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-indigo-200">
-            <span className="h-2 w-2 rounded-full bg-[#818cf8] shadow-[0_0_6px_#818cf8]" />
-            부모 (Parent)
-          </span>
-          <span className="rounded-full border border-indigo-400/35 bg-indigo-500/15 px-1.5 py-0 font-mono text-[10px] tabular-nums text-indigo-200">
-            {graph.parents.length}
-          </span>
+      {/* View Mode Segmented Toggle + Expanded Floating Window Button */}
+      <div className="flex items-center justify-between gap-2">
+        <div
+          role="tablist"
+          aria-label="토폴로지 보기 모드"
+          className="inline-flex flex-1 items-center rounded-lg border border-slate-700/80 bg-slate-950/75 p-0.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'diagram'}
+            onClick={() => onChangeViewMode('diagram')}
+            className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 font-mono text-[11px] font-semibold transition ${
+              viewMode === 'diagram'
+                ? 'border border-cyan-400/45 bg-cyan-500/20 text-cyan-100 shadow-[0_0_10px_rgba(0,240,255,0.16)]'
+                : 'border border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Share2 className="h-3 w-3 shrink-0" />
+            <span>다이어그램</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'list'}
+            onClick={() => onChangeViewMode('list')}
+            className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 font-mono text-[11px] font-semibold transition ${
+              viewMode === 'list'
+                ? 'border border-cyan-400/45 bg-cyan-500/20 text-cyan-100 shadow-[0_0_10px_rgba(0,240,255,0.16)]'
+                : 'border border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <ListTree className="h-3 w-3 shrink-0" />
+            <span>목록</span>
+          </button>
         </div>
 
-        {graph.parents.length === 0 ? (
-          <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 px-2.5 py-2 text-[11px] text-slate-500">
-            상위 부모 노드가 없습니다.
-          </div>
-        ) : (
-          <div className="space-y-1.5">
-            {graph.parents.map((item) => (
-              <TopologyItemRow
-                key={`parent:${item.kind}:${item.hostId}:${item.id}`}
-                item={item}
-                accentClass="border-indigo-500/30"
-                iconBgClass="border-indigo-400/45 bg-indigo-500/15 text-indigo-200"
-                onSelectNode={onSelectNode}
-                onSelectSubnet={onSelectSubnet}
-              />
-            ))}
-          </div>
-        )}
-      </section>
-
-      <div className="flex justify-center">
-        <ArrowDown className="h-3.5 w-3.5 text-cyan-400/60" />
+        <button
+          type="button"
+          onClick={onOpenFloating}
+          aria-pressed={floatingOpen}
+          title="독립 플로팅 토폴로지 창 열기"
+          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-mono text-[11px] font-semibold transition shrink-0 ${
+            floatingOpen
+              ? 'border-cyan-400/75 bg-cyan-500/25 text-cyan-50 shadow-[0_0_14px_rgba(0,240,255,0.28)]'
+              : 'border-slate-700/80 bg-slate-900/80 text-slate-200 hover:border-cyan-400/50 hover:text-cyan-100'
+          }`}
+        >
+          <Maximize2 className="h-3.5 w-3.5 shrink-0" />
+          <span>확장 뷰</span>
+        </button>
       </div>
 
-      {/* Current Selected Node */}
-      <CurrentNodeCard current={graph.current} />
-
-      <div className="flex justify-center">
-        <ArrowDown className="h-3.5 w-3.5 text-emerald-400/60" />
-      </div>
-
-      {/* Child Section */}
-      <section className="space-y-1.5">
-        <div className="flex items-center justify-between px-0.5">
-          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-emerald-200">
-            <span className="h-2 w-2 rounded-full bg-[#34d399] shadow-[0_0_6px_#34d399]" />
-            자식 (Child)
-          </span>
-          <span className="rounded-full border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0 font-mono text-[10px] tabular-nums text-emerald-200">
-            {graph.children.length}
-          </span>
-        </div>
-
-        {graph.children.length === 0 ? (
-          <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 px-2.5 py-2 text-[11px] text-slate-500">
-            연결된 하위 자식 노드가 없습니다.
-          </div>
-        ) : (
-          <div className="space-y-1.5 max-h-48 overflow-y-auto cosmos-scrollbar pr-0.5">
-            {graph.children.map((item) => (
-              <TopologyItemRow
-                key={`child:${item.kind}:${item.hostId}:${item.id}`}
-                item={item}
-                accentClass="border-emerald-500/30"
-                iconBgClass="border-emerald-400/45 bg-emerald-500/15 text-emerald-200"
-                onSelectNode={onSelectNode}
-                onSelectSubnet={onSelectSubnet}
-              />
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* Sibling Section */}
-      <section className="space-y-1.5 pt-1 border-t border-slate-800/80">
-        <div className="flex items-center justify-between px-0.5">
-          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-amber-200">
-            <GitBranch className="h-3 w-3 text-[#fbbf24]" />
-            형제 (Sibling)
-          </span>
-          <span className="rounded-full border border-amber-400/35 bg-amber-500/15 px-1.5 py-0 font-mono text-[10px] tabular-nums text-amber-200">
-            {graph.siblings.length}
-          </span>
-        </div>
-
-        {graph.siblings.length === 0 ? (
-          <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 px-2.5 py-2 text-[11px] text-slate-500">
-            동일 계층 형제 노드가 없습니다.
-          </div>
-        ) : (
-          <div className="space-y-1.5 max-h-44 overflow-y-auto cosmos-scrollbar pr-0.5">
-            {graph.siblings.map((item) => (
-              <TopologyItemRow
-                key={`sibling:${item.kind}:${item.hostId}:${item.id}`}
-                item={item}
-                accentClass="border-amber-500/30"
-                iconBgClass="border-amber-400/45 bg-amber-500/15 text-amber-200"
-                onSelectNode={onSelectNode}
-                onSelectSubnet={onSelectSubnet}
-              />
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* Summary Footer */}
-      <div className="flex items-center gap-1.5 rounded-lg border border-slate-800/80 bg-slate-900/45 px-2.5 py-1.5 font-mono text-[10px] text-slate-400">
-        <Network className="h-3 w-3 text-cyan-300 shrink-0" />
-        <span className="truncate">{graph.summaryText}</span>
-      </div>
+      {viewMode === 'diagram' ? (
+        <TopologyDiagram
+          variant="compact"
+          graph={graph}
+          onSelectNode={onSelectNode}
+          onSelectSubnet={onSelectSubnet}
+          focusMode={focusMode}
+        />
+      ) : (
+        <TopologyListView
+          graph={graph}
+          onSelectNode={onSelectNode}
+          onSelectSubnet={onSelectSubnet}
+        />
+      )}
     </div>
   );
 }

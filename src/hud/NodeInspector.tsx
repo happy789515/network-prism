@@ -71,6 +71,10 @@ export function NodeInspector(): JSX.Element | null {
   const focusGalaxy = usePrismStore((s) => s.focusGalaxy);
   const topologyFocusMode = usePrismStore((s) => s.topologyFocusMode);
   const toggleTopologyFocusMode = usePrismStore((s) => s.toggleTopologyFocusMode);
+  const topologyViewMode = usePrismStore((s) => s.topologyViewMode);
+  const setTopologyViewMode = usePrismStore((s) => s.setTopologyViewMode);
+  const topologyFloatingOpen = usePrismStore((s) => s.topologyFloatingOpen);
+  const setTopologyFloatingOpen = usePrismStore((s) => s.setTopologyFloatingOpen);
   const setProcessSearch = usePrismStore((s) => s.setProcessSearch);
   const setFilterPanelOpen = usePrismStore((s) => s.setFilterPanelOpen);
   const openFileTransferForHost = useFileTransferStore((s) => s.openDrawerForHost);
@@ -1216,6 +1220,10 @@ export function NodeInspector(): JSX.Element | null {
             onToggleFocusMode={toggleTopologyFocusMode}
             onSelectNode={handleTopologySelectNode}
             onSelectSubnet={handleTopologySelectSubnet}
+            viewMode={topologyViewMode}
+            onChangeViewMode={setTopologyViewMode}
+            floatingOpen={topologyFloatingOpen}
+            onOpenFloating={() => setTopologyFloatingOpen(true)}
           />
         ) : (
           renderBody()

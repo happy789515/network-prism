@@ -28,6 +28,7 @@ import { formatReplayOffset, formatTotalBytes } from './hudUtils';
 import { NodeInspector } from './NodeInspector';
 import { SettingsModal } from './SettingsModal';
 import { TimelineScrubberBar } from './TimelineScrubberBar';
+import { TopologyFloatingWindow } from './TopologyFloatingWindow';
 import { TopTelemetryBar } from './TopTelemetryBar';
 import { TransferQueueDock } from './TransferQueueDock';
 
@@ -55,6 +56,8 @@ export function PrismHud(): JSX.Element {
   const anomalyAlerts = usePrismStore((s) => s.anomalyAlerts);
   const mutedAnomalyTargets = usePrismStore((s) => s.mutedAnomalyTargets);
   const anomalyPanelOpen = usePrismStore((s) => s.anomalyPanelOpen);
+  const topologyFloatingOpen = usePrismStore((s) => s.topologyFloatingOpen);
+  const toggleTopologyFloatingOpen = usePrismStore((s) => s.toggleTopologyFloatingOpen);
   const monitoringPaused = usePrismStore((s) => s.monitoringPaused);
   const lastAnomalyAlert = usePrismStore((s) => s.lastAnomalyAlert);
   const setAnomalyPanelOpen = usePrismStore((s) => s.setAnomalyPanelOpen);
@@ -90,6 +93,29 @@ export function PrismHud(): JSX.Element {
       ? Math.max(0, dvrSnapshot.newestMs - dvrSnapshot.playheadMs)
       : 0;
   const replayOffsetLabel = formatReplayOffset(replayOffsetMs);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'KeyT' || e.ctrlKey || e.metaKey || e.altKey || e.repeat) {
+        return;
+      }
+      if (
+        e.target instanceof HTMLElement &&
+        (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) ||
+          e.target.isContentEditable)
+      ) {
+        return;
+      }
+      if (settingsOpen || hostRegisterOpen) {
+        return;
+      }
+      e.preventDefault();
+      toggleTopologyFloatingOpen();
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [settingsOpen, hostRegisterOpen, toggleTopologyFloatingOpen]);
 
   useEffect(() => {
     if (!lastKillResult) return;
@@ -134,7 +160,8 @@ export function PrismHud(): JSX.Element {
       hostRegisterOpen ||
       settingsOpen ||
       fileDrawerExpanded ||
-      anomalyPanelOpen
+      anomalyPanelOpen ||
+      topologyFloatingOpen
     ) {
       setCinematicHidden(false);
       return;
@@ -194,6 +221,7 @@ export function PrismHud(): JSX.Element {
     settingsOpen,
     fileDrawerExpanded,
     anomalyPanelOpen,
+    topologyFloatingOpen,
     setCinematicHidden,
   ]);
 
@@ -599,6 +627,7 @@ export function PrismHud(): JSX.Element {
         </div>
       </div>
 
+      <TopologyFloatingWindow />
       <HostRegisterModal />
       <SettingsModal />
     </>
